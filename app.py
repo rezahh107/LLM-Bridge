@@ -1,0 +1,176 @@
+"""Owner interface for LLM Bridge."""
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from uuid import uuid4
+
+import bridge
+
+
+class App:
+    def __init__(self, window):
+        self.window = window
+        self.repo = None
+        self.output = None
+        self.clip = ""
+        self.results = queue.Queue()
+        self.busy = False
+        window.title(f"LLM Bridge {bridge.VERSION}")
+        window.minsize(630, 400)
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(window, padding=18)
+        body.pack(fill="both", expand=True)
+        self.selection = tk.StringVar(value="No repository selected")
+        ttk.Label(body, textvariable=self.selection, wraplength=560).pack(anchor="w", pady=(0, 12))
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+        self.buttons = []
+        for label, action in (
+            ("Select repository", self.select),
+            ("Capture snapshot", self.capture),
+            ("Apply mission", self.receive),
+        ):
+            button = ttk.Button(row, text=label, command=action)
+            button.pack(side="left", padx=(0, 8))
+            self.buttons.append(button)
+        self.report = tk.Text(body, height=12, wrap="word", state="disabled", padx=8, pady=8)
+        self.report.pack(fill="both", expand=True, pady=12)
+        footer = ttk.Frame(body)
+        footer.pack(fill="x")
+        self.folder = ttk.Button(footer, text="Open snapshot folder", command=self.open_output,
+                                 state="disabled")
+        self.folder.pack(side="left", padx=(0, 8))
+        self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
+                               state="disabled")
+        self.copy.pack(side="left")
+        self.show("Select a repository on a dedicated mission branch. "
+                  "Commit or preserve existing changes in GitHub Desktop before capture or apply.")
+        window.after(100, self.poll)
+
+    def close(self):
+        if self.busy:
+            messagebox.showinfo("Operation running", "Wait for the result before closing Bridge.")
+        else:
+            self.window.destroy()
+
+    def select(self):
+        selected = filedialog.askdirectory(title="Select the Git repository root")
+        if selected:
+            self.repo = Path(selected)
+            self.selection.set(str(self.repo))
+
+    def capture(self):
+        if self.repo is None:
+            self.select()
+        if self.repo is None:
+            return
+        selected = filedialog.asksaveasfilename(
+            title="Save snapshot outside the repository", defaultextension=".zip",
+            filetypes=[("Snapshot ZIP", "*.zip")],
+            initialfile=f"snapshot-{self.repo.name}-{uuid4().hex[:8]}.zip",
+        )
+        if selected:
+            self.launch(self.capture_result, self.repo, Path(selected))
+
+    def receive(self):
+        if self.repo is None:
+            self.select()
+        if self.repo is None:
+            return
+        selected = filedialog.askopenfilename(title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")])
+        if selected:
+            self.launch(self.apply_result, self.repo, Path(selected))
+
+    @staticmethod
+    def capture_result(repo, output):
+        meta = bridge.snapshot(repo, output)
+        return (f"Snapshot saved to {output}\n\n"
+                f"Branch {meta['branch']}\nHEAD {meta['head']}\n\n"
+                "Review the tracked contents before sharing. Send the snapshot, "
+                "bridge.py and SPECIALIST.md to your specialist.", str(output), output.parent)
+
+    @staticmethod
+    def apply_result(repo, path):
+        changes, message = bridge.apply(repo, path)
+        paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
+                          for c in changes)
+        return (f"Applied and verified {len(changes)} changes. Review them in GitHub Desktop, "
+                f"then commit and capture a fresh snapshot for the next round.\n\n{paths}"
+                f"\n\nSuggested commit message\n{message}", message, None)
+
+    def launch(self, operation, *args):
+        self.busy = True
+        self.clip = ""
+        self.show("Working… Keep editors and Git operations paused until the result appears.")
+        for button in [*self.buttons, self.copy]:
+            button.configure(state="disabled")
+
+        def worker():
+            try:
+                self.results.put(operation(*args))
+            except bridge.ApplyFailed as error:
+                message = str(error)
+                self.results.put((message, message, None))
+            except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+                message = f"Rejected: {error}"
+                self.results.put((message, message, None))
+            except Exception as error:
+                message = f"Operation failed: {error}. Inspect the repository before retrying."
+                self.results.put((message, message, None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll(self):
+        try:
+            report, self.clip, output = self.results.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.busy = False
+            self.show(report)
+            if output is not None:
+                self.output = output
+                self.folder.configure(state="normal")
+            for button in [*self.buttons, self.copy]:
+                button.configure(state="normal")
+        self.window.after(100, self.poll)
+
+    def show(self, text):
+        self.report.configure(state="normal")
+        self.report.delete("1.0", "end")
+        self.report.insert("1.0", text)
+        self.report.configure(state="disabled")
+
+    def copy_result(self):
+        self.window.clipboard_clear()
+        self.window.clipboard_append(self.clip)
+
+    def open_output(self):
+        try:
+            if os.name == "nt":
+                os.startfile(self.output)
+            else:
+                subprocess.Popen(["xdg-open", str(self.output)])
+        except OSError as error:
+            messagebox.showerror("Could not open folder", str(error))
+
+
+def main():
+    window = tk.Tk()
+    if sys.argv[1:] == ["--smoke"]:
+        app = App(window)
+        window.update()
+        assert bridge.VERSION in window.title() and app.selection.get()
+        window.destroy()
+        return
+    App(window)
+    window.mainloop()
+
+
+if __name__ == "__main__":
+    main()
