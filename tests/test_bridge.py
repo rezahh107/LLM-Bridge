@@ -358,6 +358,26 @@ class Exchange(unittest.TestCase):
                 self.apply()
         self.assertEqual(tree(self.repo), self.base | {"a.txt": b"new owner edit"})
 
+    def test_edit_during_staging_is_preserved(self):
+        self.prepare()
+        self.changes()
+        self.make()
+        actual_sync = os.fsync
+        calls = 0
+
+        def edit_during_first_write(fd):
+            nonlocal calls
+            actual_sync(fd)
+            if calls == 0:
+                put(self.repo, "a.txt", b"owner edit during staging")
+            calls += 1
+
+        with patch.object(bridge.os, "fsync", side_effect=edit_during_first_write):
+            with self.assertRaises(bridge.ApplyFailed) as outcome:
+                self.apply()
+        self.assertFalse(outcome.exception.restored)
+        self.assertEqual(tree(self.repo), self.base | {"a.txt": b"owner edit during staging"})
+
     def test_autocrlf_checkout_uses_raw_bytes(self):
         put(self.repo, ".gitattributes", b"README.md text eol=crlf\na.txt -text\nbin -text\n")
         self.git("add", ".gitattributes")

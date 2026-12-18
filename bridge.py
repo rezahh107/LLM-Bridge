@@ -63,6 +63,10 @@ def path_parts(path):
     return parts
 
 
+def windows_key(name):
+    return name.upper().casefold()
+
+
 def check_paths(paths):
     paths = set(paths)
     prefixes = {}
@@ -72,7 +76,7 @@ def check_paths(paths):
             prefix = "/".join(parts[:end])
             if end < len(parts) and prefix in paths:
                 raise Rejected(f"File/folder conflict at {prefix!r}.")
-            if prefixes.setdefault(prefix.casefold(), prefix) != prefix:
+            if prefixes.setdefault(windows_key(prefix), prefix) != prefix:
                 raise Rejected(f"Case conflict at {prefix!r}.")
 
 
@@ -103,7 +107,7 @@ def target(root, relative):
     for index, part in enumerate(parts):
         # Also catches collisions with ignored files on case-sensitive hosts.
         names = {child.name for child in current.iterdir()}
-        if part not in names and any(n.casefold() == part.casefold() for n in names):
+        if part not in names and any(windows_key(n) == windows_key(part) for n in names):
             raise Rejected(f"Existing entry differs in case: {relative!r}")
         current /= part
         info = file_info(current)
@@ -483,7 +487,14 @@ def read_current(repo, path):
     return full, data, stat.S_IMODE(info.st_mode)
 
 
-def save_file(path, data, mode, *, replace, on_publish):
+def confirm_target(repo, path, expected, mode):
+    full, current, current_mode = read_current(repo, path)
+    if current != expected or current_mode != mode:
+        raise Rejected(f"Target changed during application: {path!r}.")
+    return full
+
+
+def save_file(path, data, mode, *, replace, before_publish, on_publish):
     # A complete staging file makes a failed write safe for the existing target.
     fd, name = tempfile.mkstemp(prefix=".llm-bridge-", dir=path.parent)
     staged = Path(name)
@@ -494,6 +505,7 @@ def save_file(path, data, mode, *, replace, on_publish):
             os.fsync(stream.fileno())
         if mode is not None:
             staged.chmod(mode)
+        before_publish()
         if replace:
             os.replace(staged, path)
         else:
@@ -545,9 +557,8 @@ def apply(repo, mission_path, *, operational=None):
         for change in sorted(plan, key=lambda row: row.new is not None):
             if git_state(repo, clean=False) != (meta, index, paths):
                 raise Rejected("Git state changed during application.")
-            full, current, mode = read_current(repo, change.path)
-            if current != change.old or mode != modes[change.path]:
-                raise Rejected(f"Target changed during application: {change.path!r}.")
+            mode = modes[change.path]
+            full = confirm_target(repo, change.path, change.old, mode)
             if change.new is None:
                 full.unlink()
                 done.append(change)
@@ -557,6 +568,7 @@ def apply(repo, mission_path, *, operational=None):
                         parent.mkdir()
                         created.append(parent)
                 save_file(full, change.new, mode, replace=change.old is not None,
+                          before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
                           on_publish=lambda: done.append(change))
 
         expected = dict(base)
@@ -584,6 +596,7 @@ def apply(repo, mission_path, *, operational=None):
                     full.unlink()
                 else:
                     save_file(full, change.old, modes[change.path], replace=current is not None,
+                              before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
                               on_publish=lambda: None)
             except Exception as undo_error:
                 problems.append(str(undo_error))

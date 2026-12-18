@@ -6,7 +6,7 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 
 1. Download the source ZIP for the delivered commit or the supplied `LLM-Bridge-v0.4.1.zip`. In Explorer, right-click the ZIP and choose **Extract All**.
 2. Keep the extracted copy in a separate folder, for example `Documents\Bridge-v0.4.1`. Keep your development checkout elsewhere, for example `Documents\GitHub\LLM-Bridge`. Leave the stable folder in place while developing the next version in the checkout.
-3. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once. If you have Windows Package Manager, its installer command is `winget install --id astral-sh.uv -e`. Install [GitHub Desktop](https://desktop.github.com/) or [Git for Windows](https://gitforwindows.org/) once if needed.
+3. Install [GitHub Desktop](https://desktop.github.com/) if needed. If uv is already installed, continue to step 4. Otherwise, open the [official uv downloads](https://github.com/astral-sh/uv/releases/latest) and download `uv-x86_64-pc-windows-msvc.zip` for standard 64-bit Windows or `uv-aarch64-pc-windows-msvc.zip` for Windows on ARM. Extract it and copy `uv.exe` next to `Launch.cmd`. You can leave the other uv files in the download folder.
 4. Double-click **Launch.cmd** in the extracted folder. The first launch may download Python 3.12 and create `.venv` in the stable folder. Keep the launcher and Python files together.
 
 ## Run a round
