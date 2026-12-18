@@ -1,0 +1,670 @@
+"""LLM Bridge Protocol 3. Python 3.12+ and Git."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+VERSION = "0.4.1"
+LIMIT = 256 * 1024 * 1024
+JUNK_DIRS = {".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
+             ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".hypothesis", "htmlcov"}
+JUNK_FILES = {".DS_Store", "Thumbs.db", ".coverage"}
+RESERVED = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])",
+                      re.IGNORECASE)
+SHA = re.compile(r"[0-9a-f]{64}")
+HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+               "rebase-apply", "sequencer", "index.lock")
+
+
+class Rejected(ValueError):
+    """Validation failed before applying any changes."""
+
+
+class ApplyFailed(RuntimeError):
+    def __init__(self, message, *, restored, recovery=None):
+        self.restored = restored
+        self.recovery = recovery
+        status = "ROLLED_BACK" if restored else "PARTIAL"
+        super().__init__(f"{status}: {message}")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def hashes(files):
+    return {path: digest(data) for path, data in files.items()}
+
+
+def path_parts(path):
+    if not isinstance(path, str):
+        raise Rejected("File paths must be strings.")
+    parts = path.split("/")
+    for part in parts:
+        if (not part or part.endswith((" ", "."))
+                or part.casefold() == ".git"
+                or re.search(r"~[0-9]+(?:\.|$)", part)
+                or re.search(r'[<>:"|?*\\\x00-\x1f\ud800-\udfff]', part)
+                or RESERVED.fullmatch(part.split(".")[0].rstrip(" "))
+                or len(part.encode("utf-16-le")) > 510):
+            raise Rejected(f"Unsupported path {path!r}.")
+    return parts
+
+
+def windows_key(name):
+    return name.upper().casefold()
+
+
+def check_paths(paths):
+    paths = set(paths)
+    prefixes = {}
+    for path in sorted(paths):
+        parts = path_parts(path)
+        for end in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:end])
+            if end < len(parts) and prefix in paths:
+                raise Rejected(f"File/folder conflict at {prefix!r}.")
+            if prefixes.setdefault(windows_key(prefix), prefix) != prefix:
+                raise Rejected(f"Case conflict at {prefix!r}.")
+
+
+def file_info(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+        raise Rejected(f"Linked or special filesystem entry: {path}")
+    return info
+
+
+def directory(path):
+    path = Path(os.path.abspath(path))
+    for component in (*reversed(path.parents), path):
+        info = file_info(component)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            raise Rejected(f"Expected a directory: {component}")
+    return path
+
+
+def target(root, relative):
+    parts = path_parts(relative)
+    current = root
+    for index, part in enumerate(parts):
+        # Also catches collisions with ignored files on case-sensitive hosts.
+        names = {child.name for child in current.iterdir()}
+        if part not in names and any(windows_key(n) == windows_key(part) for n in names):
+            raise Rejected(f"Existing entry differs in case: {relative!r}")
+        current /= part
+        info = file_info(current)
+        if info is None:
+            return current.joinpath(*parts[index + 1:])
+        if stat.S_ISDIR(info.st_mode) != (index < len(parts) - 1):
+            raise Rejected(f"File/folder conflict at {relative!r}.")
+    return current
+
+
+def git_executable():
+    command = shutil.which("git")
+    if command:
+        return command
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        desktop = Path(os.environ["LOCALAPPDATA"]) / "GitHubDesktop"
+        candidates = sorted(desktop.glob("app-*/resources/app/git/cmd/git.exe"),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+        if candidates:
+            return str(candidates[0])
+    raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
+
+
+def git(repo, *args, input_data=None, allowed=(0,)):
+    # Git must use the selected checkout even when launched from another Git process.
+    overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_NAMESPACE", "GIT_CONFIG", "GIT_PREFIX", "GIT_CONFIG_COUNT",
+                 "GIT_CONFIG_PARAMETERS", "GIT_QUARANTINE_PATH", "GIT_GRAFT_FILE",
+                 "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE"}
+    env = {key: value for key, value in os.environ.items() if key not in overrides}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    result = subprocess.run(
+        [git_executable(), "-C", str(repo), "-c", "core.fsmonitor=false", *args],
+        input=input_data, capture_output=True, env=env, timeout=120,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    if result.returncode not in allowed:
+        raise Rejected(f"Git {args[0]} failed. Check the selected repository and branch.")
+    return result.stdout
+
+
+def nul(data):
+    return data.decode("utf-8").split("\0")[:-1]
+
+
+def ignored(repo, paths, *, work=None):
+    if not paths:
+        return set()
+    args = ["check-ignore", "--no-index", "-z", "--stdin"]
+    if work is not None:
+        args.insert(0, f"--work-tree={work}")
+        args.insert(0, f"--git-dir={repo / '.git'}")
+    return set(nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode(),
+                       allowed=(0, 1))))
+
+
+def identity(document):
+    keys = ("repo", "origin", "head", "branch")
+    if (not isinstance(document, dict) or type(document.get("version")) is not int
+            or document["version"] != 3
+            or any(not isinstance(document.get(k), str) or not document[k].strip()
+                   or any(ord(ch) < 32 or ord(ch) == 127 for ch in document[k])
+                   for k in keys)):
+        raise Rejected("A valid Protocol 3 identity is required.")
+    if (len(path_parts(document["repo"])) != 1
+            or not HEAD.fullmatch(document["head"])):
+        raise Rejected("Invalid repository name or HEAD.")
+    origin = document["origin"]
+    if (re.search(r"://[^/]*@", origin) or any(c in origin for c in "?#")
+            or re.match(r"[^/@:\s]+:[^/@\s]+@", origin)):
+        raise Rejected("Origin may contain credentials. Use a credential-free remote URL.")
+    return {key: document[key] for key in keys}
+
+
+def git_state(repo, *, clean):
+    directory(repo / ".git")
+    top = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n")))
+    if top != repo:
+        raise Rejected("Select the Git repository root.")
+    if any((repo / ".git" / name).exists() for name in IN_PROGRESS):
+        raise Rejected("Finish the Git operation in progress first.")
+    meta = identity(dict(version=3, repo=repo.name,
+                         origin=git(repo, "remote", "get-url", "origin").decode().rstrip("\r\n"),
+                         head=git(repo, "rev-parse", "HEAD").decode().strip(),
+                         branch=git(repo, "symbolic-ref", "--short", "HEAD").decode().strip()))
+    if any(not entry.startswith("H ") for entry in nul(git(repo, "ls-files", "-v", "-z"))):
+        raise Rejected("Unsupported index flags. Use an ordinary full checkout.")
+    index = tuple(nul(git(repo, "ls-files", "--stage", "-z")))
+    for entry in index:
+        if not re.fullmatch(r"(100644|100755) [0-9a-f]+ 0\t.+", entry, re.DOTALL):
+            raise Rejected("The repository contains a link, submodule, or unresolved entry.")
+    paths = [entry.split("\t", 1)[1] for entry in index]
+    check_paths(paths)
+    if clean:
+        for path in paths:
+            target(repo, path)
+        if git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+               "--ignore-submodules=none"):
+            raise Rejected("Repository has uncommitted changes. Preserve them in GitHub Desktop first.")
+    return meta, index, paths
+
+
+def read_tree(repo, paths):
+    files = {}
+    total = 0
+    for path in paths:
+        full = target(repo, path)
+        info = file_info(full)
+        if info is None or total + info.st_size > LIMIT:
+            raise Rejected("A tracked file is missing or the repository exceeds 256 MiB.")
+        with full.open("rb") as stream:
+            data = stream.read(LIMIT - total + 1)
+        total += len(data)
+        if total > LIMIT:
+            raise Rejected("The repository exceeds 256 MiB.")
+        files[path] = data
+    return files
+
+
+def verify_index_bytes(repo, index):
+    # hash-object applies the same clean filters as Git, for CRLF checkouts and
+    # tracked .gitattributes. Status alone can miss edits with the same stat data.
+    paths = []
+    expected = []
+    for entry in index:
+        fields, path = entry.split("\t", 1)
+        if "\n" in path or "\r" in path:
+            raise Rejected("Unsupported newline in a tracked file name.")
+        paths.append(path)
+        expected.append(fields.split()[1])
+    if paths:
+        actual = git(repo, "hash-object", "--stdin-paths",
+                     input_data="".join(f"{p}\n" for p in paths).encode()).decode().splitlines()
+        if actual != expected:
+            raise Rejected("Tracked files differ from the index. Preserve your changes first.")
+
+
+def json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Rejected("Duplicate JSON key.")
+        result[key] = value
+    return result
+
+
+def package(path, metadata):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+            if len(members) > 50001 or sum(i.file_size for i in members) > LIMIT:
+                raise Rejected("The archive exceeds the file count or 256 MiB limit.")
+            names = set()
+            paths = []
+            for item in members:
+                name = item.orig_filename
+                mode = stat.S_IFMT(item.external_attr >> 16)
+                if (name != item.filename or name in names or item.is_dir()
+                        or mode not in (0, stat.S_IFREG)
+                        or item.external_attr & 0x410 or item.flag_bits & 1):
+                    raise Rejected(f"Unsupported or duplicate archive entry {name!r}.")
+                names.add(name)
+                if name == metadata:
+                    if item.file_size > 16 * 1024 * 1024:
+                        raise Rejected("Archive metadata exceeds 16 MiB.")
+                elif name.startswith("files/"):
+                    paths.append(name[6:])
+                else:
+                    raise Rejected(f"Unexpected archive entry {name!r}.")
+            check_paths(paths)
+            doc = json.loads(archive.read(metadata).decode("utf-8-sig"),
+                             object_pairs_hook=json_object)
+            identity(doc)
+            return doc, {p: archive.read("files/" + p) for p in paths}
+    except (OSError, KeyError, zipfile.BadZipFile, UnicodeError, json.JSONDecodeError,
+            RuntimeError, NotImplementedError, RecursionError) as error:
+        raise Rejected(f"Cannot read {metadata} package: {error}") from error
+
+
+def encode(document):
+    return json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def write_archive(output, metadata, document, files):
+    output = Path(output)
+    directory(output.parent)
+    document_data = encode(document)
+    if (len(files) > 50000 or len(document_data) > 16 * 1024 * 1024
+            or sum(map(len, files.values())) + len(document_data) > LIMIT):
+        raise Rejected("Output exceeds the Protocol 3 package limits used by Bridge.")
+    # Exclusive creation preserves any existing Owner file, even if it is ignored.
+    with output.open("xb") as stream:
+        try:
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(metadata, document_data)
+                for path, data in sorted(files.items()):
+                    archive.writestr("files/" + path, data)
+        except BaseException:
+            stream.close()
+            output.unlink()
+            raise
+
+
+def outside(path, root):
+    path = Path(path)
+    if path.resolve().is_relative_to(root):
+        raise Rejected(f"Choose an output outside {root}.")
+    return path
+
+
+def snapshot(repo, output):
+    repo = directory(repo)
+    output = outside(output, repo)
+    meta, index, paths = git_state(repo, clean=True)
+    verify_index_bytes(repo, index)
+    files = read_tree(repo, paths)
+    if git_state(repo, clean=True) != (meta, index, paths) or read_tree(repo, paths) != files:
+        raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
+    verify_index_bytes(repo, index)
+    write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
+    return meta
+
+
+def load_snapshot(path):
+    meta, files = package(path, "snapshot.json")
+    if meta.get("hashes") != hashes(files):
+        raise Rejected("Snapshot integrity mismatch.")
+    return meta, files
+
+
+def unpack(snapshot_path, work):
+    meta, files = load_snapshot(snapshot_path)
+    work = Path(work)
+    directory(work.parent)
+    work.mkdir()  # A fresh directory is required.
+    for path, data in sorted(files.items()):
+        full = target(work, path)
+        full.parent.mkdir(parents=True, exist_ok=True)
+        with full.open("xb") as stream:
+            stream.write(data)
+    return meta
+
+
+def walk_work(work):
+    files = []
+    for folder, dirs, names in os.walk(work, onerror=fail_walk):
+        if Path(folder) == work and ".git" in dirs:
+            dirs.remove(".git")
+        for name in dirs + names:
+            full = Path(folder) / name
+            file_info(full)
+            if name in names:
+                files.append(full.relative_to(work).as_posix())
+    return files
+
+
+def fail_walk(error):
+    raise error
+
+
+def new_junk(path, base_dirs):
+    parts = path.split("/")
+    return (any((p in JUNK_DIRS or p.endswith(".egg-info"))
+                and "/".join(parts[:i + 1]).casefold() not in base_dirs
+                for i, p in enumerate(parts[:-1]))
+            or parts[-1] in JUNK_FILES or parts[-1].endswith((".pyc", ".pyo")))
+
+
+def mission(snapshot_path, work, commit, output):
+    meta, base = load_snapshot(snapshot_path)
+    if meta["branch"].casefold() in {"main", "master"}:
+        raise Rejected("Capture on a mission branch instead of main or master.")
+    if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
+        raise Rejected("Provide a commit message.")
+    work = directory(work)
+    output = outside(output, work)
+    prediction = outside(output.with_name("next-base.zip"), work)
+    if output.resolve() == prediction.resolve() or prediction.exists():
+        raise Rejected("Choose a fresh output directory for the mission and next-base.zip.")
+    paths = set(walk_work(work))
+    if base and not paths.intersection(base):
+        raise Rejected("WORK must be the matching repository root. Complete replacement is unsupported.")
+    new = paths - base.keys()
+    base_dirs = {part.casefold() for p in base for part in
+                 (parent.as_posix() for parent in Path(p).parents)}
+    candidates = sorted(p for p in new if not new_junk(p, base_dirs))
+    for path in candidates:
+        path_parts(path)
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        git(temp, "init", "--quiet", "--template=")
+        exclusions = ignored(temp, candidates, work=work)
+    skipped = new - (set(candidates) - exclusions)
+    paths -= skipped
+    check_paths(paths | base.keys())
+    files = read_tree(work, sorted(paths))
+    changes = []
+    payload = {}
+    for path in sorted(base.keys() | paths):
+        old, new_data = base.get(path), files.get(path)
+        if old == new_data:
+            continue
+        change = {"op": "A" if old is None else "D" if new_data is None else "M",
+                  "path": path}
+        if old is not None:
+            change["sha256"] = digest(old)
+        if new_data is not None:
+            change["new_sha256"] = digest(new_data)
+            payload[path] = new_data
+        changes.append(change)
+    if not changes:
+        raise Rejected("No transferable changes.")
+    manifest = dict(version=3, commit=commit, base=hashes(base), changes=changes,
+                    **identity(meta))
+    write_archive(output, "manifest.json", manifest, payload)
+    try:
+        expected = dict(version=3, parent=meta["head"], repo=meta["repo"],
+                        origin=meta["origin"], branch=meta["branch"])
+        write_archive(prediction, "expected.json", expected, files)
+    except BaseException:
+        output.unlink()
+        raise
+    return changes, sorted(skipped)
+
+
+@dataclass(frozen=True)
+class Change:
+    path: str
+    old: bytes | None
+    new: bytes | None
+
+
+def plan_changes(manifest, payload, base):
+    if manifest.get("base") != hashes(base):
+        raise Rejected("The complete tracked file inventory differs from the mission base.")
+    changes, commit = manifest.get("changes"), manifest.get("commit")
+    if (not isinstance(changes, list) or not changes
+            or not isinstance(commit, str) or not commit.strip() or "\0" in commit):
+        raise Rejected("Mission needs a commit message and at least one change.")
+    plan = []
+    seen = set()
+    needed = set()
+    for change in changes:
+        if not isinstance(change, dict):
+            raise Rejected("Each change must be an object.")
+        path, op = change.get("path"), change.get("op")
+        path_parts(path)
+        if (path in seen or op not in ("A", "M", "D")
+                or (op == "A") != (path not in base)):
+            raise Rejected(f"Duplicate or invalid change for {path!r}.")
+        seen.add(path)
+        old = base.get(path)
+        new = None if op == "D" else payload.get(path)
+        if old is not None and digest(old) != change.get("sha256"):
+            raise Rejected(f"Old hash mismatch for {path!r}.")
+        if op != "D":
+            needed.add(path)
+            if new is None or digest(new) != change.get("new_sha256"):
+                raise Rejected(f"Missing or corrupt payload for {path!r}.")
+        if old == new:
+            raise Rejected(f"Change has no effect: {path!r}.")
+        plan.append(Change(path, old, new))
+    if needed != payload.keys():
+        raise Rejected("Unexpected payload entries.")
+    check_paths(base.keys() | seen)
+    return plan
+
+
+def read_current(repo, path):
+    full = target(repo, path)
+    info = file_info(full)
+    if info is None:
+        return full, None, None
+    with full.open("rb") as stream:
+        data = stream.read(LIMIT + 1)
+    return full, data, stat.S_IMODE(info.st_mode)
+
+
+def confirm_target(repo, path, expected, mode):
+    full, current, current_mode = read_current(repo, path)
+    if current != expected or current_mode != mode:
+        raise Rejected(f"Target changed during application: {path!r}.")
+    return full
+
+
+def save_file(path, data, mode, *, replace, before_publish, on_publish):
+    # A complete staging file makes a failed write safe for the existing target.
+    fd, name = tempfile.mkstemp(prefix=".llm-bridge-", dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if mode is not None:
+            staged.chmod(mode)
+        before_publish()
+        if replace:
+            os.replace(staged, path)
+        else:
+            os.link(staged, path)  # Atomic create without overwriting an existing file.
+        on_publish()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def apply(repo, mission_path, *, operational=None):
+    repo = directory(repo)
+    operational = Path(operational or Path(__file__).parent).resolve()
+    if operational.is_relative_to(repo) or repo.is_relative_to(operational):
+        raise Rejected("Use a separate Bridge folder outside the development checkout.")
+    manifest, payload = package(mission_path, "manifest.json")
+    meta, index, paths = git_state(repo, clean=True)
+    if meta != identity(manifest):
+        raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
+    if meta["branch"].casefold() in {"main", "master"}:
+        raise Rejected("Switch to a mission branch in GitHub Desktop.")
+    verify_index_bytes(repo, index)
+    base = read_tree(repo, paths)
+    plan = plan_changes(manifest, payload, base)
+    additions = [c.path for c in plan if c.old is None]
+    if ignored(repo, additions):
+        raise Rejected("The mission includes ignored additions.")
+    modes = {}
+    for change in plan:
+        _, current, mode = read_current(repo, change.path)
+        if current != change.old:
+            raise Rejected(f"Target already exists or changed: {change.path!r}.")
+        modes[change.path] = mode
+
+    recovery = repo / ".git" / "llm-bridge-recovery"
+    try:
+        recovery.mkdir()
+    except FileExistsError as error:
+        raise Rejected(f"A Bridge operation or recovery is pending at {recovery}.") from error
+    keep_recovery = False
+    done = []
+    created = []
+    try:
+        original = {c.path: c.old for c in plan if c.old is not None}
+        write_archive(recovery / "original.zip", "recovery.json",
+                      dict(version=3, modes=modes, changes=manifest["changes"], **meta), original)
+        if (git_state(repo, clean=True) != (meta, index, paths)
+                or read_tree(repo, paths) != base or ignored(repo, additions)):
+            raise Rejected("Repository changed during validation.")
+        for change in sorted(plan, key=lambda row: row.new is not None):
+            if git_state(repo, clean=False) != (meta, index, paths):
+                raise Rejected("Git state changed during application.")
+            mode = modes[change.path]
+            full = confirm_target(repo, change.path, change.old, mode)
+            if change.new is None:
+                full.unlink()
+                done.append(change)
+            else:
+                for parent in reversed(full.parents):
+                    if parent != repo and parent.is_relative_to(repo) and file_info(parent) is None:
+                        parent.mkdir()
+                        created.append(parent)
+                save_file(full, change.new, mode, replace=change.old is not None,
+                          before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
+                          on_publish=lambda: done.append(change))
+
+        expected = dict(base)
+        for change in plan:
+            if change.new is None:
+                del expected[change.path]
+                if file_info(target(repo, change.path)) is not None:
+                    raise Rejected(f"Deletion verification failed: {change.path!r}.")
+            else:
+                expected[change.path] = change.new
+        if (git_state(repo, clean=False) != (meta, index, paths)
+                or read_tree(repo, expected) != expected
+                or set(nul(git(repo, "ls-files", "--others", "--exclude-standard", "-z"))) != set(additions)):
+            raise Rejected("Final repository state differs from the mission.")
+    except (Exception, KeyboardInterrupt) as error:
+        if not done and not created:
+            raise
+        problems = []
+        for change in reversed(done):
+            try:
+                full, current, mode = read_current(repo, change.path)
+                if current != change.new:
+                    raise Rejected(f"Target changed after Bridge wrote it: {change.path!r}.")
+                if change.old is None:
+                    full.unlink()
+                else:
+                    save_file(full, change.old, modes[change.path], replace=current is not None,
+                              before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
+                              on_publish=lambda: None)
+            except Exception as undo_error:
+                problems.append(str(undo_error))
+        for parent in reversed(created):
+            try:
+                parent.rmdir()
+            except OSError as undo_error:
+                problems.append(str(undo_error))
+        try:
+            if (git_state(repo, clean=True) != (meta, index, paths)
+                    or read_tree(repo, paths) != base
+                    or any(file_info(target(repo, path)) is not None for path in additions)):
+                raise Rejected("Original state could not be verified.")
+        except Exception as verification_error:
+            problems.append(str(verification_error))
+        keep_recovery = bool(problems)
+        if keep_recovery:
+            message = f"{error}. Recovery could not be verified. Preserve the checkout and {recovery}. "
+            raise ApplyFailed(message + " ".join(problems), restored=False, recovery=recovery) from error
+        raise ApplyFailed(f"{error}. Original tracked bytes and clean state verified.",
+                          restored=True) from error
+    finally:
+        if not keep_recovery:
+            try:
+                shutil.rmtree(recovery)
+            except OSError as error:
+                print(f"Bridge could not remove recovery files at {recovery}: {error}", file=sys.stderr)
+    return plan, manifest["commit"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, arguments in (
+        ("snapshot", ("repo", "output")), ("unpack", ("snapshot_path", "work")),
+        ("mission", ("snapshot_path", "work", "commit", "output")),
+        ("apply", ("repo", "mission_path")),
+    ):
+        command = commands.add_parser(name)
+        for argument in arguments:
+            command.add_argument(argument)
+    options = vars(parser.parse_args())
+    command = options.pop("command")
+    try:
+        if command in {"snapshot", "unpack"}:
+            meta = {"snapshot": snapshot, "unpack": unpack}[command](**options)
+            print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
+                             ensure_ascii=False))
+        elif command == "mission":
+            changes, skipped = mission(**options)
+            for change in changes:
+                print(change["op"], change["path"])
+            for path in skipped:
+                print("Skipped new ignored/cache file:", path)
+            print(f"Wrote {options['output']} and next-base.zip (prediction only).")
+        else:
+            changes, message = apply(**options)
+            print(f"APPLIED: verified {len(changes)} changes. Review in GitHub Desktop.")
+            print("Suggested commit message:", message)
+    except ApplyFailed as error:
+        print(error, file=sys.stderr)
+        return 5 if error.restored else 4
+    except (Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+        print(f"REJECTED: {error}", file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

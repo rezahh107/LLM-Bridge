@@ -1,0 +1,35 @@
+name: Verify
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - run: uv run --locked python -m unittest discover -s tests -v
+      - name: Smoke-test Windows launcher with uv-managed Python
+        if: runner.os == 'Windows'
+        env:
+          UV_PYTHON_PREFERENCE: only-managed
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.1.zip'
+          $stable = Join-Path $env:RUNNER_TEMP 'Bridge Stable v0.4.1'
+          git archive --format=zip -o $zip HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zip -DestinationPath $stable
+          & (Join-Path $stable 'Launch.cmd') --smoke
+          exit $LASTEXITCODE
