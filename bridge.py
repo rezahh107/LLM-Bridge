@@ -307,12 +307,12 @@ def encode(document):
     return json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
 
 
-def write_archive(output, metadata, document, files):
+def write_archive(output, metadata, document, files, *, exchange=True):
     output = Path(output)
     directory(output.parent)
     document_data = encode(document)
-    if (len(files) > 50000 or len(document_data) > 16 * 1024 * 1024
-            or sum(map(len, files.values())) + len(document_data) > LIMIT):
+    if exchange and (len(files) > 50000 or len(document_data) > 16 * 1024 * 1024
+                     or sum(map(len, files.values())) + len(document_data) > LIMIT):
         raise Rejected("Output exceeds the Protocol 3 package limits used by Bridge.")
     # Exclusive creation preserves any existing Owner file, even if it is ignored.
     with output.open("xb") as stream:
@@ -711,8 +711,11 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
         if describe is not None:
             describe({key: meta[key] for key in ("repo", "branch", "head")})
         original = {c.path: c.old for c in plan if c.old is not None}
+        # The base and mission were bounded before planning. Local backup
+        # metadata need not fit in the transfer package's size budget.
         write_archive(recovery / "original.zip", "recovery.json",
-                      dict(version=3, modes=modes, changes=manifest["changes"], **meta), original)
+                      dict(version=3, modes=modes, changes=manifest["changes"], **meta),
+                      original, exchange=False)
         if (git_state(repo, clean=True) != (meta, index, paths)
                 or read_tree(repo, paths) != base or ignored(repo, additions)):
             raise Rejected("Repository changed during validation.")

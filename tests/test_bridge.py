@@ -654,6 +654,24 @@ class Exchange(unittest.TestCase):
                 bridge.write_archive(self.output, "snapshot.json", meta, data)
         self.assertFalse(self.output.exists())
 
+    def test_backup_overhead_does_not_reduce_exchange_limit(self):
+        big = b"x" * 8192
+        put(self.repo, "large.dat", big)
+        self.git("add", "large.dat")
+        self.git("commit", "-qm", "large base")
+        self.prepare()
+        meta, files = bridge.load_snapshot(self.bundle)
+        limit = len(bridge.encode(meta)) + sum(map(len, files.values()))
+        (self.work / "large.dat").unlink()
+        for path in self.base:
+            if path != ".gitignore":
+                put(self.work, path, b"smaller")
+        with patch.object(bridge, "LIMIT", limit):
+            bridge.mission(self.bundle, self.work, "reduce", self.output, delete=["large.dat"])
+            self.apply()
+        self.assertFalse((self.repo / "large.dat").exists())
+        self.assertEqual((self.repo / "bin").read_bytes(), b"smaller")
+
     @unittest.skipUnless(os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
     def test_owner_gui_report_and_output_identity(self):
         import tkinter as tk
