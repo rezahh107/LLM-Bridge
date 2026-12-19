@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import ctypes
 import hashlib
 import json
@@ -132,7 +134,9 @@ class Exchange(unittest.TestCase):
         self.assertEqual(meta["base"], {p: sha(b) for p, b in self.base.items()})
         self.assertEqual(entries["files/bin"], b"\xff\n")
         put(self.repo, "build/private", b"owner")
-        self.assertIn("APPLIED", self.cli("apply", self.repo, self.output).stdout)
+        applied = self.cli("apply", self.repo, self.output).stdout
+        self.assertIn("Continuation READY", applied)
+        self.assertIn("Suggested commit message: Round", applied)
         self.assertEqual(tree(self.repo), expected | {"build/private": b"owner"})
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
@@ -542,6 +546,9 @@ class Exchange(unittest.TestCase):
                     bridge.apply(self.repo, self.output, operational=self.operational,
                                  notify=notices.append)
             self.assertTrue(outcome.exception.restored)
+            self.assertIs(outcome.exception.readiness, bridge.Readiness.CLEANUP_PENDING)
+            self.assertIn("Continuation CLEANUP_PENDING", str(outcome.exception))
+            self.assertEqual((recovery / "verified").read_bytes(), b"1")
             self.assertTrue((recovery / "original.zip").is_file())
             with self.assertRaisesRegex(bridge.Rejected, "recovery is pending"):
                 bridge.snapshot(self.repo, self.directory / "blocked.zip", notify=notices.append)
@@ -601,6 +608,150 @@ class Exchange(unittest.TestCase):
                 self.apply()
         self.assertFalse(outcome.exception.restored)
         self.assertEqual(stat.S_IMODE((self.repo / "a.txt").stat().st_mode), 0o755)
+
+    def test_git_noop_and_mixed_mission_restore_all_changes(self):
+        put(self.repo, ".gitattributes", b"README.md text eol=crlf\n")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-qm", "CRLF checkout policy")
+        (self.repo / "README.md").unlink()
+        self.git("restore", "README.md")
+        self.assertEqual(self.git("show", "HEAD:README.md"), "Verify with Python unittest.\n")
+        self.assertEqual((self.repo / "README.md").read_bytes(), b"Verify with Python unittest.\r\n")
+        before = tree(self.repo)
+        index = (self.repo / ".git/index").read_bytes()
+        head = self.git("rev-parse", "HEAD")
+        self.prepare()
+
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                put(self.work, "README.md", b"Verify with Python unittest.\n")
+                if mixed:
+                    put(self.work, "bin", b"\xffvalid\n")
+                self.make()
+                meta, payload = self.load_mission()
+                intended = {"files/README.md": b"Verify with Python unittest.\n"}
+                if mixed:
+                    intended["files/bin"] = b"\xffvalid\n"
+                self.assertEqual(payload, intended)
+                self.assertEqual({(c["op"], "files/" + c["path"]) for c in meta["changes"]},
+                                 {("M", name) for name in intended})
+                result = self.cli("apply", self.repo, self.output, ok=False)
+                self.assertEqual(result.returncode, 5)
+                self.assertIn("would record no change for 'README.md'", result.stderr)
+                self.assertEqual(tree(self.repo), before)
+                self.assertEqual((self.repo / ".git/index").read_bytes(), index)
+                self.assertEqual(self.git("rev-parse", "HEAD"), head)
+                self.assertFalse((self.repo / ".git/llm-bridge-recovery").exists())
+                self.output.unlink()
+                (self.directory / "next-base.zip").unlink()
+
+        # A real content change under the same policy remains recordable.
+        put(self.work, "README.md", b"A new check.\r\n")
+        self.make()
+        self.cli("apply", self.repo, self.output)
+        self.assertEqual((self.repo / "README.md").read_bytes(), b"A new check.\r\n")
+        self.assertEqual((self.repo / ".git/index").read_bytes(), index)
+        self.git("add", "-A")
+        self.assertEqual(self.git("show", ":README.md"), "A new check.\n")
+        self.git("commit", "-qm", "New check")
+        self.assertEqual(self.git("show", "HEAD:README.md"), "A new check.\n")
+        checkout = self.directory / "fresh"
+        self.git("clone", "--no-local", ".", str(checkout))
+        self.assertEqual((checkout / "README.md").read_bytes(), b"A new check.\r\n")
+        fresh = self.directory / "fresh.zip"
+        self.cli("snapshot", self.repo, fresh)
+        meta, files = bridge.load_snapshot(fresh)
+        self.assertEqual(meta["head"], self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(files["README.md"], (checkout / "README.md").read_bytes())
+
+    def test_applied_cleanup_pending_exits_nonzero_until_retired(self):
+        self.prepare()
+        expected = self.changes()
+        self.make()
+        recovery = self.repo / ".git/llm-bridge-recovery"
+        rename = Path.rename
+
+        def lock_recovery(path, *args, **kwargs):
+            if path == recovery:
+                raise PermissionError("test: active backup is held")
+            return rename(path, *args, **kwargs)
+
+        with patch.object(Path, "rename", lock_recovery), patch.object(
+            sys, "argv", ["bridge.py", "apply", str(self.repo), str(self.output)]
+        ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = bridge.main()
+        self.assertEqual(code, 6)
+        self.assertIn("Applied and verified", out.getvalue())
+        self.assertIn("CLEANUP_PENDING", out.getvalue())
+        self.assertNotIn("Suggested commit message", out.getvalue())
+        self.assertEqual((recovery / "verified").read_bytes(), b"1")
+        self.assertEqual(tree(self.repo), expected)
+        fresh = self.directory / "fresh.zip"
+        with self.assertRaisesRegex(bridge.Rejected, "uncommitted changes"):
+            bridge.snapshot(self.repo, fresh)
+        self.assertFalse(recovery.exists())
+        self.assertFalse(fresh.exists())
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Resume after cleanup")
+        bridge.snapshot(self.repo, fresh)
+        self.assertEqual(bridge.load_snapshot(fresh)[1], expected)
+
+    def test_retired_backup_does_not_block_continuation(self):
+        self.prepare()
+        expected = self.changes()
+        self.make()
+        notices = []
+        rmtree = bridge.shutil.rmtree
+
+        def lock_retired(path, *args, **kwargs):
+            if Path(path).name.startswith("llm-bridge-finished-"):
+                raise PermissionError("test: retired backup is held")
+            return rmtree(path, *args, **kwargs)
+
+        with patch.object(bridge.shutil, "rmtree", side_effect=lock_retired):
+            result = bridge.apply(self.repo, self.output, operational=self.operational,
+                                  notify=notices.append)
+        self.assertIs(result.readiness, bridge.Readiness.READY)
+        self.assertEqual(result.commit_message, "Round")
+        self.assertEqual(tree(self.repo), expected)
+        self.assertFalse((self.repo / ".git/llm-bridge-recovery").exists())
+        retired, = (self.repo / ".git").glob("llm-bridge-finished-*")
+        self.assertTrue((retired / "original.zip").is_file())
+        self.assertTrue(any("private backup" in notice for notice in notices))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Continue with retired backup")
+        bridge.snapshot(self.repo, self.directory / "fresh.zip")
+
+    def test_marker_failure_applies_bytes_and_blocks_continuation(self):
+        self.prepare()
+        expected = self.changes()
+        self.make()
+        before_index = (self.repo / ".git/index").read_bytes()
+        recovery = self.repo / ".git/llm-bridge-recovery"
+        replace = Path.replace
+
+        def fail_marker(path, target):
+            if target == recovery / "verified":
+                raise PermissionError(13, "injected marker publication failure")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", fail_marker), patch.object(
+            sys, "argv", ["bridge.py", "apply", str(self.repo), str(self.output)]
+        ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = bridge.main()
+        self.assertEqual(tree(self.repo), expected)
+        self.assertEqual((self.repo / ".git/index").read_bytes(), before_index)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+        self.assertTrue((recovery / "original.zip").is_file())
+        self.assertFalse((recovery / "verified").exists())
+        self.assertEqual((recovery / "verified.tmp").read_bytes(), b"1")
+        self.assertEqual(code, 6, out.getvalue() + err.getvalue())
+        self.assertIn("REVIEW_REQUIRED", out.getvalue())
+        self.assertIn("before committing or retrying", out.getvalue())
+        self.assertNotIn("Suggested commit message", out.getvalue())
+        self.cli("apply", self.repo, self.output, ok=False)
+        self.cli("snapshot", self.repo, self.directory / "blocked.zip", ok=False)
+        self.assertEqual(tree(self.repo), expected)
 
     def test_safecrlf_and_actual_commit_oracle(self):
         self.prepare()
@@ -830,9 +981,45 @@ class Exchange(unittest.TestCase):
         self.assertIn("D delete", report)
         interface.copy.invoke()
         self.assertIn("cleanup is pending", window.clipboard_get())
-        interface.copy_commit.invoke()
-        self.assertEqual(window.clipboard_get(), "Round")
+        self.assertIn("CLEANUP_PENDING", window.clipboard_get())
+        self.assertTrue(interface.copy_commit.instate(["disabled"]))
         self.assertIsNone(interface.output)
+
+        # Once the active slot can be retired, the regular dirty-tree check
+        # tells the Owner to review and commit before capturing again.
+        with patch.object(app.filedialog, "asksaveasfilename",
+                          return_value=str(self.directory / "cleanup.zip")):
+            interface.capture()
+        self.assertIn("uncommitted changes", finish())
+        self.assertFalse((self.repo / ".git/llm-bridge-recovery").exists())
+
+        self.git("add", "-A")
+        self.git("commit", "-qm", "First round")
+        second = self.directory / "second"
+        second.mkdir()
+        snap, work, output = (second / name for name in ("snapshot.zip", "work", "mission.zip"))
+        bridge.snapshot(self.repo, snap)
+        bridge.unpack(snap, work)
+        put(work, "bin", b"second round")
+        bridge.mission(snap, work, "Second round", output)
+        replace = Path.replace
+
+        def marker_denied(path, target):
+            if target.name == "verified":
+                raise PermissionError("test: marker publication denied")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", marker_denied):
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(output)):
+                interface.receive()
+            report = finish()
+        self.assertIn("Applied and verified", report)
+        self.assertIn("REVIEW_REQUIRED", report)
+        interface.copy.invoke()
+        self.assertIn("before committing or retrying", window.clipboard_get())
+        self.assertTrue(interface.copy_commit.instate(["disabled"]))
+        self.assertEqual((self.repo / "bin").read_bytes(), b"second round")
+
         other = self.directory / "another"
         other.mkdir()
         with patch.object(app.filedialog, "askdirectory", return_value=str(other)):

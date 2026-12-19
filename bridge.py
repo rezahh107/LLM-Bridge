@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import json
 import os
@@ -37,12 +38,34 @@ class Rejected(ValueError):
     """Validation failed before applying any changes."""
 
 
+class Readiness(Enum):
+    READY = "READY"
+    CLEANUP_PENDING = "CLEANUP_PENDING"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+
+    def guidance(self, *, applied=False):
+        if self is Readiness.CLEANUP_PENDING:
+            step = ("Close other tools using the repository, then retry Capture in Bridge "
+                    "to finish cleanup before committing.")
+            if applied:
+                step += (" If Capture then reports uncommitted changes, review and commit the applied "
+                         "changes in GitHub Desktop before capturing again.")
+        elif self is Readiness.REVIEW_REQUIRED:
+            step = "Keep the checkout and its private backup. Share this result before committing or retrying."
+        elif applied:
+            step = "Review in GitHub Desktop, commit, then capture a fresh snapshot."
+        else:
+            step = "Resolve the reported cause before retrying."
+        return f"Continuation {self.value}. {step}"
+
+
 class ApplyFailed(RuntimeError):
-    def __init__(self, message, *, restored, recovery=None):
+    def __init__(self, message, *, restored, readiness, recovery=None):
         self.restored = restored
+        self.readiness = readiness
         self.recovery = recovery
         status = "ROLLED_BACK" if restored else "PARTIAL"
-        super().__init__(f"{status}: {message}")
+        super().__init__(f"{status}: {message}\n{readiness.guidance()}")
 
 
 def diagnostic(error):
@@ -584,6 +607,17 @@ class Change:
     new: bytes | None
 
 
+@dataclass(frozen=True)
+class ApplyResult:
+    changes: list[Change]
+    commit_message: str
+    readiness: Readiness
+
+    def summary(self):
+        return (f"Applied and verified {len(self.changes)} changes. "
+                + self.readiness.guidance(applied=True))
+
+
 def plan_changes(manifest, payload, base):
     if manifest.get("base") != hashes(base):
         raise Rejected("The complete tracked file inventory differs from the mission base.")
@@ -677,9 +711,7 @@ def retire_recovery(recovery, notify):
     try:
         recovery.rename(retired)
     except OSError as error:
-        report_notice(notify, "Verified operation, but recovery cleanup is pending. "
-                      "Close other tools using the repository and retry in Bridge. "
-                      + diagnostic(error))
+        report_notice(notify, "Recovery cleanup is pending. " + diagnostic(error))
         return False
     try:
         shutil.rmtree(retired)
@@ -690,20 +722,36 @@ def retire_recovery(recovery, notify):
     return True
 
 
+def finish_recovery(recovery, notify):
+    temporary = recovery / "verified.tmp"
+    try:
+        # Publish the marker only after the write and close both succeed.
+        with temporary.open("xb") as marker:
+            marker.write(b"1")
+        temporary.replace(recovery / "verified")
+    except OSError as error:
+        report_notice(notify, "Bridge could not record recovery completion. " + diagnostic(error))
+        return Readiness.REVIEW_REQUIRED
+    if retire_recovery(recovery, notify):
+        return Readiness.READY
+    return Readiness.CLEANUP_PENDING
+
+
 def require_ready(repo, notify):
     recovery = recovery_path(repo)
     info = file_info(recovery)
     if info is None:
         return
+    readiness = Readiness.REVIEW_REQUIRED
     if stat.S_ISDIR(info.st_mode):
         marker = recovery / "verified"
         result = file_info(marker)
         if (result is not None and stat.S_ISREG(result.st_mode)
-                and result.st_size == 1 and marker.read_bytes() == b"1"
-                and retire_recovery(recovery, notify)):
-            return
-    raise Rejected(f"Bridge recovery is pending in {repo.name}. Close other repository tools and "
-                   "retry. If this remains, keep the files and share this report before committing.")
+                and result.st_size == 1 and marker.read_bytes() == b"1"):
+            if retire_recovery(recovery, notify):
+                return
+            readiness = Readiness.CLEANUP_PENDING
+    raise Rejected(f"Bridge recovery is pending in {repo.name}. {readiness.guidance()}")
 
 
 def git_attributes(repo, paths, name):
@@ -747,12 +795,12 @@ def verify_commit_effect(repo, index, expected, updated, before_filters):
         if path not in updated:
             if oid != previous[path]:
                 raise Rejected(f"Git would also change unchanged file {path!r}. Split the policy change.")
+        elif oid == previous.get(path):
+            raise Rejected(f"Git would record no change for {path!r} under the current attributes.")
         elif oid != raw:
             if oid != git_blob(data.replace(b"\r\n", b"\n"), algorithm):
                 raise Rejected(f"Git would transform the content of {path!r} before commit.")
             normalized.append(path)
-            if oid == previous.get(path):
-                raise Rejected(f"Git would record no change for {path!r} after line-ending normalization.")
     return normalized
 
 
@@ -793,6 +841,7 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
     except FileExistsError as error:
         raise Rejected(f"A Bridge operation or recovery is pending at {recovery}.") from error
     verified = False
+    rollback = None
     started_mutation = False
     done = []
     published_modes = {}
@@ -877,24 +926,21 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
         except Exception as verification_error:
             problems.append(failure_detail(verification_error))
         if problems:
-            message = (f"{failure_detail(error)}. Recovery could not be verified. "
-                       "Preserve the checkout and its private backup before retrying. ")
-            raise ApplyFailed(message + " ".join(problems), restored=False, recovery=recovery) from error
+            message = f"{failure_detail(error)}. Recovery could not be verified. "
+            raise ApplyFailed(message + " ".join(problems), restored=False,
+                              readiness=Readiness.REVIEW_REQUIRED, recovery=recovery) from error
         verified = True
-        raise ApplyFailed(f"{failure_detail(error)}. Original tracked bytes and clean state verified.",
-                          restored=True) from error
+        rollback = error
     finally:
         if verified:
-            try:
-                with (recovery / "verified").open("xb") as marker:
-                    marker.write(b"1")
-            except OSError as error:
-                report_notice(notify, "Bridge could not record recovery completion. "
-                              "Preserve the repository and share this report before retrying. "
-                              + diagnostic(error))
-            else:
-                retire_recovery(recovery, notify)
-    return plan, manifest["commit"]
+            readiness = finish_recovery(recovery, notify)
+    if rollback is not None:
+        raise ApplyFailed(
+            f"{failure_detail(rollback)}. Original tracked bytes and clean state verified.",
+            restored=True, readiness=readiness,
+            recovery=None if readiness is Readiness.READY else recovery,
+        ) from rollback
+    return ApplyResult(plan, manifest["commit"], readiness)
 
 
 def main():
@@ -929,12 +975,14 @@ def main():
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
         else:
             base_identity = {}
-            changes, message = apply(**options, describe=base_identity.update)
-            print(f"APPLIED: verified {len(changes)} changes. Review in GitHub Desktop.")
+            result = apply(**options, describe=base_identity.update)
+            print("APPLIED: " + result.summary())
             print(json.dumps(base_identity, ensure_ascii=False))
-            for change in changes:
+            for change in result.changes:
                 print("A" if change.old is None else "D" if change.new is None else "M", change.path)
-            print("Suggested commit message:", message)
+            if result.readiness is not Readiness.READY:
+                return 6
+            print("Suggested commit message:", result.commit_message)
     except ApplyFailed as error:
         print(error, file=sys.stderr)
         return 5 if error.restored else 4
