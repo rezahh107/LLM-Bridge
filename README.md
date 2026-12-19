@@ -19,11 +19,14 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 ## Operation results
 
 - **Rejected** means validation stopped before changing repository files. A wrong origin, changed branch, newer commit or different file bytes require the correct checkout or a fresh snapshot and mission. A dirty checkout requires preserving your changes before retrying.
-- **Applied** means Bridge checked the actual bytes, deletions and new files. Bridge checks how Git will record the affected content and reports permitted line-ending normalization. Review the result in GitHub Desktop and run the project's own checks before committing or executing specialist code.
+- **Applied** means Bridge checked the actual bytes, deletions and new files. Bridge checks how Git will record the affected content and reports permitted line-ending normalization. When continuation is **Ready**, review the result in GitHub Desktop and run the project's own checks before committing or executing specialist code.
 - **Rolled back** means Bridge verified original tracked bytes and a clean Git state after a failed apply.
 - **Partial** means restoration could not be verified. Leave the checkout and its private backup in place. Copy the report to your specialist before committing or retrying. Bridge blocks capture and apply while recovery is unverified.
 - **Could not confirm the result** means Bridge could not establish the outcome. Keep the checkout and send **Copy result** before retrying. Diagnostic details include the operation and relevant error codes and locations in Bridge.
-- **Cleanup pending** after a verified operation means a backup is still in use. Close other tools using the repository and retry in Bridge. Bridge can clear a verified backup automatically. If the warning persists, copy its report to your specialist.
+- **Cleanup pending** means the result was verified and the active recovery slot still needs cleanup. Close other tools using the repository, then retry Capture in Bridge before committing. Once Capture reports uncommitted changes, review and commit the applied changes and capture again.
+- **Review required** means recovery could not be verified or Bridge could not record its verification. Keep the checkout and its private backup and share the report before committing or retrying. Bridge withholds the suggested commit message while continuation is blocked.
+
+The Apply CLI returns exit code 0 for an applied result with continuation ready and 6 for an applied result with continuation blocked. Rollback and partial operation keep their existing exit codes 5 and 4.
 
 Send an ignore-rule change in its own mission before sending additions that need the rule change. Changed files requiring an external Git content filter or a non-line-ending transformation are outside the verified local workflow. A raw-only edit that Git would erase during staging is rejected.
 

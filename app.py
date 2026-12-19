@@ -115,8 +115,7 @@ class App:
         notices, identity = [], {}
         commit = ""
         try:
-            changes, commit = bridge.apply(repo, path, notify=notices.append,
-                                           describe=identity.update)
+            applied = bridge.apply(repo, path, notify=notices.append, describe=identity.update)
         except bridge.ApplyFailed as error:
             result = str(error)
         except bridge.Rejected as error:
@@ -125,10 +124,11 @@ class App:
             result = uncertain_failure(error)
         else:
             paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
-                              for c in changes)
-            result = (f"Applied and verified {len(changes)} changes. Review in GitHub Desktop, "
-                      f"commit, then capture a fresh snapshot.\n\n{paths}\n\n"
-                      f"Suggested commit message\n{commit}")
+                              for c in applied.changes)
+            result = applied.summary() + "\n\n" + paths
+            if applied.readiness is bridge.Readiness.READY:
+                commit = applied.commit_message
+                result += f"\n\nSuggested commit message\n{commit}"
         context = operation_context("Apply", repo, path, identity)
         return with_notices(result + "\n\n" + context, notices), commit, None
 
