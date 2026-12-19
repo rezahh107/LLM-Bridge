@@ -68,7 +68,7 @@ jobs:
           uv run --locked python scripts/release_package.py build $env:RELEASE_TAG $env:GITHUB_SHA dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $env:GITHUB_SHA
+          uv run --locked python tests/qualify_delivery.py $zip $env:GITHUB_SHA --operational
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/Bridge Release"
           $stable = (Get-ChildItem "$env:RUNNER_TEMP/Bridge Release" -Directory | Select-Object -First 1).FullName
