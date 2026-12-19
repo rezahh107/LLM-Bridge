@@ -687,6 +687,34 @@ class Exchange(unittest.TestCase):
         self.assertEqual(tree(self.repo), self.base | {"a.txt": b"unrelated edit",
                                                       "binary/reference.pyc": b"required"})
 
+    def test_ignored_environment_link_is_skipped_without_traversal(self):
+        put(self.repo, ".gitignore", b"build/\n.venv/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore local test environment")
+        self.prepare()
+        put(self.work, "a.txt", b"changed")
+        environment = self.work / ".venv"
+        environment.mkdir()
+        outside = self.directory / "outside"
+        put(outside, "private.txt", b"must stay outside")
+        link = environment / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                           check=True, capture_output=True)
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.make()
+        _, entries = self.load_mission()
+        self.assertEqual(entries, {"files/a.txt": b"changed"})
+        self.assertEqual((outside / "private.txt").read_bytes(), b"must stay outside")
+        self.output.unlink()
+        (self.directory / "next-base.zip").unlink()
+        put(self.work, ".gitignore", b"build/\n")
+        result = self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
+        self.assertIn("Linked or special filesystem entry", result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_diagnostics_preserve_cause_and_os_code_without_secrets(self):
         try:
             try:

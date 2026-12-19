@@ -446,16 +446,25 @@ def unpack(snapshot_path, work):
 
 
 def walk_work(work):
-    files = []
+    files, unsafe = set(), {}
     for folder, dirs, names in os.walk(work, onerror=fail_walk):
         if Path(folder) == work and ".git" in dirs:
             dirs.remove(".git")
         for name in dirs + names:
             full = Path(folder) / name
-            file_info(full)
-            if name in names:
-                files.append(full.relative_to(work).as_posix())
-    return files
+            relative = full.relative_to(work).as_posix()
+            try:
+                file_info(full)
+            except Rejected as error:
+                # The path itself can be compared with ignore rules. Its
+                # contents must never be enumerated or used as mission input.
+                unsafe[relative] = error
+                if name in dirs:
+                    dirs.remove(name)
+            else:
+                if name in names:
+                    files.add(relative)
+    return files, unsafe
 
 
 def fail_walk(error):
@@ -486,7 +495,13 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
     prediction = outside(output.with_name("next-base.zip"), work)
     if output.resolve() == prediction.resolve() or prediction.exists():
         raise Rejected("Choose a fresh output directory for the mission and next-base.zip.")
-    paths = set(walk_work(work))
+    paths, unsafe = walk_work(work)
+    base_dirs = {part.casefold() for p in base for part in
+                 (parent.as_posix() for parent in Path(p).parents)}
+    base_names = {p.casefold() for p in base} | base_dirs
+    for path, error in unsafe.items():
+        if path.casefold() in base_names:
+            raise error
     missing = base.keys() - paths
     if missing != set(delete):
         raise Rejected("Confirm every intentionally removed tracked path with --delete. "
@@ -495,19 +510,19 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
     required = set(include)
     if not required <= new:
         raise Rejected("--include must name new files present in Work.")
-    base_dirs = {part.casefold() for p in base for part in
-                 (parent.as_posix() for parent in Path(p).parents)}
     cache = {p for p in new if new_junk(p, base_dirs)}
     discarded = set(skip)
     if not discarded <= cache or discarded & required:
         raise Rejected("--skip must name new cache-like files and cannot overlap --include.")
-    candidates = sorted(new)
-    for path in candidates:
+    for path in new | unsafe.keys():
         path_parts(path)
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         git(temp, "init", "--quiet", "--template=")
-        exclusions = ignored(temp, candidates, work=work)
+        exclusions = ignored(temp, sorted(new | unsafe.keys()), work=work)
+        for path, error in unsafe.items():
+            if path not in exclusions:
+                raise error
         if required & exclusions:
             raise Rejected("Required additions match the edited repository's .gitignore: "
                            + ", ".join(sorted(required & exclusions)))
@@ -529,7 +544,7 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
             raise Rejected("The snapshot's ignore rules still exclude these additions. "
                            "Send the ignore-rule change in its own mission first: "
                            + ", ".join(sorted(transition)))
-    skipped = new - set(candidates)
+    skipped = (new | unsafe.keys()) - set(candidates)
     paths -= skipped
     check_paths(paths | base.keys())
     files = read_tree(work, sorted(paths))
@@ -661,15 +676,17 @@ def retire_recovery(recovery, notify):
     retired = recovery.with_name(f"llm-bridge-finished-{uuid4().hex}")
     try:
         recovery.rename(retired)
-    except OSError:
+    except OSError as error:
         report_notice(notify, "Verified operation, but recovery cleanup is pending. "
-                      "Close other tools using the repository and retry in Bridge.")
+                      "Close other tools using the repository and retry in Bridge. "
+                      + diagnostic(error))
         return False
     try:
         shutil.rmtree(retired)
-    except OSError:
+    except OSError as error:
         report_notice(notify, "The repository can continue. A private backup from a completed "
-                      f"operation remains at {retired}. Share the report, not the backup.")
+                      f"operation remains in {retired.name}. Share the report, not the backup. "
+                      + diagnostic(error))
     return True
 
 
@@ -871,9 +888,10 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
             try:
                 with (recovery / "verified").open("xb") as marker:
                     marker.write(b"1")
-            except OSError:
+            except OSError as error:
                 report_notice(notify, "Bridge could not record recovery completion. "
-                              "Preserve the repository and share this report before retrying.")
+                              "Preserve the repository and share this report before retrying. "
+                              + diagnostic(error))
             else:
                 retire_recovery(recovery, notify)
     return plan, manifest["commit"]
