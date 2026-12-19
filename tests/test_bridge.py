@@ -610,12 +610,15 @@ class Exchange(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.repo / "a.txt").stat().st_mode), 0o755)
 
     def test_git_noop_and_mixed_mission_restore_all_changes(self):
+        def blob(ref):
+            return subprocess.check_output(["git", "-C", str(self.repo), "cat-file", "blob", ref])
+
         put(self.repo, ".gitattributes", b"README.md text eol=crlf\n")
         self.git("add", ".gitattributes")
         self.git("commit", "-qm", "CRLF checkout policy")
         (self.repo / "README.md").unlink()
         self.git("restore", "README.md")
-        self.assertEqual(self.git("show", "HEAD:README.md"), "Verify with Python unittest.\n")
+        self.assertEqual(blob("HEAD:README.md"), b"Verify with Python unittest.\n")
         self.assertEqual((self.repo / "README.md").read_bytes(), b"Verify with Python unittest.\r\n")
         before = tree(self.repo)
         index = (self.repo / ".git/index").read_bytes()
@@ -652,9 +655,9 @@ class Exchange(unittest.TestCase):
         self.assertEqual((self.repo / "README.md").read_bytes(), b"A new check.\r\n")
         self.assertEqual((self.repo / ".git/index").read_bytes(), index)
         self.git("add", "-A")
-        self.assertEqual(self.git("show", ":README.md"), "A new check.\n")
+        self.assertEqual(blob(":README.md"), b"A new check.\n")
         self.git("commit", "-qm", "New check")
-        self.assertEqual(self.git("show", "HEAD:README.md"), "A new check.\n")
+        self.assertEqual(blob("HEAD:README.md"), b"A new check.\n")
         checkout = self.directory / "fresh"
         self.git("clone", "--no-local", ".", str(checkout))
         self.assertEqual((checkout / "README.md").read_bytes(), b"A new check.\r\n")
