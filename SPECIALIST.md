@@ -1,8 +1,8 @@
 # Offline specialist workflow
 
-You need Python 3.12+ and Git in your sandbox. Use the supplied stable `bridge.py` beside the Snapshot ZIP. The original GitHub repository is unnecessary. The snapshot can contain private information. Keep it and generated missions inside the authorized exchange.
+You need Python 3.12 and Git in your sandbox. Use the supplied stable `bridge.py` beside the Snapshot ZIP. The original GitHub repository is unnecessary. The snapshot can contain private information. Keep it and generated missions inside the authorized exchange.
 
-1. Unpack into a fresh directory. This checks archive paths, metadata and the complete byte inventory.
+1. Unpack into a fresh directory. This checks paths, metadata and the complete byte inventory. Keep the generated `work.bridge-base` receipt beside Work. Mission generation requires a completed unpack of the same snapshot. Use a new directory after an interrupted unpack.
 
    ```sh
    python bridge.py unpack snapshot.zip work
@@ -15,7 +15,9 @@ You need Python 3.12+ and Git in your sandbox. Use the supplied stable `bridge.p
    python bridge.py mission snapshot.zip work "Fix the documented workflow" mission.zip
    ```
 
-4. Review the added, modified, deleted and skipped paths. Return `mission.zip` and your engineering/test results. `next-base.zip` predicts the exact file bytes after apply. Begin the next round from a fresh captured snapshot after the Owner commits.
+   Repeat `--delete PATH` for every intentional deletion. If Bridge reports unexplained missing files, restore them from the snapshot before generating a mission. Repeat `--include PATH` for required new files that look like cache files. It cannot override the repository's ignore rules. Send changes to ignore rules separately before additions newly permitted by those changes.
+
+4. Compare the added, modified, deleted and skipped paths to your independent list of intended changes. Reopen the generated ZIP and check it before sending. Return `mission.zip` and your engineering/test results. `next-base.zip` predicts the exact file bytes after apply. Begin the next round from a fresh captured snapshot after the Owner commits.
 
 ## Protocol 3
 
@@ -29,6 +31,6 @@ A Mission is a ZIP with UTF-8 `manifest.json` and payloads under `files/`. The J
 | `M` | `sha256`, `new_sha256` | New bytes |
 | `D` | `sha256` | None |
 
-Hash exact bytes, including CRLF and binary data. The generator ignores new repository-ignored files and new cache files, while comparing every existing tracked file. Additions in a cache-like directory that already contains tracked files are eligible unless ignored. Use a dedicated branch and ordinary relative file paths compatible with Windows. Split case-only renames and file/directory changes into separately captured rounds with an intermediate path. File permissions are outside Protocol 3. Invoke new scripts through their interpreter when executable mode matters.
+Hash exact bytes, including CRLF and binary data. The generator reports skipped new repository-ignored files and cache files. Only ignore rules from transferred repository content participate on the specialist side. Owner-side local and global ignore rules still protect the destination. Additions in a cache-like directory that already contains tracked files are eligible unless ignored. Use a dedicated branch and ordinary relative file paths compatible with Windows. Split case-only renames and file/directory changes into separately captured rounds with an intermediate path. File permissions are outside Protocol 3. Invoke new scripts through their interpreter when executable mode matters.
 
-Git clean filters and checkout attributes can affect bytes after commit or checkout. Use a fresh snapshot for the next round and investigate any difference before generating another mission.
+Git checkout attributes can change the representation after a commit and fresh checkout. Bridge reports permitted line-ending normalization, rejects changes that Git would erase, and blocks affected files that require external content filters or other unverified transformations. Use the fresh snapshot after commit for the next round.

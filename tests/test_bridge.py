@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import warnings
@@ -95,7 +96,8 @@ class Exchange(unittest.TestCase):
         return desired
 
     def make(self):
-        return self.cli("mission", self.bundle, self.work, "Round", self.output)
+        return self.cli("mission", self.bundle, self.work, "Round", self.output,
+                        *(["--delete", "delete"] if not (self.work / "delete").exists() else []))
 
     def apply(self):
         return bridge.apply(self.repo, self.output, operational=self.operational)
@@ -279,6 +281,7 @@ class Exchange(unittest.TestCase):
         put(self.work, "delete/child", b"invalid")
         self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
         shutil.rmtree(self.work)
+        self.work.with_name(self.work.name + ".bridge-base").unlink()
         self.cli("unpack", self.bundle, self.work)
         (self.work / "a.txt").rename(self.work / "tmp")
         (self.work / "tmp").rename(self.work / "A.TXT")
@@ -433,12 +436,281 @@ class Exchange(unittest.TestCase):
                 for path, data in desired.items():
                     put(work, path, data)
                 put(work, "build/out", b"ignored")
-                self.cli("mission", snap, work, "generated", out)
+                self.cli("mission", snap, work, "generated", out,
+                         *(["--delete", "delete"] if number == 0 else []))
                 self.cli("apply", self.repo, out)
                 self.assertEqual(tree(self.repo), desired)
                 self.git("add", "-A")
                 self.git("commit", "-qm", "generated round")
                 self.base = desired
+
+    def test_work_provenance_and_explicit_deletion(self):
+        self.cli("snapshot", self.repo, self.bundle)
+        original_open = Path.open
+
+        def interrupted_unpack(path, *args, **kwargs):
+            if path == self.work / "bin":
+                raise OSError("injected extraction failure")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", interrupted_unpack), self.assertRaises(OSError):
+            bridge.unpack(self.bundle, self.work)
+        self.assertTrue((self.work / "a.txt").is_file())
+        self.assertFalse(bridge.work_receipt(self.work).exists())
+        self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
+        self.work = self.directory / "fresh-work"
+        bridge.unpack(self.bundle, self.work)
+        (self.work / "delete").unlink()
+        failure = self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
+        self.assertIn("--delete", failure.stderr)
+        self.assertFalse(self.output.exists())
+        self.cli("mission", self.bundle, self.work, "message", self.output, "--delete", "delete")
+        self.apply()
+        self.assertEqual(tree(self.repo), {p: b for p, b in self.base.items() if p != "delete"})
+
+    def test_intent_and_prediction_under_specialist_global_ignore(self):
+        self.prepare()
+        put(self.work, "needed.dat", b"\x00\r\n")
+        put(self.work, "assets/reference.pyc", b"deliberate binary fixture")
+        put(self.work, "__pycache__/scratch.pyc", b"disposable")
+        global_rules = self.directory / "ignore-global"
+        global_rules.write_text("*.dat\n", encoding="utf-8")
+        config = self.directory / "gitconfig"
+        config.write_text(f'[core]\nexcludesFile = "{global_rules.as_posix()}"\n', encoding="utf-8")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            result = self.cli("mission", self.bundle, self.work, "message", self.output,
+                              "--include", "assets/reference.pyc")
+        self.assertIn("__pycache__/scratch.pyc", result.stdout)
+        expected_additions = {"needed.dat": b"\x00\r\n",
+                              "assets/reference.pyc": b"deliberate binary fixture"}
+        meta, payload = self.load_mission()
+        self.assertEqual({(c["op"], c["path"]) for c in meta["changes"]},
+                         {("A", p) for p in expected_additions})
+        self.assertEqual(payload, {"files/" + p: b for p, b in expected_additions.items()})
+        with zipfile.ZipFile(self.directory / "next-base.zip") as archive:
+            prediction = {p[6:]: archive.read(p) for p in archive.namelist() if p.startswith("files/")}
+        self.assertEqual(prediction, self.base | expected_additions)
+        self.apply()
+        self.assertEqual(tree(self.repo), self.base | expected_additions)
+
+    def test_ignore_policy_change_uses_two_rounds(self):
+        self.prepare()
+        put(self.work, ".gitignore", b"")
+        put(self.work, "build/needed", b"data")
+        failure = self.cli("mission", self.bundle, self.work, "message", self.output,
+                           "--include", "build/needed", ok=False)
+        self.assertIn("own mission first", failure.stderr)
+        self.assertFalse(self.output.exists())
+        (self.work / "build/needed").unlink()
+        self.make()
+        self.apply()
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Change ignore rules")
+        folder = self.directory / "second"
+        folder.mkdir()
+        snap, work, out = (folder / f for f in ("snapshot.zip", "work", "mission.zip"))
+        self.cli("snapshot", self.repo, snap)
+        self.cli("unpack", snap, work)
+        put(work, "build/needed", b"data")
+        self.cli("mission", snap, work, "message", out, "--include", "build/needed")
+        self.cli("apply", self.repo, out)
+        self.assertEqual(tree(self.repo), self.base | {".gitignore": b"", "build/needed": b"data"})
+
+    def test_verified_recovery_retries_cleanup(self):
+        self.prepare()
+        self.changes()
+        self.make()
+        save, rename = bridge.save_file, Path.rename
+        recovery = self.repo / ".git/llm-bridge-recovery"
+        notices = []
+
+        def locked_recovery(path, *args, **kwargs):
+            if path == recovery:
+                raise PermissionError("test: cleanup blocked")
+            return rename(path, *args, **kwargs)
+
+        def fail_bin(path, *args, **kwargs):
+            if path == self.repo / "bin":
+                raise PermissionError("test: write blocked")
+            return save(path, *args, **kwargs)
+
+        with patch.object(Path, "rename", locked_recovery):
+            with patch.object(bridge, "save_file", side_effect=fail_bin):
+                with self.assertRaises(bridge.ApplyFailed) as outcome:
+                    bridge.apply(self.repo, self.output, operational=self.operational,
+                                 notify=notices.append)
+            self.assertTrue(outcome.exception.restored)
+            self.assertTrue((recovery / "original.zip").is_file())
+            with self.assertRaisesRegex(bridge.Rejected, "recovery is pending"):
+                bridge.snapshot(self.repo, self.directory / "blocked.zip", notify=notices.append)
+        self.assertEqual(tree(self.repo), self.base)
+        self.assertTrue(any("cleanup is pending" in n for n in notices))
+        bridge.snapshot(self.repo, self.directory / "recovered.zip")
+        self.assertFalse(recovery.exists())
+        self.apply()
+
+    def test_crash_recovery_blocks_clean_capture(self):
+        recovery = self.repo / ".git/llm-bridge-recovery"
+        recovery.mkdir()
+        put(recovery, "original.zip", b"private backup")
+        put(self.repo, "a.txt", b"partial")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "Simulated commit after interruption")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        with self.assertRaisesRegex(bridge.Rejected, "recovery is pending"):
+            bridge.snapshot(self.repo, self.bundle)
+        self.assertEqual((recovery / "original.zip").read_bytes(), b"private backup")
+        self.assertFalse(self.bundle.exists())
+
+    def test_preserve_edit_to_published_addition_during_rollback(self):
+        self.prepare()
+        self.changes()
+        put(self.work, "added.txt", b"mission")
+        self.make()
+        actual_save = bridge.save_file
+
+        def competing_edit(path, *args, **kwargs):
+            if path == self.repo / "bin":
+                put(self.repo, "added.txt", b"owner")
+                raise PermissionError("test: locked")
+            return actual_save(path, *args, **kwargs)
+
+        with patch.object(bridge, "save_file", side_effect=competing_edit):
+            with self.assertRaises(bridge.ApplyFailed) as outcome:
+                self.apply()
+        self.assertFalse(outcome.exception.restored)
+        self.assertEqual(tree(self.repo), self.base | {"added.txt": b"owner"})
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX executable mode")
+    def test_preserve_external_mode_change_during_rollback(self):
+        self.prepare()
+        self.changes()
+        self.make()
+        actual_save = bridge.save_file
+
+        def competing_edit(path, *args, **kwargs):
+            if path == self.repo / "bin":
+                (self.repo / "a.txt").chmod(0o755)
+                raise PermissionError("test: locked")
+            return actual_save(path, *args, **kwargs)
+
+        with patch.object(bridge, "save_file", side_effect=competing_edit):
+            with self.assertRaises(bridge.ApplyFailed) as outcome:
+                self.apply()
+        self.assertFalse(outcome.exception.restored)
+        self.assertEqual(stat.S_IMODE((self.repo / "a.txt").stat().st_mode), 0o755)
+
+    def test_safecrlf_and_actual_commit_oracle(self):
+        self.prepare()
+        put(self.work, "new.txt", b"new line\n")
+        self.make()
+        self.git("config", "core.autocrlf", "true")
+        self.git("config", "core.safecrlf", "true")
+        # Make pre-existing CRLF blobs explicitly binary under the new config.
+        attributes = self.repo / ".git/info/attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("a.txt -text\nbin -text\n", encoding="utf-8")
+        with self.assertRaisesRegex(bridge.ApplyFailed, "line-ending policy") as outcome:
+            self.apply()
+        self.assertTrue(outcome.exception.restored)
+        self.assertEqual(tree(self.repo), self.base)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.git("config", "core.safecrlf", "false")
+        self.apply()
+        self.git("add", "--", "new.txt")
+        self.git("commit", "-qm", "Accept new text")
+        self.assertEqual(self.git("show", "HEAD:new.txt"), "new line\n")
+        (self.repo / "new.txt").unlink()
+        self.git("restore", "new.txt")
+        bridge.snapshot(self.repo, self.directory / "checkout.zip")
+        self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\r\n")
+
+    def test_external_filter_blocks_unrecordable_payload(self):
+        attributes = self.repo / ".git/info/attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("new.txt filter=bridge-test\n", encoding="utf-8")
+        self.git("config", "filter.bridge-test.clean", "false")
+        self.git("config", "filter.bridge-test.required", "true")
+        self.prepare()
+        put(self.work, "new.txt", b"content")
+        self.make()
+        with self.assertRaisesRegex(bridge.ApplyFailed, "external Git content filter") as outcome:
+            self.apply()
+        self.assertTrue(outcome.exception.restored)
+        self.assertEqual(tree(self.repo), self.base)
+
+    def test_archive_writer_reader_limits(self):
+        data = {"فارسی/test": b"test"}
+        meta = dict(version=3, repo="repo", branch="mission", head=self.head,
+                    origin="https://example.invalid/repo.git", hashes={p: sha(b) for p, b in data.items()})
+        boundary = len(bridge.encode(meta)) + len(data["فارسی/test"])
+        with patch.object(bridge, "LIMIT", boundary):
+            bridge.write_archive(self.bundle, "snapshot.json", meta, data)
+            self.assertEqual(bridge.load_snapshot(self.bundle), (meta, data))
+        with patch.object(bridge, "LIMIT", boundary - 1):
+            with self.assertRaises(bridge.Rejected):
+                bridge.load_snapshot(self.bundle)
+            with self.assertRaises(bridge.Rejected):
+                bridge.write_archive(self.output, "snapshot.json", meta, data)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
+    def test_owner_gui_report_and_output_identity(self):
+        import tkinter as tk
+        import app
+
+        window = tk.Tk()
+        self.addCleanup(window.destroy)
+        interface = app.App(window)
+
+        def finish():
+            deadline = time.monotonic() + 30
+            while interface.busy and time.monotonic() < deadline:
+                window.update()
+                time.sleep(0.02)
+            self.assertFalse(interface.busy)
+            return interface.report.get("1.0", "end")
+
+        with patch.object(app.filedialog, "askdirectory", return_value=str(self.repo)):
+            interface.select()
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(self.bundle)):
+            interface.capture()
+        self.assertIn(self.head, finish())
+        self.assertTrue(interface.folder.instate(["!disabled"]))
+        bridge.unpack(self.bundle, self.work)
+        self.changes()
+        self.make()
+
+        rename = Path.rename
+
+        def held_recovery(path, *args, **kwargs):
+            if path.name == "llm-bridge-recovery":
+                raise PermissionError("test: temporarily held recovery")
+            return rename(path, *args, **kwargs)
+
+        with patch.object(Path, "rename", held_recovery):
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(self.output)):
+                interface.receive()
+            report = finish()
+        self.assertIn("cleanup is pending", report)
+        self.assertIn("Applied and verified", report)
+        self.assertIn(self.head, report)
+        self.assertIn("D delete", report)
+        interface.copy.invoke()
+        self.assertIn("cleanup is pending", window.clipboard_get())
+        interface.copy_commit.invoke()
+        self.assertEqual(window.clipboard_get(), "Round")
+        self.assertIsNone(interface.output)
+        other = self.directory / "another"
+        other.mkdir()
+        with patch.object(app.filedialog, "askdirectory", return_value=str(other)):
+            interface.select()
+        with patch.object(app.filedialog, "asksaveasfilename",
+                          return_value=str(self.directory / "failed.zip")):
+            interface.capture()
+        self.assertIn("Capture rejected for another", finish())
+        self.assertTrue(interface.folder.instate(["disabled"]))
+        self.assertIsNone(interface.output)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows share-mode locking")
     def test_windows_locked_target(self):

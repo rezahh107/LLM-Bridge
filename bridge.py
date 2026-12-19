@@ -14,8 +14,9 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from uuid import uuid4
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 LIMIT = 256 * 1024 * 1024
 JUNK_DIRS = {".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
              ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".hypothesis", "htmlcov"}
@@ -131,7 +132,7 @@ def git_executable():
     raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
 
 
-def git(repo, *args, input_data=None, allowed=(0,)):
+def git(repo, *args, input_data=None, allowed=(0,), object_directory=None):
     # Git must use the selected checkout even when launched from another Git process.
     overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -140,13 +141,26 @@ def git(repo, *args, input_data=None, allowed=(0,)):
                  "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE"}
     env = {key: value for key, value in os.environ.items() if key not in overrides}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    if object_directory is not None:
+        env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
     result = subprocess.run(
         [git_executable(), "-C", str(repo), "-c", "core.fsmonitor=false", *args],
         input=input_data, capture_output=True, env=env, timeout=120,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     if result.returncode not in allowed:
-        raise Rejected(f"Git {args[0]} failed. Check the selected repository and branch.")
+        detail = result.stderr.lower()
+        if b"filter" in detail:
+            reason = "A configured Git content filter failed. Share this result with the specialist."
+        elif b"would be replaced by" in detail:
+            reason = "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes."
+        elif args[0] == "symbolic-ref":
+            reason = "Switch to a named mission branch in GitHub Desktop."
+        elif args[0] == "remote":
+            reason = "The checkout needs an origin remote."
+        else:
+            reason = "Check the selected checkout in GitHub Desktop."
+        raise Rejected(f"Git {args[0]} failed. {reason}")
     return result.stdout
 
 
@@ -161,6 +175,7 @@ def ignored(repo, paths, *, work=None):
     if work is not None:
         args.insert(0, f"--work-tree={work}")
         args.insert(0, f"--git-dir={repo / '.git'}")
+        args[:0] = ["-c", f"core.excludesFile={os.devnull}", "-c", "core.ignoreCase=false"]
     return set(nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode(),
                        allowed=(0, 1))))
 
@@ -319,8 +334,9 @@ def outside(path, root):
     return path
 
 
-def snapshot(repo, output):
+def snapshot(repo, output, *, notify=None):
     repo = directory(repo)
+    require_ready(repo, notify)
     output = outside(output, repo)
     meta, index, paths = git_state(repo, clean=True)
     verify_index_bytes(repo, index)
@@ -328,6 +344,7 @@ def snapshot(repo, output):
     if git_state(repo, clean=True) != (meta, index, paths) or read_tree(repo, paths) != files:
         raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
     verify_index_bytes(repo, index)
+    require_ready(repo, notify)
     write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
     return meta
 
@@ -339,16 +356,31 @@ def load_snapshot(path):
     return meta, files
 
 
+def work_receipt(work):
+    return work.with_name(work.name + ".bridge-base")
+
+
+def work_identity(meta):
+    return digest(json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
 def unpack(snapshot_path, work):
     meta, files = load_snapshot(snapshot_path)
     work = Path(work)
-    directory(work.parent)
-    work.mkdir()  # A fresh directory is required.
+    work = directory(work.parent) / work.name
+    receipt = work_receipt(work)
+    if file_info(receipt) is not None:
+        raise Rejected("Choose a fresh Work directory and keep its .bridge-base file beside it.")
+    work.mkdir()  # A failed or partial extraction has no receipt.
     for path, data in sorted(files.items()):
         full = target(work, path)
         full.parent.mkdir(parents=True, exist_ok=True)
         with full.open("xb") as stream:
             stream.write(data)
+    if read_tree(work, files) != files:
+        raise Rejected("The unpacked Work does not match the snapshot.")
+    with receipt.open("x", encoding="ascii") as stream:
+        stream.write(work_identity(meta))
     return meta
 
 
@@ -377,30 +409,55 @@ def new_junk(path, base_dirs):
             or parts[-1] in JUNK_FILES or parts[-1].endswith((".pyc", ".pyo")))
 
 
-def mission(snapshot_path, work, commit, output):
+def mission(snapshot_path, work, commit, output, *, delete=(), include=()):
     meta, base = load_snapshot(snapshot_path)
     if meta["branch"].casefold() in {"main", "master"}:
         raise Rejected("Capture on a mission branch instead of main or master.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)
+    receipt = work_receipt(work)
+    info = file_info(receipt)
+    if (info is None or not stat.S_ISREG(info.st_mode) or info.st_size != 64
+            or receipt.read_bytes() != work_identity(meta).encode("ascii")):
+        raise Rejected("Use Work created by unpacking this exact snapshot with Bridge 0.4.2.")
     output = outside(output, work)
     prediction = outside(output.with_name("next-base.zip"), work)
     if output.resolve() == prediction.resolve() or prediction.exists():
         raise Rejected("Choose a fresh output directory for the mission and next-base.zip.")
     paths = set(walk_work(work))
-    if base and not paths.intersection(base):
-        raise Rejected("WORK must be the matching repository root. Complete replacement is unsupported.")
+    missing = base.keys() - paths
+    if missing != set(delete):
+        raise Rejected("Confirm every intentionally removed tracked path with --delete. "
+                       f"Missing: {', '.join(sorted(missing)) or 'none'}.")
     new = paths - base.keys()
+    required = set(include)
+    if not required <= new:
+        raise Rejected("--include must name new files present in Work.")
     base_dirs = {part.casefold() for p in base for part in
                  (parent.as_posix() for parent in Path(p).parents)}
-    candidates = sorted(p for p in new if not new_junk(p, base_dirs))
+    candidates = sorted(p for p in new if p in required or not new_junk(p, base_dirs))
     for path in candidates:
         path_parts(path)
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         git(temp, "init", "--quiet", "--template=")
         exclusions = ignored(temp, candidates, work=work)
+        if required & exclusions:
+            raise Rejected("Required additions match the edited repository's .gitignore: "
+                           + ", ".join(sorted(required & exclusions)))
+        original_rules = temp / "base-rules"
+        original_rules.mkdir()
+        for path, data in base.items():
+            if path.rsplit("/", 1)[-1] == ".gitignore":
+                rule = original_rules / path
+                rule.parent.mkdir(parents=True, exist_ok=True)
+                rule.write_bytes(data)
+        transition = ignored(temp, sorted(set(candidates) - exclusions), work=original_rules)
+        if transition:
+            raise Rejected("The snapshot's ignore rules still exclude these additions. "
+                           "Send the ignore-rule change in its own mission first: "
+                           + ", ".join(sorted(transition)))
     skipped = new - (set(candidates) - exclusions)
     paths -= skipped
     check_paths(paths | base.keys())
@@ -420,7 +477,7 @@ def mission(snapshot_path, work, commit, output):
             payload[path] = new_data
         changes.append(change)
     if not changes:
-        raise Rejected("No transferable changes.")
+        raise Rejected("No transferable changes. Skipped: " + (", ".join(sorted(skipped)) or "none"))
     manifest = dict(version=3, commit=commit, base=hashes(base), changes=changes,
                     **identity(meta))
     write_archive(output, "manifest.json", manifest, payload)
@@ -505,21 +562,118 @@ def save_file(path, data, mode, *, replace, before_publish, on_publish):
             os.fsync(stream.fileno())
         if mode is not None:
             staged.chmod(mode)
+        published_mode = stat.S_IMODE(staged.stat().st_mode)
         before_publish()
         if replace:
             os.replace(staged, path)
         else:
             os.link(staged, path)  # Atomic create without overwriting an existing file.
-        on_publish()
+        on_publish(published_mode)
     finally:
         staged.unlink(missing_ok=True)
 
 
-def apply(repo, mission_path, *, operational=None):
+def report_notice(notify, message):
+    if notify is None:
+        print(message, file=sys.stderr)
+    else:
+        notify(message)
+
+
+def recovery_path(repo):
+    directory(repo / ".git")
+    return repo / ".git" / "llm-bridge-recovery"
+
+
+def retire_recovery(recovery, notify):
+    """Only a verified terminal operation may leave the active recovery slot."""
+    retired = recovery.with_name(f"llm-bridge-finished-{uuid4().hex}")
+    try:
+        recovery.rename(retired)
+    except OSError:
+        report_notice(notify, "Verified operation, but recovery cleanup is pending. "
+                      "Close other tools using the repository and retry in Bridge.")
+        return False
+    try:
+        shutil.rmtree(retired)
+    except OSError:
+        report_notice(notify, "The repository can continue. A private backup from a completed "
+                      f"operation remains at {retired}. Share the report, not the backup.")
+    return True
+
+
+def require_ready(repo, notify):
+    recovery = recovery_path(repo)
+    info = file_info(recovery)
+    if info is None:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        marker = recovery / "verified"
+        result = file_info(marker)
+        if (result is not None and stat.S_ISREG(result.st_mode)
+                and result.st_size == 1 and marker.read_bytes() == b"1"
+                and retire_recovery(recovery, notify)):
+            return
+    raise Rejected(f"Bridge recovery is pending in {repo.name}. Close other repository tools and "
+                   "retry. If this remains, keep the files and share this report before committing.")
+
+
+def git_attributes(repo, paths, name):
+    if not paths:
+        return {}
+    values = nul(git(repo, "check-attr", "-z", "--stdin", name,
+                     input_data="\0".join([*paths, ""]).encode()))
+    return dict(zip(values[::3], values[2::3], strict=True))
+
+
+def git_blob(data, algorithm):
+    return hashlib.new(algorithm, f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def verify_commit_effect(repo, index, expected, updated, before_filters):
+    # Inspect the effective post-mission policy on the real checkout. Do not
+    # run external content filters on a changed payload or a new assignment.
+    filters = git_attributes(repo, expected, "filter")
+    previous = {entry.split("\t", 1)[1]: entry.split()[1] for entry in index}
+    policy_changed = any(p.rsplit("/", 1)[-1] == ".gitattributes" for p in updated)
+    to_check = []
+    for path, value in filters.items():
+        if value not in ("unset", "unspecified"):
+            if path in updated or value != before_filters.get(path):
+                raise Rejected(f"An external Git content filter affects {path!r}. "
+                               "Ask the specialist for a mission that preserves Git's tracked content.")
+        elif path in updated or before_filters.get(path) != value or policy_changed:
+            to_check.append(path)
+    if not to_check:
+        return []
+    # Git applies safecrlf only when it writes a blob. Keep those objects out
+    # of the Owner's object database and leave the real index untouched.
+    with tempfile.TemporaryDirectory() as objects:
+        actual = git(repo, "hash-object", "-w", "--stdin-paths", object_directory=objects,
+                     input_data="".join(f"{p}\n" for p in to_check).encode()).decode().splitlines()
+    algorithm = git(repo, "rev-parse", "--show-object-format").decode().strip()
+    normalized = []
+    for path, oid in zip(to_check, actual, strict=True):
+        data = expected[path]
+        raw = git_blob(data, algorithm)
+        if path not in updated:
+            if oid != previous[path]:
+                raise Rejected(f"Git would also change unchanged file {path!r}. Split the policy change.")
+        elif oid != raw:
+            if oid != git_blob(data.replace(b"\r\n", b"\n"), algorithm):
+                raise Rejected(f"Git would transform the content of {path!r} before commit.")
+            normalized.append(path)
+            if oid == previous.get(path):
+                raise Rejected(f"Git would record no change for {path!r} after line-ending normalization.")
+    return normalized
+
+
+def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
     repo = directory(repo)
     operational = Path(operational or Path(__file__).parent).resolve()
     if operational.is_relative_to(repo) or repo.is_relative_to(operational):
         raise Rejected("Use a separate Bridge folder outside the development checkout.")
+    require_ready(repo, notify)
     manifest, payload = package(mission_path, "manifest.json")
     meta, index, paths = git_state(repo, clean=True)
     if meta != identity(manifest):
@@ -530,8 +684,11 @@ def apply(repo, mission_path, *, operational=None):
     base = read_tree(repo, paths)
     plan = plan_changes(manifest, payload, base)
     additions = [c.path for c in plan if c.old is None]
-    if ignored(repo, additions):
-        raise Rejected("The mission includes ignored additions.")
+    excluded = ignored(repo, additions)
+    if excluded:
+        raise Rejected("The selected checkout's current ignore rules exclude: "
+                       + ", ".join(sorted(excluded))
+                       + ". Share this result. A rule change may need a separate mission.")
     modes = {}
     for change in plan:
         _, current, mode = read_current(repo, change.path)
@@ -539,15 +696,20 @@ def apply(repo, mission_path, *, operational=None):
             raise Rejected(f"Target already exists or changed: {change.path!r}.")
         modes[change.path] = mode
 
-    recovery = repo / ".git" / "llm-bridge-recovery"
+    before_filters = git_attributes(repo, paths, "filter")
+    recovery = recovery_path(repo)
     try:
         recovery.mkdir()
     except FileExistsError as error:
         raise Rejected(f"A Bridge operation or recovery is pending at {recovery}.") from error
-    keep_recovery = False
+    verified = False
+    started_mutation = False
     done = []
+    published_modes = {}
     created = []
     try:
+        if describe is not None:
+            describe({key: meta[key] for key in ("repo", "branch", "head")})
         original = {c.path: c.old for c in plan if c.old is not None}
         write_archive(recovery / "original.zip", "recovery.json",
                       dict(version=3, modes=modes, changes=manifest["changes"], **meta), original)
@@ -559,6 +721,7 @@ def apply(repo, mission_path, *, operational=None):
                 raise Rejected("Git state changed during application.")
             mode = modes[change.path]
             full = confirm_target(repo, change.path, change.old, mode)
+            started_mutation = True
             if change.new is None:
                 full.unlink()
                 done.append(change)
@@ -567,9 +730,13 @@ def apply(repo, mission_path, *, operational=None):
                     if parent != repo and parent.is_relative_to(repo) and file_info(parent) is None:
                         parent.mkdir()
                         created.append(parent)
+                def record_publication(published_mode):
+                    done.append(change)
+                    published_modes[change.path] = published_mode
+
                 save_file(full, change.new, mode, replace=change.old is not None,
                           before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
-                          on_publish=lambda: done.append(change))
+                          on_publish=record_publication)
 
         expected = dict(base)
         for change in plan:
@@ -579,25 +746,30 @@ def apply(repo, mission_path, *, operational=None):
                     raise Rejected(f"Deletion verification failed: {change.path!r}.")
             else:
                 expected[change.path] = change.new
+        normalized = verify_commit_effect(repo, index, expected, {c.path for c in plan}, before_filters)
         if (git_state(repo, clean=False) != (meta, index, paths)
                 or read_tree(repo, expected) != expected
                 or set(nul(git(repo, "ls-files", "--others", "--exclude-standard", "-z"))) != set(additions)):
             raise Rejected("Final repository state differs from the mission.")
+        if normalized:
+            report_notice(notify, "Git will normalize line endings when committing: " + ", ".join(normalized))
+        verified = True
     except (Exception, KeyboardInterrupt) as error:
-        if not done and not created:
+        if not started_mutation:
+            verified = True
             raise
         problems = []
         for change in reversed(done):
             try:
                 full, current, mode = read_current(repo, change.path)
-                if current != change.new:
+                if current != change.new or mode != published_modes.get(change.path):
                     raise Rejected(f"Target changed after Bridge wrote it: {change.path!r}.")
                 if change.old is None:
                     full.unlink()
                 else:
                     save_file(full, change.old, modes[change.path], replace=current is not None,
                               before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
-                              on_publish=lambda: None)
+                              on_publish=lambda mode: None)
             except Exception as undo_error:
                 problems.append(str(undo_error))
         for parent in reversed(created):
@@ -608,22 +780,27 @@ def apply(repo, mission_path, *, operational=None):
         try:
             if (git_state(repo, clean=True) != (meta, index, paths)
                     or read_tree(repo, paths) != base
-                    or any(file_info(target(repo, path)) is not None for path in additions)):
+                    or any(file_info(target(repo, path)) is not None for path in additions)
+                    or any(read_current(repo, path)[2] != mode for path, mode in modes.items())):
                 raise Rejected("Original state could not be verified.")
         except Exception as verification_error:
             problems.append(str(verification_error))
-        keep_recovery = bool(problems)
-        if keep_recovery:
+        if problems:
             message = f"{error}. Recovery could not be verified. Preserve the checkout and {recovery}. "
             raise ApplyFailed(message + " ".join(problems), restored=False, recovery=recovery) from error
+        verified = True
         raise ApplyFailed(f"{error}. Original tracked bytes and clean state verified.",
                           restored=True) from error
     finally:
-        if not keep_recovery:
+        if verified:
             try:
-                shutil.rmtree(recovery)
-            except OSError as error:
-                print(f"Bridge could not remove recovery files at {recovery}: {error}", file=sys.stderr)
+                with (recovery / "verified").open("xb") as marker:
+                    marker.write(b"1")
+            except OSError:
+                report_notice(notify, "Bridge could not record recovery completion. "
+                              "Preserve the repository and share this report before retrying.")
+            else:
+                retire_recovery(recovery, notify)
     return plan, manifest["commit"]
 
 
@@ -639,6 +816,9 @@ def main():
         command = commands.add_parser(name)
         for argument in arguments:
             command.add_argument(argument)
+        if name == "mission":
+            command.add_argument("--delete", action="append", default=[], metavar="PATH")
+            command.add_argument("--include", action="append", default=[], metavar="PATH")
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
@@ -654,8 +834,12 @@ def main():
                 print("Skipped new ignored/cache file:", path)
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
         else:
-            changes, message = apply(**options)
+            base_identity = {}
+            changes, message = apply(**options, describe=base_identity.update)
             print(f"APPLIED: verified {len(changes)} changes. Review in GitHub Desktop.")
+            print(json.dumps(base_identity, ensure_ascii=False))
+            for change in changes:
+                print("A" if change.old is None else "D" if change.new is None else "M", change.path)
             print("Suggested commit message:", message)
     except ApplyFailed as error:
         print(error, file=sys.stderr)
