@@ -19,7 +19,7 @@ def version():
 
 
 def check_version(value):
-    if not re.fullmatch(r"0\\.[0-9]+\\.[0-9]+", value):
+    if not re.fullmatch(r"0\.[0-9]+\.[0-9]+", value):
         raise ValueError("Unexpected release version")
     if version() != value:
         raise ValueError("pyproject.toml version mismatch")
@@ -27,7 +27,7 @@ def check_version(value):
     match = re.search(r'^VERSION = "([^"]+)"$', bridge_source, re.MULTILINE)
     if not match or match.group(1) != value:
         raise ValueError("bridge.py version mismatch")
-    if f"# LLM Bridge v{value}\\n" not in (ROOT / "README.md").read_text(encoding="utf-8"):
+    if f"# LLM Bridge v{value}\n" not in (ROOT / "README.md").read_text(encoding="utf-8"):
         raise ValueError("README.md version mismatch")
     if f'version = "{value}"' not in (ROOT / "uv.lock").read_text(encoding="utf-8"):
         raise ValueError("uv.lock version mismatch")
@@ -53,7 +53,7 @@ def build(tag, commit, output):
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(source)) as archive:
         source_bytes = archive.extractfile("SOURCE.txt").read()
-    if source_bytes != (commit + "\\n").encode("ascii"):
+    if source_bytes != (commit + "\n").encode("ascii"):
         raise ValueError("Git archive did not substitute SOURCE.txt")
     with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in (*CONTENTS, "SOURCE.txt"):
@@ -65,7 +65,7 @@ def build(tag, commit, output):
             record.external_attr = 0o644 << 16
             archive.writestr(record, data)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    (output / "SHA256SUMS.txt").write_text(f"{digest}  {name}\\n", encoding="ascii")
+    (output / "SHA256SUMS.txt").write_text(f"{digest}  {name}\n", encoding="ascii")
     print(f"{target.name} SHA256={digest}")
 
 
