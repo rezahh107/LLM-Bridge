@@ -34,7 +34,7 @@ class App:
         self.buttons = []
         for label, action in (
             ("Select repository", self.select),
-            ("Capture snapshot", self.capture),
+            ("Capture for specialist", self.capture),
             ("Apply mission", self.receive),
         ):
             button = ttk.Button(row, text=label, command=action)
@@ -44,7 +44,7 @@ class App:
         self.report.pack(fill="both", expand=True, pady=12)
         footer = ttk.Frame(body)
         footer.pack(fill="x")
-        self.folder = ttk.Button(footer, text="Open snapshot folder", command=self.open_output,
+        self.folder = ttk.Button(footer, text="Open capture folder", command=self.open_output,
                                  state="disabled")
         self.folder.pack(side="left", padx=(0, 8))
         self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
@@ -77,9 +77,9 @@ class App:
         if self.repo is None:
             return
         selected = filedialog.asksaveasfilename(
-            title="Save snapshot outside the repository", defaultextension=".zip",
-            filetypes=[("Snapshot ZIP", "*.zip")],
-            initialfile=f"snapshot-{self.repo.name}-{uuid4().hex[:8]}.zip",
+            title="Save specialist ZIP outside the repository", defaultextension=".zip",
+            filetypes=[("Specialist ZIP", "*.zip")],
+            initialfile=f"specialist-{self.repo.name}-{uuid4().hex[:8]}.zip",
         )
         if selected:
             self.launch(self.capture_result, self.repo, Path(selected))
@@ -95,39 +95,41 @@ class App:
 
     @staticmethod
     def capture_result(repo, output):
-        notices = []
+        notices, identity = [], {}
         try:
-            meta = bridge.snapshot(repo, output, notify=notices.append)
-        except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
-            report = f"Capture rejected for {repo.name}. {error}"
-            return with_notices(report, notices), "", None
-        report = (f"Snapshot saved to {output}\n\n"
-                  f"Branch {meta['branch']}\nHEAD {meta['head']}\n\n"
-                  "Review the tracked contents before sharing. Send the snapshot, your task, "
-                  "and any relevant decisions with bridge.py and SPECIALIST.md from "
-                  f"{Path(__file__).parent}.")
-        return with_notices(report, notices), "", output.parent
+            bridge.capture_handoff(repo, output, notify=notices.append, describe=identity.update)
+        except Exception as error:
+            report = f"Capture rejected for {repo.name}. {capture_failure(error)}"
+            folder = None
+        else:
+            report = (f"Specialist ZIP saved to {output}\n\n"
+                      "Review the tracked contents before sharing. Send this ZIP and describe "
+                      "the change you want, any decisions it must preserve, and how you will "
+                      "recognize success. The ZIP includes the snapshot, tool, and instructions.")
+            folder = output.parent
+        context = operation_context("Capture", repo, output, identity)
+        return with_notices(report + "\n\n" + context, notices), "", folder
 
     @staticmethod
     def apply_result(repo, path):
         notices, identity = [], {}
-        context = f"Repository {repo.name}\nMission {path.name}"
         commit = ""
         try:
             changes, commit = bridge.apply(repo, path, notify=notices.append,
                                            describe=identity.update)
         except bridge.ApplyFailed as error:
             result = str(error)
-        except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+        except bridge.Rejected as error:
             result = f"Rejected: {error}"
+        except Exception as error:
+            result = uncertain_failure(error)
         else:
             paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
                               for c in changes)
             result = (f"Applied and verified {len(changes)} changes. Review in GitHub Desktop, "
                       f"commit, then capture a fresh snapshot.\n\n{paths}\n\n"
                       f"Suggested commit message\n{commit}")
-        if identity:
-            context += f"\nBranch {identity['branch']}\nHEAD {identity['head']}"
+        context = operation_context("Apply", repo, path, identity)
         return with_notices(result + "\n\n" + context, notices), commit, None
 
     def clear_result(self):
@@ -146,9 +148,8 @@ class App:
         def worker():
             try:
                 self.results.put(operation(*args))
-            except Exception:
-                message = ("Bridge encountered an unexpected error. Keep your files, review the "
-                           "checkout in GitHub Desktop, and share this report before retrying.")
+            except Exception as error:
+                message = uncertain_failure(error)
                 self.results.put((message, "", None))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -191,7 +192,31 @@ class App:
             else:
                 subprocess.Popen(["xdg-open", str(self.output)])
         except OSError as error:
-            messagebox.showerror("Could not open folder", str(error))
+            messagebox.showerror("Could not open folder", bridge.diagnostic(error))
+
+
+def operation_context(action, repo, path, identity):
+    context = f"LLM Bridge {bridge.VERSION}{source_label()}\n{action} · {repo.name} · {path.name}"
+    if identity:
+        context += f"\nBranch {identity['branch']}\nHEAD {identity['head']}"
+    return context
+
+
+def capture_failure(error):
+    if isinstance(error, bridge.Rejected):
+        return str(error)
+    if isinstance(error, FileExistsError):
+        guidance = "Choose a new ZIP filename."
+    elif isinstance(error, PermissionError):
+        guidance = "Close tools using the files or select a writable destination, then retry."
+    else:
+        guidance = "Copy this result for your specialist."
+    return f"{guidance}\n{bridge.diagnostic(error)}"
+
+
+def uncertain_failure(error):
+    return ("Bridge could not confirm the result. Keep the checkout and copy this report "
+            f"to your specialist before retrying.\n{bridge.diagnostic(error)}")
 
 
 def with_notices(report, notices):
