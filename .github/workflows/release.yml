@@ -54,9 +54,9 @@ jobs:
           $tags = @(git ls-remote origin "refs/tags/$env:RELEASE_TAG")
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect remote tags.' }
           if ($tags.Count -ne 0) { throw 'Tag exists; never overwrite.' }
-          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" --silent 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'Release exists; never overwrite.' }
-          if ($LASTEXITCODE -ne 1) { throw 'Release lookup failed.' }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \\"$env:RELEASE_TAG\\") | .id"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect releases.' }
+          if ($release) { throw 'Release exists; never overwrite.' }
       - name: Existing real-Git and GUI tests
         shell: pwsh
         env:
