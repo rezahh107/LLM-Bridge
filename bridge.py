@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,11 +14,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import traceback
 import zipfile
 from uuid import uuid4
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 LIMIT = 256 * 1024 * 1024
+MAX_FILES = 50_000
+MAX_METADATA = 16 * 1024 * 1024
 JUNK_DIRS = {".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
              ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".hypothesis", "htmlcov"}
 JUNK_FILES = {".DS_Store", "Thumbs.db", ".coverage"}
@@ -39,6 +43,35 @@ class ApplyFailed(RuntimeError):
         self.recovery = recovery
         status = "ROLLED_BACK" if restored else "PARTIAL"
         super().__init__(f"{status}: {message}")
+
+
+def diagnostic(error):
+    """Report source and OS codes without exception text, paths, locals or subprocess output."""
+    details = []
+    while error is not None and len(details) < 4:
+        kind = type(error).__name__
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kind):
+            kind = "Exception"
+        fields = [kind]
+        if isinstance(error, OSError):
+            for name in ("errno", "winerror"):
+                code = getattr(error, name, None)
+                if type(code) is int:
+                    fields.append(f"{name}={code}")
+        frames = [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
+                  for frame in traceback.extract_tb(error.__traceback__)
+                  if frame.filename in (str(Path(__file__)), str(Path(__file__).with_name("app.py")))]
+        if frames:
+            fields.append("at " + " → ".join(frames[-4:]))
+        details.append(" ".join(fields))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return "Diagnostic: " + "; caused by ".join(details)
+
+
+def failure_detail(error):
+    if isinstance(error, Rejected):
+        return str(error)
+    return diagnostic(error)
 
 
 def digest(data):
@@ -125,10 +158,16 @@ def git_executable():
         return command
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         desktop = Path(os.environ["LOCALAPPDATA"]) / "GitHubDesktop"
-        candidates = sorted(desktop.glob("app-*/resources/app/git/cmd/git.exe"),
-                            key=lambda p: p.stat().st_mtime, reverse=True)
-        if candidates:
-            return str(candidates[0])
+        versions = []
+        for app in desktop.glob("app-*"):
+            version = re.fullmatch(r"app-(\d+)\.(\d+)\.(\d+)(-.+)?", app.name)
+            if version:
+                key = (*map(int, version.groups()[:3]), version[4] is None)
+                versions.append((key, app))
+        for _, app in sorted(versions, reverse=True):
+            git_path = app / "resources/app/git/cmd/git.exe"
+            if git_path.is_file():
+                return str(git_path)
     raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
 
 
@@ -274,7 +313,7 @@ def package(path, metadata):
     try:
         with zipfile.ZipFile(path) as archive:
             members = archive.infolist()
-            if len(members) > 50001 or sum(i.file_size for i in members) > LIMIT:
+            if len(members) > MAX_FILES + 1 or sum(i.file_size for i in members) > LIMIT:
                 raise Rejected("The archive exceeds the file count or 256 MiB limit.")
             names = set()
             paths = []
@@ -287,7 +326,7 @@ def package(path, metadata):
                     raise Rejected(f"Unsupported or duplicate archive entry {name!r}.")
                 names.add(name)
                 if name == metadata:
-                    if item.file_size > 16 * 1024 * 1024:
+                    if item.file_size > MAX_METADATA:
                         raise Rejected("Archive metadata exceeds 16 MiB.")
                 elif name.startswith("files/"):
                     paths.append(name[6:])
@@ -300,31 +339,37 @@ def package(path, metadata):
             return doc, {p: archive.read("files/" + p) for p in paths}
     except (OSError, KeyError, zipfile.BadZipFile, UnicodeError, json.JSONDecodeError,
             RuntimeError, NotImplementedError, RecursionError) as error:
-        raise Rejected(f"Cannot read {metadata} package: {error}") from error
+        raise Rejected(f"Cannot read {metadata} package. {diagnostic(error)}") from error
 
 
 def encode(document):
     return json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
 
 
-def write_archive(output, metadata, document, files, *, exchange=True):
+@contextmanager
+def new_archive(output, compression):
     output = Path(output)
     directory(output.parent)
-    document_data = encode(document)
-    if exchange and (len(files) > 50000 or len(document_data) > 16 * 1024 * 1024
-                     or sum(map(len, files.values())) + len(document_data) > LIMIT):
-        raise Rejected("Output exceeds the Protocol 3 package limits used by Bridge.")
     # Exclusive creation preserves any existing Owner file, even if it is ignored.
     with output.open("xb") as stream:
         try:
-            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr(metadata, document_data)
-                for path, data in sorted(files.items()):
-                    archive.writestr("files/" + path, data)
+            with zipfile.ZipFile(stream, "w", compression) as archive:
+                yield archive
         except BaseException:
             stream.close()
             output.unlink()
             raise
+
+
+def write_archive(output, metadata, document, files, *, exchange=True):
+    document_data = encode(document)
+    if exchange and (len(files) > MAX_FILES or len(document_data) > MAX_METADATA
+                     or sum(map(len, files.values())) + len(document_data) > LIMIT):
+        raise Rejected("Output exceeds the Protocol 3 package limits used by Bridge.")
+    with new_archive(output, zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(metadata, document_data)
+        for path, data in sorted(files.items()):
+            archive.writestr("files/" + path, data)
 
 
 def outside(path, root):
@@ -334,11 +379,13 @@ def outside(path, root):
     return path
 
 
-def snapshot(repo, output, *, notify=None):
+def snapshot(repo, output, *, notify=None, describe=None):
     repo = directory(repo)
     require_ready(repo, notify)
     output = outside(output, repo)
     meta, index, paths = git_state(repo, clean=True)
+    if describe is not None:
+        describe({key: meta[key] for key in ("repo", "branch", "head")})
     verify_index_bytes(repo, index)
     files = read_tree(repo, paths)
     if git_state(repo, clean=True) != (meta, index, paths) or read_tree(repo, paths) != files:
@@ -346,6 +393,20 @@ def snapshot(repo, output, *, notify=None):
     verify_index_bytes(repo, index)
     require_ready(repo, notify)
     write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
+    return meta
+
+
+def capture_handoff(repo, output, *, notify=None, describe=None):
+    """Bundle the unchanged Protocol 3 snapshot with the stable specialist tools."""
+    output = outside(output, directory(repo))
+    operational = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as stage:
+        captured = Path(stage) / "snapshot.zip"
+        meta = snapshot(repo, captured, notify=notify, describe=describe)
+        with new_archive(output, zipfile.ZIP_STORED) as archive:
+            archive.write(captured, "snapshot.zip")
+            for name in ("bridge.py", "SPECIALIST.md"):
+                archive.write(operational / name, name)
     return meta
 
 
@@ -385,16 +446,25 @@ def unpack(snapshot_path, work):
 
 
 def walk_work(work):
-    files = []
+    files, unsafe = set(), {}
     for folder, dirs, names in os.walk(work, onerror=fail_walk):
         if Path(folder) == work and ".git" in dirs:
             dirs.remove(".git")
         for name in dirs + names:
             full = Path(folder) / name
-            file_info(full)
-            if name in names:
-                files.append(full.relative_to(work).as_posix())
-    return files
+            relative = full.relative_to(work).as_posix()
+            try:
+                file_info(full)
+            except Rejected as error:
+                # The path itself can be compared with ignore rules. Its
+                # contents must never be enumerated or used as mission input.
+                unsafe[relative] = error
+                if name in dirs:
+                    dirs.remove(name)
+            else:
+                if name in names:
+                    files.add(relative)
+    return files, unsafe
 
 
 def fail_walk(error):
@@ -409,7 +479,7 @@ def new_junk(path, base_dirs):
             or parts[-1] in JUNK_FILES or parts[-1].endswith((".pyc", ".pyo")))
 
 
-def mission(snapshot_path, work, commit, output, *, delete=(), include=()):
+def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=()):
     meta, base = load_snapshot(snapshot_path)
     if meta["branch"].casefold() in {"main", "master"}:
         raise Rejected("Capture on a mission branch instead of main or master.")
@@ -420,12 +490,18 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=()):
     info = file_info(receipt)
     if (info is None or not stat.S_ISREG(info.st_mode) or info.st_size != 64
             or receipt.read_bytes() != work_identity(meta).encode("ascii")):
-        raise Rejected("Use Work created by unpacking this exact snapshot with Bridge 0.4.2.")
+        raise Rejected("Use Work created by unpacking this exact snapshot with Bridge.")
     output = outside(output, work)
     prediction = outside(output.with_name("next-base.zip"), work)
     if output.resolve() == prediction.resolve() or prediction.exists():
         raise Rejected("Choose a fresh output directory for the mission and next-base.zip.")
-    paths = set(walk_work(work))
+    paths, unsafe = walk_work(work)
+    base_dirs = {part.casefold() for p in base for part in
+                 (parent.as_posix() for parent in Path(p).parents)}
+    base_names = {p.casefold() for p in base} | base_dirs
+    for path, error in unsafe.items():
+        if path.casefold() in base_names:
+            raise error
     missing = base.keys() - paths
     if missing != set(delete):
         raise Rejected("Confirm every intentionally removed tracked path with --delete. "
@@ -434,18 +510,28 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=()):
     required = set(include)
     if not required <= new:
         raise Rejected("--include must name new files present in Work.")
-    base_dirs = {part.casefold() for p in base for part in
-                 (parent.as_posix() for parent in Path(p).parents)}
-    candidates = sorted(p for p in new if p in required or not new_junk(p, base_dirs))
-    for path in candidates:
+    cache = {p for p in new if new_junk(p, base_dirs)}
+    discarded = set(skip)
+    if not discarded <= cache or discarded & required:
+        raise Rejected("--skip must name new cache-like files and cannot overlap --include.")
+    for path in new | unsafe.keys():
         path_parts(path)
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
         git(temp, "init", "--quiet", "--template=")
-        exclusions = ignored(temp, candidates, work=work)
+        exclusions = ignored(temp, sorted(new | unsafe.keys()), work=work)
+        for path, error in unsafe.items():
+            if path not in exclusions:
+                raise error
         if required & exclusions:
             raise Rejected("Required additions match the edited repository's .gitignore: "
                            + ", ".join(sorted(required & exclusions)))
+        unresolved = cache - exclusions - required - discarded
+        if unresolved:
+            raise Rejected("Review new cache-like files. Use --include PATH for intended files, "
+                           "--skip PATH for disposable files, or clean them from Work:\n"
+                           + "\n".join(sorted(unresolved)))
+        candidates = sorted(new - discarded - exclusions)
         original_rules = temp / "base-rules"
         original_rules.mkdir()
         for path, data in base.items():
@@ -453,12 +539,12 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=()):
                 rule = original_rules / path
                 rule.parent.mkdir(parents=True, exist_ok=True)
                 rule.write_bytes(data)
-        transition = ignored(temp, sorted(set(candidates) - exclusions), work=original_rules)
+        transition = ignored(temp, candidates, work=original_rules)
         if transition:
             raise Rejected("The snapshot's ignore rules still exclude these additions. "
                            "Send the ignore-rule change in its own mission first: "
                            + ", ".join(sorted(transition)))
-    skipped = new - (set(candidates) - exclusions)
+    skipped = (new | unsafe.keys()) - set(candidates)
     paths -= skipped
     check_paths(paths | base.keys())
     files = read_tree(work, sorted(paths))
@@ -590,15 +676,17 @@ def retire_recovery(recovery, notify):
     retired = recovery.with_name(f"llm-bridge-finished-{uuid4().hex}")
     try:
         recovery.rename(retired)
-    except OSError:
+    except OSError as error:
         report_notice(notify, "Verified operation, but recovery cleanup is pending. "
-                      "Close other tools using the repository and retry in Bridge.")
+                      "Close other tools using the repository and retry in Bridge. "
+                      + diagnostic(error))
         return False
     try:
         shutil.rmtree(retired)
-    except OSError:
+    except OSError as error:
         report_notice(notify, "The repository can continue. A private backup from a completed "
-                      f"operation remains at {retired}. Share the report, not the backup.")
+                      f"operation remains in {retired.name}. Share the report, not the backup. "
+                      + diagnostic(error))
     return True
 
 
@@ -676,6 +764,8 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
     require_ready(repo, notify)
     manifest, payload = package(mission_path, "manifest.json")
     meta, index, paths = git_state(repo, clean=True)
+    if describe is not None:
+        describe({key: meta[key] for key in ("repo", "branch", "head")})
     if meta != identity(manifest):
         raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
     if meta["branch"].casefold() in {"main", "master"}:
@@ -708,8 +798,6 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
     published_modes = {}
     created = []
     try:
-        if describe is not None:
-            describe({key: meta[key] for key in ("repo", "branch", "head")})
         original = {c.path: c.old for c in plan if c.old is not None}
         # The base and mission were bounded before planning. Local backup
         # metadata need not fit in the transfer package's size budget.
@@ -774,12 +862,12 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
                               before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
                               on_publish=lambda mode: None)
             except Exception as undo_error:
-                problems.append(str(undo_error))
+                problems.append(failure_detail(undo_error))
         for parent in reversed(created):
             try:
                 parent.rmdir()
             except OSError as undo_error:
-                problems.append(str(undo_error))
+                problems.append(failure_detail(undo_error))
         try:
             if (git_state(repo, clean=True) != (meta, index, paths)
                     or read_tree(repo, paths) != base
@@ -787,21 +875,23 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
                     or any(read_current(repo, path)[2] != mode for path, mode in modes.items())):
                 raise Rejected("Original state could not be verified.")
         except Exception as verification_error:
-            problems.append(str(verification_error))
+            problems.append(failure_detail(verification_error))
         if problems:
-            message = f"{error}. Recovery could not be verified. Preserve the checkout and {recovery}. "
+            message = (f"{failure_detail(error)}. Recovery could not be verified. "
+                       "Preserve the checkout and its private backup before retrying. ")
             raise ApplyFailed(message + " ".join(problems), restored=False, recovery=recovery) from error
         verified = True
-        raise ApplyFailed(f"{error}. Original tracked bytes and clean state verified.",
+        raise ApplyFailed(f"{failure_detail(error)}. Original tracked bytes and clean state verified.",
                           restored=True) from error
     finally:
         if verified:
             try:
                 with (recovery / "verified").open("xb") as marker:
                     marker.write(b"1")
-            except OSError:
+            except OSError as error:
                 report_notice(notify, "Bridge could not record recovery completion. "
-                              "Preserve the repository and share this report before retrying.")
+                              "Preserve the repository and share this report before retrying. "
+                              + diagnostic(error))
             else:
                 retire_recovery(recovery, notify)
     return plan, manifest["commit"]
@@ -812,7 +902,7 @@ def main():
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, arguments in (
-        ("snapshot", ("repo", "output")), ("unpack", ("snapshot_path", "work")),
+        ("handoff", ("repo", "output")), ("snapshot", ("repo", "output")), ("unpack", ("snapshot_path", "work")),
         ("mission", ("snapshot_path", "work", "commit", "output")),
         ("apply", ("repo", "mission_path")),
     ):
@@ -822,11 +912,12 @@ def main():
         if name == "mission":
             command.add_argument("--delete", action="append", default=[], metavar="PATH")
             command.add_argument("--include", action="append", default=[], metavar="PATH")
+            command.add_argument("--skip", action="append", default=[], metavar="PATH")
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
-        if command in {"snapshot", "unpack"}:
-            meta = {"snapshot": snapshot, "unpack": unpack}[command](**options)
+        if command in {"handoff", "snapshot", "unpack"}:
+            meta = {"handoff": capture_handoff, "snapshot": snapshot, "unpack": unpack}[command](**options)
             print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
                              ensure_ascii=False))
         elif command == "mission":
@@ -848,7 +939,7 @@ def main():
         print(error, file=sys.stderr)
         return 5 if error.restored else 4
     except (Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
-        print(f"REJECTED: {error}", file=sys.stderr)
+        print(f"REJECTED: {failure_detail(error)}", file=sys.stderr)
         return 3
     return 0
 

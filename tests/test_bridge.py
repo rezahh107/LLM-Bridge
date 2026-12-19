@@ -97,7 +97,9 @@ class Exchange(unittest.TestCase):
 
     def make(self):
         return self.cli("mission", self.bundle, self.work, "Round", self.output,
-                        *(["--delete", "delete"] if not (self.work / "delete").exists() else []))
+                        *(["--delete", "delete"] if not (self.work / "delete").exists() else []),
+                        *(["--skip", "__pycache__/junk.pyc"]
+                          if (self.work / "__pycache__/junk.pyc").exists() else []))
 
     def apply(self):
         return bridge.apply(self.repo, self.output, operational=self.operational)
@@ -479,7 +481,7 @@ class Exchange(unittest.TestCase):
         config.write_text(f'[core]\nexcludesFile = "{global_rules.as_posix()}"\n', encoding="utf-8")
         with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
             result = self.cli("mission", self.bundle, self.work, "message", self.output,
-                              "--include", "assets/reference.pyc")
+                              "--include", "assets/reference.pyc", "--skip", "__pycache__/scratch.pyc")
         self.assertIn("__pycache__/scratch.pyc", result.stdout)
         expected_additions = {"needed.dat": b"\x00\r\n",
                               "assets/reference.pyc": b"deliberate binary fixture"}
@@ -654,6 +656,93 @@ class Exchange(unittest.TestCase):
                 bridge.write_archive(self.output, "snapshot.json", meta, data)
         self.assertFalse(self.output.exists())
 
+    def test_handoff_preserves_protocol_and_specialist_materials(self):
+        manifest_output = self.directory / "handoff.zip"
+        bridge.capture_handoff(self.repo, manifest_output)
+        with zipfile.ZipFile(manifest_output) as archive:
+            self.assertEqual(set(archive.namelist()), {"snapshot.zip", "bridge.py", "SPECIALIST.md"})
+            self.assertEqual(archive.read("bridge.py"), Path(bridge.__file__).read_bytes())
+            self.assertIn(b"AGENTS.md", archive.read("SPECIALIST.md"))
+            self.bundle.write_bytes(archive.read("snapshot.zip"))
+        meta, files = bridge.load_snapshot(self.bundle)
+        self.assertEqual(meta["head"], self.head)
+        self.assertEqual(files, self.base)
+        self.assertEqual(tree(self.repo), self.base)
+        with self.assertRaises(FileExistsError):
+            bridge.capture_handoff(self.repo, manifest_output)
+
+    def test_cache_decision_cannot_silently_discard_intent(self):
+        self.prepare()
+        put(self.work, "a.txt", b"unrelated edit")
+        put(self.work, "binary/reference.pyc", b"required")
+        put(self.work, "__pycache__/temporary.pyc", b"disposable")
+        result = self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
+        self.assertIn("binary/reference.pyc", result.stderr)
+        self.assertIn("__pycache__/temporary.pyc", result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.directory / "next-base.zip").exists())
+        self.cli("mission", self.bundle, self.work, "message", self.output,
+                 "--include", "binary/reference.pyc", "--skip", "__pycache__/temporary.pyc")
+        self.apply()
+        self.assertEqual(tree(self.repo), self.base | {"a.txt": b"unrelated edit",
+                                                      "binary/reference.pyc": b"required"})
+
+    def test_ignored_environment_link_is_skipped_without_traversal(self):
+        put(self.repo, ".gitignore", b"build/\n.venv/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore local test environment")
+        self.prepare()
+        put(self.work, "a.txt", b"changed")
+        environment = self.work / ".venv"
+        environment.mkdir()
+        outside = self.directory / "outside"
+        put(outside, "private.txt", b"must stay outside")
+        link = environment / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                           check=True, capture_output=True)
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        self.make()
+        _, entries = self.load_mission()
+        self.assertEqual(entries, {"files/a.txt": b"changed"})
+        self.assertEqual((outside / "private.txt").read_bytes(), b"must stay outside")
+        self.output.unlink()
+        (self.directory / "next-base.zip").unlink()
+        put(self.work, ".gitignore", b"build/\n")
+        result = self.cli("mission", self.bundle, self.work, "message", self.output, ok=False)
+        self.assertIn("Linked or special filesystem entry", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_diagnostics_preserve_cause_and_os_code_without_secrets(self):
+        try:
+            try:
+                raise PermissionError(13, "private-secret-detail", "private-secret-path")
+            except PermissionError as cause:
+                raise RuntimeError("private-secret-context") from cause
+        except RuntimeError as error:
+            report = bridge.diagnostic(error)
+        self.assertIn("RuntimeError", report)
+        self.assertIn("PermissionError errno=13", report)
+        self.assertNotIn("private-secret", report)
+
+    def test_reader_writer_share_entry_and_metadata_boundaries(self):
+        content = {"فارسی/empty": b"", "blob": b"\x00\xff"}
+        meta = dict(version=3, repo="repo", branch="mission", head=self.head,
+                    origin="https://example.invalid/repo.git", hashes={p: sha(b) for p, b in content.items()})
+        metadata_size = len(bridge.encode(meta))
+        with patch.object(bridge, "MAX_FILES", 2), patch.object(bridge, "MAX_METADATA", metadata_size):
+            bridge.write_archive(self.bundle, "snapshot.json", meta, content)
+            self.assertEqual(bridge.load_snapshot(self.bundle), (meta, content))
+        for setting, lower_limit in (("MAX_FILES", 1), ("MAX_METADATA", metadata_size - 1)):
+            with patch.object(bridge, setting, lower_limit):
+                with self.assertRaises(bridge.Rejected):
+                    bridge.load_snapshot(self.bundle)
+                with self.assertRaises(bridge.Rejected):
+                    bridge.write_archive(self.output, "snapshot.json", meta, content)
+            self.assertFalse(self.output.exists())
+
     def test_backup_overhead_does_not_reduce_exchange_limit(self):
         big = b"x" * 8192
         put(self.repo, "large.dat", big)
@@ -695,9 +784,34 @@ class Exchange(unittest.TestCase):
             interface.capture()
         self.assertIn(self.head, finish())
         self.assertTrue(interface.folder.instate(["!disabled"]))
-        bridge.unpack(self.bundle, self.work)
+        with zipfile.ZipFile(self.bundle) as handoff:
+            self.assertEqual(set(handoff.namelist()), {"bridge.py", "SPECIALIST.md", "snapshot.zip"})
+            inner = self.directory / "snapshot.zip"
+            inner.write_bytes(handoff.read("snapshot.zip"))
+        self.bundle = inner
+        bridge.unpack(inner, self.work)
         self.changes()
         self.make()
+
+        save = bridge.save_file
+
+        def denied(path, *args, **kwargs):
+            if path.name == "bin":
+                raise PermissionError(13, "secret-message", "secret-path")
+            return save(path, *args, **kwargs)
+
+        with patch.object(bridge, "save_file", side_effect=denied):
+            with patch.object(app.filedialog, "askopenfilename", return_value=str(self.output)):
+                interface.receive()
+            report = finish()
+        self.assertIn("ROLLED_BACK", report)
+        self.assertIn("PermissionError errno=13", report)
+        self.assertIn("bridge.py:apply:", report)
+        self.assertIn(self.head, report)
+        self.assertNotIn("secret-", report)
+        self.assertEqual(tree(self.repo), self.base)
+        interface.copy.invoke()
+        self.assertIn("PermissionError errno=13", window.clipboard_get())
 
         rename = Path.rename
 

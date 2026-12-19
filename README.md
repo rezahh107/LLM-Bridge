@@ -1,18 +1,18 @@
-# LLM Bridge v0.4.2
+# LLM Bridge v0.4.3
 
 LLM Bridge transfers a clean Git checkout to a specialist without GitHub access. The specialist returns a Protocol 3 mission ZIP and Bridge applies its verified file changes locally. You review and commit those changes in GitHub Desktop.
 
 ## Windows setup
 
-1. Download the source ZIP for the delivered commit or the supplied `LLM-Bridge-v0.4.2.zip`. In Explorer, right-click the ZIP and choose **Extract All**.
-2. Keep the extracted copy in a separate folder, for example `Documents\Bridge-v0.4.2`. Keep your development checkout elsewhere, for example `Documents\GitHub\LLM-Bridge`. Leave the stable folder in place while developing the next version in the checkout.
+1. Download the source ZIP for the delivered commit or the supplied `LLM-Bridge-v0.4.3.zip`. In Explorer, right-click the ZIP and choose **Extract All**.
+2. Keep the extracted copy in a separate folder, for example `Documents\Bridge-v0.4.3`. Keep your development checkout elsewhere, for example `Documents\GitHub\LLM-Bridge`. Leave the stable folder in place while developing the next version in the checkout.
 3. Install [GitHub Desktop](https://desktop.github.com/) if needed. If uv is already installed, continue to step 4. Otherwise, open the [official uv downloads](https://github.com/astral-sh/uv/releases/latest) and download `uv-x86_64-pc-windows-msvc.zip` for standard 64-bit Windows or `uv-aarch64-pc-windows-msvc.zip` for Windows on ARM. Extract it and copy `uv.exe` next to `Launch.cmd`. You can leave the other uv files in the download folder.
 4. Double-click **Launch.cmd** in the extracted folder. The first launch may download Python 3.12 and create `.venv` in the stable folder. Keep the launcher and Python files together. Open `SOURCE.txt` in the operational ZIP to see its source commit.
 
 ## Run a round
 
 1. In GitHub Desktop, switch to a dedicated mission branch with a commit and an `origin` remote. Commit or otherwise preserve your existing changes before using Bridge.
-2. In Bridge, choose **Select repository**, then **Capture snapshot**. Save the ZIP outside the repository. Review the tracked files and share the ZIP, `bridge.py`, [SPECIALIST.md](SPECIALIST.md), and the task with your specialist. The ZIP includes tracked documentation and test assets.
+2. In Bridge, choose **Select repository**, then **Capture for specialist**. Save the ZIP outside the repository. Review the tracked files before sharing. Send the one ZIP with the change you want and any relevant decisions or acceptance criteria. The ZIP contains the snapshot with tracked project guidance, the standalone tool and its [specialist instructions](SPECIALIST.md).
 3. Select **Apply mission** and choose the returned ZIP. Leave editors and other Git operations paused while Bridge works. When Bridge reports success, review the actual changes in GitHub Desktop. **Copy commit message** copies the suggested text for GitHub Desktop. **Copy result** copies the operation, base identity, changed paths and warnings for your specialist.
 4. Commit the reviewed result in GitHub Desktop and push when appropriate. For the next round, capture a fresh snapshot after the commit. Share relevant test results and decisions with the specialist.
 
@@ -22,6 +22,7 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 - **Applied** means Bridge checked the actual bytes, deletions and new files. Bridge checks how Git will record the affected content and reports permitted line-ending normalization. Review the result in GitHub Desktop and run the project's own checks before committing or executing specialist code.
 - **Rolled back** means Bridge verified original tracked bytes and a clean Git state after a failed apply.
 - **Partial** means restoration could not be verified. Leave the checkout and its private backup in place. Copy the report to your specialist before committing or retrying. Bridge blocks capture and apply while recovery is unverified.
+- **Could not confirm the result** means Bridge could not establish the outcome. Keep the checkout and send **Copy result** before retrying. Diagnostic details include the operation and relevant error codes and locations in Bridge.
 - **Cleanup pending** after a verified operation means a backup is still in use. Close other tools using the repository and retry in Bridge. Bridge can clear a verified backup automatically. If the warning persists, copy its report to your specialist.
 
 Send an ignore-rule change in its own mission before sending additions that need the rule change. Changed files requiring an external Git content filter or a non-line-ending transformation are outside the verified local workflow. A raw-only edit that Git would erase during staging is rejected.
@@ -36,4 +37,4 @@ Run the same real-Git test suite locally and in CI.
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-The Windows CI job also extracts a Git source archive to a separate directory and invokes the launcher to initialize and open Tk. Local and CI results qualify the exercised environments. Explorer interaction and the Owner's real workflow require an actual Owner-machine run.
+The Windows CI job compares the operational ZIP with committed files, launches it from a separate directory with uv-managed Python, and runs an exchange using the Git binary shipped by GitHub Desktop with standalone Git absent from PATH. Local and CI results qualify the exercised environments. Explorer interaction and the Owner's real workflow require an actual Owner-machine run.

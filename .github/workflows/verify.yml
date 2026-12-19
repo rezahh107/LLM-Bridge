@@ -1,5 +1,8 @@
 name: Verify
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -11,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
     steps:
@@ -19,22 +22,50 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-      - run: uv run --locked python -m unittest discover -s tests -v
-        env:
-          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
-      - name: Smoke-test Windows launcher with uv-managed Python
+      - name: Verify and launch the operational ZIP with uv-managed Python
         if: runner.os == 'Windows'
         env:
           UV_PYTHON_PREFERENCE: only-managed
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.2.zip'
-          $stable = Join-Path $env:RUNNER_TEMP 'Bridge Stable v0.4.2'
-          git archive --format=zip -o $zip HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath $zip -DestinationPath $stable
-          if ((Get-Content -Raw (Join-Path $stable 'SOURCE.txt')).Trim() -ne (git rev-parse HEAD)) {
-            throw 'The operational ZIP did not identify its source commit'
+          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.3.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
+          $head = git rev-parse HEAD
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            curl.exe --fail --location --retry 2 -o $zip "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$head"
+          } else {
+            git -c core.autocrlf=false -c core.eol=lf archive --prefix=LLM-Bridge-v0.4.3/ --format=zip -o $zip HEAD
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = uv run --locked python tests/qualify_delivery.py $zip $head 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $destination
+          $stable = (Get-ChildItem -LiteralPath $destination -Directory).FullName
           & (Join-Path $stable 'Launch.cmd') --smoke
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
+      - name: Exchange using the published GitHub Desktop Git without PATH Git
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
+          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
+          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
+          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
+      - if: ${{ !cancelled() }}
+        run: uv run --locked python -m unittest discover -s tests -v
+        env:
+          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
