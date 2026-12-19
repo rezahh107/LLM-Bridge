@@ -31,10 +31,8 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Select main for publication.' }
-          if ($env:REQUESTED_VERSION -notmatch '^0\.[0-9]+\.[0-9]+) { throw 'Unexpected version.' }
-          $tag = "v$env:REQUESTED_VERSION"
-          $env:RELEASE_TAG = $tag
-          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          if ($env:REQUESTED_VERSION -notmatch '^0\.[0-9]+\.[0-9]+$') { throw 'Unexpected version.' }
+          "RELEASE_TAG=v$env:REQUESTED_VERSION" >> $env:GITHUB_ENV
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -53,12 +51,12 @@ jobs:
           if ($remoteMain -ne $head) { throw 'main moved: do not publish stale source.' }
           uv run --locked python scripts/release_package.py check-version $env:REQUESTED_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git ls-remote --exit-code origin "refs/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Tag already exists; never overwrite.' }
-          if ($LASTEXITCODE -ne 2) { throw 'Could not verify tag absence.' }
-          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; never overwrite.' }
-          if ($LASTEXITCODE -ne 1) { throw 'Could not verify release absence.' }
+          $tags = @(git ls-remote origin "refs/tags/$env:RELEASE_TAG")
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect remote tags.' }
+          if ($tags.Count -ne 0) { throw 'Tag exists; never overwrite.' }
+          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" --silent 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Release exists; never overwrite.' }
+          if ($LASTEXITCODE -ne 1) { throw 'Release lookup failed.' }
       - name: Existing real-Git and GUI tests
         shell: pwsh
         env:
@@ -85,78 +83,9 @@ jobs:
           $head = (git rev-parse HEAD).Trim()
           $remoteMain = ((git ls-remote origin refs/heads/main) -split '\s+')[0]
           if ($remoteMain -ne $head) { throw 'main moved before publication.' }
-          git ls-remote --exit-code origin "refs/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Tag conflict before publication.' }
-          if ($LASTEXITCODE -ne 2) { throw 'Cannot establish tag absence.' }
-          gh release create $env:RELEASE_TAG "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" "dist/SHA256SUMS.txt" --target $head --title "LLM Bridge $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md --verify-tag=false
-          if ($LASTEXITCODE -ne 0) { throw 'Publication failed: inspect the release before retrying.' }
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/download" | Out-Null
-          gh release download $env:RELEASE_TAG --dir "$env:RUNNER_TEMP/download" --pattern '*.zip' --pattern 'SHA256SUMS.txt'
-          if ($LASTEXITCODE -ne 0) { throw 'Release published but download failed.' }
-          foreach ($file in @("LLM-Bridge-$env:RELEASE_TAG-Windows.zip", "SHA256SUMS.txt")) {
-            $a = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash
-            $b = (Get-FileHash "$env:RUNNER_TEMP/download/$file" -Algorithm SHA256).Hash
-            if ($a -ne $b) { throw "Published artifact differs: $file" }
-          }
-          Write-Host "PUBLISHED_AND_VERIFIED $env:RELEASE_TAG $head"
-) { throw 'Unexpected version.' }
-          $tag = "v$env:REQUESTED_VERSION"
-          $env:RELEASE_TAG = $tag
-          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-      - name: Verify release version, source identity and existing references
-        shell: pwsh
-        env:
-          REQUESTED_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          if ($head -ne $env:GITHUB_SHA) { throw 'Checkout does not match workflow source.' }
-          $remoteMain = (git ls-remote origin refs/heads/main).Split("")[0].Trim()
-          if ($remoteMain -ne $head) { throw 'main moved: do not publish stale source.' }
-          uv run --locked python scripts/release_package.py check-version $env:REQUESTED_VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git ls-remote --exit-code origin "refs/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Tag already exists; never overwrite.' }
-          if ($LASTEXITCODE -ne 2) { throw 'Could not verify tag absence.' }
-          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; never overwrite.' }
-          if ($LASTEXITCODE -ne 1) { throw 'Could not verify release absence.' }
-      - name: Existing real-Git and GUI tests
-        shell: pwsh
-        env:
-          BRIDGE_TEST_TK: '1'
-        run: uv run --locked python -m unittest discover -s tests -v
-      - name: Build and verify operational ZIP
-        shell: pwsh
-        run: |
-          uv run --locked python scripts/release_package.py build $env:RELEASE_TAG $env:GITHUB_SHA dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/Bridge Release"
-          $stable = (Get-ChildItem "$env:RUNNER_TEMP/Bridge Release" -Directory | Select-Object -First 1).FullName
-          & (Join-Path $stable 'Launch.cmd') --smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Publish once, then download and compare
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          $remoteMain = ((git ls-remote origin refs/heads/main) -split '\\s+')[0]
-          if ($remoteMain -ne $head) { throw 'main moved before publication.' }
-          git ls-remote --exit-code origin "refs/tags/$env:RELEASE_TAG" *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Tag conflict before publication.' }
-          if ($LASTEXITCODE -ne 2) { throw 'Cannot establish tag absence.' }
-          gh release create $env:RELEASE_TAG "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" "dist/SHA256SUMS.txt" --target $head --title "LLM Bridge $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md --verify-tag=false
+          $tags = @(git ls-remote origin "refs/tags/$env:RELEASE_TAG")
+          if ($LASTEXITCODE -ne 0 -or $tags.Count -ne 0) { throw 'Tag conflict before publication.' }
+          gh release create $env:RELEASE_TAG "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" "dist/SHA256SUMS.txt" --target $head --title "LLM Bridge $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { throw 'Publication failed: inspect the release before retrying.' }
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/download" | Out-Null
           gh release download $env:RELEASE_TAG --dir "$env:RUNNER_TEMP/download" --pattern '*.zip' --pattern 'SHA256SUMS.txt'
