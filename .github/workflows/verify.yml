@@ -22,9 +22,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-      - run: uv run --locked python -m unittest discover -s tests -v
-        env:
-          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
       - name: Verify and launch the operational ZIP with uv-managed Python
         if: runner.os == 'Windows'
         env:
@@ -37,11 +34,16 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
             curl.exe --fail --location --retry 2 -o $zip "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$head"
           } else {
-            git archive --prefix=LLM-Bridge-v0.4.3/ --format=zip -o $zip HEAD
+            git -c core.autocrlf=false -c core.eol=lf archive --prefix=LLM-Bridge-v0.4.3/ --format=zip -o $zip HEAD
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked python tests/qualify_delivery.py $zip $head
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = uv run --locked python tests/qualify_delivery.py $zip $head 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
           Expand-Archive -LiteralPath $zip -DestinationPath $destination
           $stable = (Get-ChildItem -LiteralPath $destination -Directory).FullName
           & (Join-Path $stable 'Launch.cmd') --smoke
@@ -63,3 +65,7 @@ jobs:
             $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
             exit $exit
           }
+      - if: ${{ !cancelled() }}
+        run: uv run --locked python -m unittest discover -s tests -v
+        env:
+          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
