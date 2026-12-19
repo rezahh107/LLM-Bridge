@@ -25,7 +25,7 @@ def archived_files(path):
     return files
 
 
-def verify_release(path, commit):
+def verify_release(path, commit, *, operational=False):
     raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", commit])
     expected = {}
     for entry in raw.split(b"\0")[:-1]:
@@ -41,6 +41,10 @@ def verify_release(path, commit):
             committed = commit.encode("ascii") + b"\n"
         expected[name] = committed
     actual = archived_files(path)
+    if operational:
+        runtime = {"Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
+                   ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"}
+        expected = {key: value for key, value in expected.items() if key in runtime}
     if actual.keys() != expected.keys():
         raise ValueError(f"ZIP inventory differs from Git: {actual.keys() ^ expected.keys()}")
     different = [name for name, data in expected.items() if actual[name] != data]
@@ -53,5 +57,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("commit")
+    parser.add_argument("--operational", action="store_true")
     args = parser.parse_args()
-    verify_release(args.archive, args.commit)
+    verify_release(args.archive, args.commit, operational=args.operational)
