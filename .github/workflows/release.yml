@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     env:
       PYTHONUTF8: '1'
       UV_PYTHON_PREFERENCE: only-managed
@@ -57,11 +58,15 @@ jobs:
           $release = gh api "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect releases.' }
           if (@($release) -contains $env:RELEASE_TAG) { throw 'Release exists; never overwrite.' }
-      - name: Existing real-Git and GUI tests
+      - name: Require successful Linux and Windows Verify for exact main commit
         shell: pwsh
         env:
-          BRIDGE_TEST_TK: '1'
-        run: uv run --locked python -m unittest discover -s tests -v
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          $runs = @(gh run list --workflow verify.yml --commit $head --event push --status success --json databaseId --jq '.[].databaseId' --limit 5)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify CI history.' }
+          if ($runs.Count -eq 0 -or -not $runs[0]) { throw 'No successful main Verify run for exact commit.' }
       - name: Build and verify operational ZIP
         shell: pwsh
         run: |
