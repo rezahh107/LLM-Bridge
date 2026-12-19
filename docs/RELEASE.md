@@ -4,7 +4,7 @@ The only active release version authority is `pyproject.toml`. `bridge.py`, `uv.
 
 1. Prepare a reviewable release candidate on a branch and merge only after the existing Verify matrix passes. The reviewed source commit and its PR are recorded as release evidence.
 2. Select **Actions → Release → Run workflow → main**, enter the matching version (for example `0.4.3`). This is the explicit production boundary. Never dispatch against a feature branch.
-3. The workflow rechecks the exact checkout/main, version mirrors and tag conflict; runs existing Windows tests, builds the operational ZIP, verifies its source inventory, starts its launcher, then creates the tag and Release. No release is created on failed qualification.
+3. The workflow rechecks the exact checkout/main, version mirrors, tag conflicts and a successful full Linux+Windows Verify run on that exact main commit. It reuses that CI evidence rather than repeating the full suite, builds the operational ZIP, validates its source bytes and starts its Windows launcher before creating the tag and Release. No release is created on failed qualification.
 4. The workflow downloads both assets from the published Release and verifies that the bytes match the built files. Observe the actual workflow outcome; a published release with failed post-publication verification is **published but not verified**, not a failed/absent publication.
 
 Published tags and assets are immutable in this process. Do not retry publication blindly after an ambiguous failure. Inspect GitHub Releases, tag, workflow log and assets first. If a release is defective, keep the evidence, stop promotion, publish a corrected next version; do not silently replace the existing asset.
