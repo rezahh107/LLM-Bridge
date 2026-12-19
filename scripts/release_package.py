@@ -7,8 +7,6 @@ import subprocess
 import sys
 import tomllib
 import zipfile
-import io
-import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
@@ -47,14 +45,14 @@ def build(tag, commit, output):
     output.mkdir(parents=True, exist_ok=True)
     name = f"LLM-Bridge-{tag}-Windows.zip"
     target = output / name
-    # Export-subst embeds the exact commit into the existing identity file.
-    source = subprocess.check_output(
-        ["git", "archive", "--format=tar", "HEAD", "SOURCE.txt"], cwd=ROOT
+    # Keep the canonical committed template, then derive the package identity from
+    # the exact checkout commit. Git archive export-subst differs across hosts.
+    template = subprocess.check_output(
+        ["git", "show", f"{commit}:SOURCE.txt"], cwd=ROOT
     )
-    with tarfile.open(fileobj=io.BytesIO(source)) as archive:
-        source_bytes = archive.extractfile("SOURCE.txt").read()
-    if source_bytes != (commit + "\n").encode("ascii"):
-        raise ValueError("Git archive did not substitute SOURCE.txt")
+    if template != b"$Format:%H$\n":
+        raise ValueError("Unexpected SOURCE.txt source template")
+    source_bytes = (commit + "\n").encode("ascii")
     with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in (*CONTENTS, "SOURCE.txt"):
             data = source_bytes if path == "SOURCE.txt" else subprocess.check_output(
