@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tomllib
 import zipfile
+import io
+import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
@@ -27,7 +29,7 @@ def check_version(value):
     match = re.search(r'^VERSION = "([^"]+)"$', bridge_source, re.MULTILINE)
     if not match or match.group(1) != value:
         raise ValueError("bridge.py version mismatch")
-    if f"# LLM Bridge v{value}\n" not in (ROOT / "README.md").read_text(encoding="utf-8"):
+    if not (ROOT / "README.md").read_text(encoding="utf-8").startswith(f"# LLM Bridge v{value}\n"):
         raise ValueError("README.md version mismatch")
     if f'version = "{value}"' not in (ROOT / "uv.lock").read_text(encoding="utf-8"):
         raise ValueError("uv.lock version mismatch")
@@ -49,8 +51,6 @@ def build(tag, commit, output):
     source = subprocess.check_output(
         ["git", "archive", "--format=tar", "HEAD", "SOURCE.txt"], cwd=ROOT
     )
-    import io
-    import tarfile
     with tarfile.open(fileobj=io.BytesIO(source)) as archive:
         source_bytes = archive.extractfile("SOURCE.txt").read()
     if source_bytes != (commit + "\n").encode("ascii"):
