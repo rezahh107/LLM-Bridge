@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -18,9 +19,10 @@ class App:
         self.repo = None
         self.output = None
         self.clip = ""
+        self.commit_message = ""
         self.results = queue.Queue()
         self.busy = False
-        window.title(f"LLM Bridge {bridge.VERSION}")
+        window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         window.minsize(630, 400)
         window.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(window, padding=18)
@@ -47,7 +49,10 @@ class App:
         self.folder.pack(side="left", padx=(0, 8))
         self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
                                state="disabled")
-        self.copy.pack(side="left")
+        self.copy.pack(side="left", padx=(0, 8))
+        self.copy_commit = ttk.Button(footer, text="Copy commit message",
+                                      command=lambda: self.copy_text(self.commit_message), state="disabled")
+        self.copy_commit.pack(side="left")
         self.show("Select a repository on a dedicated mission branch. "
                   "Commit or preserve existing changes in GitHub Desktop before capture or apply.")
         window.after(100, self.poll)
@@ -63,6 +68,8 @@ class App:
         if selected:
             self.repo = Path(selected)
             self.selection.set(str(self.repo))
+            self.clear_result()
+            self.show(f"Selected {self.repo.name}. Capture a snapshot or select a mission.")
 
     def capture(self):
         if self.repo is None:
@@ -88,51 +95,75 @@ class App:
 
     @staticmethod
     def capture_result(repo, output):
-        meta = bridge.snapshot(repo, output)
-        return (f"Snapshot saved to {output}\n\n"
-                f"Branch {meta['branch']}\nHEAD {meta['head']}\n\n"
-                "Review the tracked contents before sharing. Send the snapshot, "
-                "bridge.py and SPECIALIST.md to your specialist.", str(output), output.parent)
+        notices = []
+        try:
+            meta = bridge.snapshot(repo, output, notify=notices.append)
+        except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+            report = f"Capture rejected for {repo.name}. {error}"
+            return with_notices(report, notices), "", None
+        report = (f"Snapshot saved to {output}\n\n"
+                  f"Branch {meta['branch']}\nHEAD {meta['head']}\n\n"
+                  "Review the tracked contents before sharing. Send the snapshot, your task, "
+                  "and any relevant decisions with bridge.py and SPECIALIST.md from "
+                  f"{Path(__file__).parent}.")
+        return with_notices(report, notices), "", output.parent
 
     @staticmethod
     def apply_result(repo, path):
-        changes, message = bridge.apply(repo, path)
-        paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
-                          for c in changes)
-        return (f"Applied and verified {len(changes)} changes. Review them in GitHub Desktop, "
-                f"then commit and capture a fresh snapshot for the next round.\n\n{paths}"
-                f"\n\nSuggested commit message\n{message}", message, None)
+        notices, identity = [], {}
+        context = f"Repository {repo.name}\nMission {path.name}"
+        commit = ""
+        try:
+            changes, commit = bridge.apply(repo, path, notify=notices.append,
+                                           describe=identity.update)
+        except bridge.ApplyFailed as error:
+            result = str(error)
+        except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+            result = f"Rejected: {error}"
+        else:
+            paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
+                              for c in changes)
+            result = (f"Applied and verified {len(changes)} changes. Review in GitHub Desktop, "
+                      f"commit, then capture a fresh snapshot.\n\n{paths}\n\n"
+                      f"Suggested commit message\n{commit}")
+        if identity:
+            context += f"\nBranch {identity['branch']}\nHEAD {identity['head']}"
+        return with_notices(result + "\n\n" + context, notices), commit, None
+
+    def clear_result(self):
+        self.output = None
+        self.clip = self.commit_message = ""
+        for button in (self.folder, self.copy, self.copy_commit):
+            button.configure(state="disabled")
 
     def launch(self, operation, *args):
         self.busy = True
-        self.clip = ""
+        self.clear_result()
         self.show("Working… Keep editors and Git operations paused until the result appears.")
-        for button in [*self.buttons, self.copy]:
+        for button in self.buttons:
             button.configure(state="disabled")
 
         def worker():
             try:
                 self.results.put(operation(*args))
-            except bridge.ApplyFailed as error:
-                message = str(error)
-                self.results.put((message, message, None))
-            except (bridge.Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
-                message = f"Rejected: {error}"
-                self.results.put((message, message, None))
-            except Exception as error:
-                message = f"Operation failed: {error}. Inspect the repository before retrying."
-                self.results.put((message, message, None))
+            except Exception:
+                message = ("Bridge encountered an unexpected error. Keep your files, review the "
+                           "checkout in GitHub Desktop, and share this report before retrying.")
+                self.results.put((message, "", None))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def poll(self):
         try:
-            report, self.clip, output = self.results.get_nowait()
+            report, self.commit_message, output = self.results.get_nowait()
         except queue.Empty:
             pass
         else:
             self.busy = False
+            self.clip = report
             self.show(report)
+            if self.commit_message:
+                self.copy_commit.configure(state="normal")
             if output is not None:
                 self.output = output
                 self.folder.configure(state="normal")
@@ -147,8 +178,11 @@ class App:
         self.report.configure(state="disabled")
 
     def copy_result(self):
+        self.copy_text(self.clip)
+
+    def copy_text(self, text):
         self.window.clipboard_clear()
-        self.window.clipboard_append(self.clip)
+        self.window.clipboard_append(text)
 
     def open_output(self):
         try:
@@ -158,6 +192,18 @@ class App:
                 subprocess.Popen(["xdg-open", str(self.output)])
         except OSError as error:
             messagebox.showerror("Could not open folder", str(error))
+
+
+def with_notices(report, notices):
+    return report + ("\n\n" + "\n".join(notices) if notices else "")
+
+
+def source_label():
+    try:
+        source = Path(__file__).with_name("SOURCE.txt").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+    return f" ({source[:12]})" if re.fullmatch(r"[a-f0-9]{40}", source) else ""
 
 
 def main():

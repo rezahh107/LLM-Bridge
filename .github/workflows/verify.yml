@@ -20,16 +20,21 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - run: uv run --locked python -m unittest discover -s tests -v
+        env:
+          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
       - name: Smoke-test Windows launcher with uv-managed Python
         if: runner.os == 'Windows'
         env:
           UV_PYTHON_PREFERENCE: only-managed
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.1.zip'
-          $stable = Join-Path $env:RUNNER_TEMP 'Bridge Stable v0.4.1'
+          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.2.zip'
+          $stable = Join-Path $env:RUNNER_TEMP 'Bridge Stable v0.4.2'
           git archive --format=zip -o $zip HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $zip -DestinationPath $stable
+          if ((Get-Content -Raw (Join-Path $stable 'SOURCE.txt')).Trim() -ne (git rev-parse HEAD)) {
+            throw 'The operational ZIP did not identify its source commit'
+          }
           & (Join-Path $stable 'Launch.cmd') --smoke
           exit $LASTEXITCODE
