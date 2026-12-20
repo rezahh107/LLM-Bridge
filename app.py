@@ -23,7 +23,7 @@ class App:
         self.results = queue.Queue()
         self.busy = False
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
-        window.minsize(630, 400)
+        window.minsize(760, 400)
         window.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(window, padding=18)
         body.pack(fill="both", expand=True)
@@ -34,6 +34,7 @@ class App:
         self.buttons = []
         for label, action in (
             ("Select repository", self.select),
+            ("Sync repository", self.sync),
             ("Capture for specialist", self.capture),
             ("Apply mission", self.receive),
         ):
@@ -69,7 +70,24 @@ class App:
             self.repo = Path(selected)
             self.selection.set(str(self.repo))
             self.clear_result()
-            self.show(f"Selected {self.repo.name}. Capture a snapshot or select a mission.")
+            self.show(f"Selected {self.repo.name}. Sync, capture a snapshot or select a mission.")
+
+    def sync(self):
+        if self.repo is None:
+            self.select()
+        if self.repo is not None:
+            self.launch(self.sync_result, self.repo)
+
+    @staticmethod
+    def sync_result(repo):
+        notices = []
+        try:
+            report = bridge.sync_repository(repo, notify=notices.append)
+        except bridge.Rejected as error:
+            report = f"Sync blocked: {error}"
+        except Exception as error:
+            report = uncertain_failure(error)
+        return with_notices(f"{report}\n\nSync · {repo.name}", notices), "", None
 
     def capture(self):
         if self.repo is None:

@@ -194,7 +194,7 @@ def git_executable():
     raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
 
 
-def git(repo, *args, input_data=None, allowed=(0,), object_directory=None):
+def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False):
     # Git must use the selected checkout even when launched from another Git process.
     overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -203,6 +203,8 @@ def git(repo, *args, input_data=None, allowed=(0,), object_directory=None):
                  "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE"}
     env = {key: value for key, value in os.environ.items() if key not in overrides}
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    if noninteractive:
+        env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     if object_directory is not None:
         env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
     result = subprocess.run(
@@ -216,6 +218,8 @@ def git(repo, *args, input_data=None, allowed=(0,), object_directory=None):
             reason = "A configured Git content filter failed. Share this result with the specialist."
         elif b"would be replaced by" in detail:
             reason = "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes."
+        elif args[0] == "fetch":
+            reason = "Fetch was rejected. Check network access, credentials, remote and tracking-ref policy (including remote rewind)."
         elif args[0] == "symbolic-ref":
             reason = "Switch to a named mission branch in GitHub Desktop."
         elif args[0] == "remote":
@@ -417,6 +421,116 @@ def snapshot(repo, output, *, notify=None, describe=None):
     require_ready(repo, notify)
     write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
     return meta
+
+
+def sync_hooks(repo):
+    # Do not silently bypass Owner hook policy or execute checkout-mutating hooks.
+    for name in ("reference-transaction", "post-merge", "post-index-change", "pre-auto-gc"):
+        hook = Path(os.fsdecode(git(repo, "rev-parse", "--git-path", "hooks/" + name).rstrip(b"\r\n")))
+        if not hook.is_absolute():
+            hook = repo / hook
+        if hook.exists() and (os.name == "nt" or os.access(hook, os.X_OK)):
+            raise Rejected(f"Sync blocked by configured {name} hook. Use your normal Git workflow.")
+
+
+def sync_attributes(repo, paths, source=None):
+    if not paths:
+        return {}
+    args = ["check-attr", "-z", "--stdin"]
+    if source:
+        args.append("--source=" + source)
+    args.extend(("filter", "text", "eol", "crlf", "ident", "working-tree-encoding"))
+    values = nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode()))
+    return {(path, attr): value for path, attr, value in zip(values[::3], values[1::3], values[2::3], strict=True)}
+
+
+def sync_policy(repo, paths, incoming, fetched):
+    before = sync_attributes(repo, paths)
+    after = sync_attributes(repo, incoming, fetched)
+    for policy in (before, after):
+        if any(attr == "filter" and value not in ("unset", "unspecified")
+               for (_, attr), value in policy.items()):
+            raise Rejected("External content filter affects the checkout; use your normal Git workflow.")
+    # A policy change can invalidate bytes Git leaves untouched. Conservatively
+    # reject changes to effective conversion policy on existing retained paths.
+    for key in before.keys() & after.keys():
+        if before[key] != after[key]:
+            raise Rejected(f"Content conversion policy changes for existing file {key[0]!r}; use your normal Git workflow.")
+
+
+def sync_repository(repo, *, notify=None):
+    """Fetch the active branch's configured upstream and advance only safely."""
+    repo = directory(repo)
+    require_ready(repo, notify)
+    meta, index, paths = git_state(repo, clean=False)
+    sync_hooks(repo)
+    branch, head = meta["branch"], meta["head"]
+    ref = "refs/heads/" + branch
+    upstream = git(repo, "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", ref).decode().rstrip("\r\n").split("\0")
+    if (len(upstream) != 3 or not all(upstream) or upstream[0] == "."
+            or upstream[0].startswith("-") or not upstream[1].startswith("refs/heads/")
+            or not upstream[2].startswith("refs/remotes/")):
+        raise Rejected("No supported remote upstream. Configure tracking for the active branch first.")
+    remote, source, tracking = upstream
+    # Explicit refspec: do not run configured wildcard fetches, prune or update local branches.
+    try:
+        git(repo, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+            "--no-auto-maintenance", "--refmap=", "--", remote, source + ":" + tracking, noninteractive=True)
+    except subprocess.TimeoutExpired as error:
+        raise Rejected("Fetch timed out. Check network access and credentials before retrying.") from error
+    fetched = git(repo, "rev-parse", "--verify", tracking + "^{commit}").decode().strip()
+    if git_state(repo, clean=False) != (meta, index, paths):
+        raise Rejected("The checkout changed during Fetch. No update attempted.")
+    counts = git(repo, "rev-list", "--left-right", "--count", head + "..." + fetched).split()
+    ahead, behind = map(int, counts)
+    context = f"Branch {branch}\nHEAD {head}\nUpstream {remote}:{source}\nFetched upstream {fetched}\nAhead {ahead}; behind {behind}."
+    if not behind:
+        return ("Fetched. Local branch is ahead; nothing to update." if ahead else
+                "Fetched. Repository is up to date.") + "\n" + context
+    if ahead:
+        return "Fetched. Branches have diverged; no local update performed.\n" + context
+    # Git's ordinary status omits ignored files; explicitly protect incoming paths too.
+    try:
+        incoming = []
+        for entry in nul(git(repo, "ls-tree", "-r", "-z", fetched)):
+            fields, path = entry.split("\t", 1)
+            if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]+", fields):
+                raise Rejected("Upstream contains an unsupported link or submodule.")
+            incoming.append(path)
+        check_paths(incoming)
+        sync_policy(repo, paths, incoming, fetched)
+        git_state(repo, clean=True)
+        verify_index_bytes(repo, index)
+        for path in incoming:
+            full = target(repo, path)
+            if path not in paths and file_info(full) is not None:
+                raise Rejected("An incoming file would collide with a local file.")
+        require_ready(repo, notify)
+        if git_state(repo, clean=True) != (meta, index, paths):
+            raise Rejected("The checkout changed during Sync.")
+        verify_index_bytes(repo, index)
+        original = read_tree(repo, paths)
+        sync_hooks(repo)
+    except Rejected as error:
+        return f"Fetched. Local update blocked: {error}\n{context}"
+    # Merge the exact fetched commit, never pull/rebase/stash or overwrite ignored files.
+    try:
+        git(repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
+        after, after_index, after_paths = git_state(repo, clean=True)
+        verify_index_bytes(repo, after_index)
+        if (after != dict(meta, head=fetched) or set(after_paths) != set(incoming)
+                or git(repo, "write-tree").strip() != git(repo, "rev-parse", fetched + "^{tree}").strip()):
+            raise Rejected("Unexpected checkout identity after update.")
+    except Exception as error:
+        try:
+            unchanged = (git_state(repo, clean=True) == (meta, index, paths)
+                         and read_tree(repo, paths) == original)
+        except Exception:
+            unchanged = False
+        if unchanged:
+            return f"Fetched. Local update blocked; original checkout verified unchanged. {failure_detail(error)}\n{context}"
+        raise RuntimeError("Sync update could not be confirmed. Inspect the checkout before retrying.") from error
+    return f"Synced by fast-forward.\n{context}\nNew HEAD {fetched}"
 
 
 def capture_handoff(repo, output, *, notify=None, describe=None):
