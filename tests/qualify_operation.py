@@ -43,19 +43,25 @@ def start_gui(stable, repo):
     return app, window, interface
 
 
-def gui_operation(gui, path, *, apply=False):
+def gui_operation(gui, path=None, *, apply=False, sync=False):
     app, window, interface = gui
     picker = "askopenfilename" if apply else "asksaveasfilename"
     with patch.object(app.filedialog, picker, return_value=str(path)):
-        if apply:
+        if sync:
+            button, = [b for b in interface.buttons if b.cget("text") == "Sync repository"]
+            button.invoke()
+        elif apply:
             interface.receive()
         else:
             interface.capture()
+    assert interface.busy
+    assert all(b.instate(["disabled"]) for b in interface.buttons)
     deadline = time.monotonic() + 45
     while interface.busy and time.monotonic() < deadline:
         window.update()
         time.sleep(0.02)
     assert not interface.busy, "Packaged GUI did not finish in time"
+    assert all(b.instate(["!disabled"]) for b in interface.buttons)
     report = interface.report.get("1.0", "end").strip()
     interface.copy.invoke()
     assert window.clipboard_get().replace("\r\n", "\n") == report
@@ -76,7 +82,9 @@ def qualify(package, commit, *, use_gui=False):
         repo.mkdir()
         git(repo, "init", "-q", "--template=", "-b", "qualification")
         git(repo, "config", "core.autocrlf", "false")
-        git(repo, "remote", "add", "origin", "https://example.invalid/bridge-lab.git")
+        remote = lab / "remote.git"
+        git(repo, "init", "--bare", "--template=", "-b", "qualification", str(remote))
+        git(repo, "remote", "add", "origin", str(remote))
         expected = {".gitignore": b"private/\n", "binary": b"\x00\xff\r\n",
                     "note": b"begin\n", "delete": b"old"}
         for path, data in expected.items():
@@ -85,7 +93,41 @@ def qualify(package, commit, *, use_gui=False):
         git(repo, "commit", "-qm", "Base")
         (repo / "private").mkdir()
         (repo / "private/local").write_bytes(b"private")
+        git(repo, "push", "-u", "origin", "qualification")
+        peer = lab / "peer"
+        git(repo, "clone", str(remote), str(peer))
+        git(peer, "config", "core.autocrlf", "false")
+        (peer / "incoming").write_bytes(b"remote update\n")
+        git(peer, "add", "incoming")
+        git(peer, "commit", "-qm", "Remote update")
+        git(peer, "push")
+        remote_head = git(peer, "rev-parse", "HEAD").strip().decode()
         gui = start_gui(stable, repo) if use_gui else None
+        if gui:
+            app, _, interface = gui
+            old_head = git(repo, "rev-parse", "HEAD")
+            with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("controlled start failure")):
+                report = gui_operation(gui, sync=True)
+            assert "could not confirm" in report and "RuntimeError" in report
+            assert git(repo, "rev-parse", "HEAD") == old_head
+            assert read_files(repo) == expected | {"private/local": b"private"}
+            (repo / "note").write_bytes(b"local edit")
+            report = gui_operation(gui, sync=True)
+            assert "blocked" in report
+            assert git(repo, "rev-parse", "HEAD") == old_head
+            assert (repo / "note").read_bytes() == b"local edit"
+            (repo / "note").write_bytes(expected["note"])
+            report = gui_operation(gui, sync=True)
+            assert "Synced by fast-forward" in report and remote_head in report
+            expected["incoming"] = b"remote update\n"
+            assert git(repo, "rev-parse", "HEAD").strip().decode() == remote_head
+            assert git(repo, "write-tree").strip() == git(repo, "rev-parse", "HEAD^{tree}").strip()
+            assert git(repo, "branch", "--show-current").strip() == b"qualification"
+            assert git(repo, "status", "--porcelain") == b""
+            assert read_files(repo) == expected | {"private/local": b"private"}
+            assert "up to date" in gui_operation(gui, sync=True)
+            assert interface.copy_commit.instate(["disabled"])
+            print("Packaged GUI Sync: start failure, dirty rejection, fast-forward and up-to-date verified")
 
         for number in (1, 2):
             stage = lab / f"specialist-{number}"
