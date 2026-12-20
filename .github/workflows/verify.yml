@@ -22,33 +22,39 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-      - name: Verify and launch the operational ZIP with uv-managed Python
-        if: runner.os == 'Windows'
+      - name: Qualify the exact operational ZIP and independently extracted Handoff
         env:
           UV_PYTHON_PREFERENCE: only-managed
         shell: pwsh
         run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'LLM-Bridge-v0.4.3.zip'
-          $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
-          $head = git rev-parse HEAD
-          if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            curl.exe --fail --location --retry 2 -o $zip "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$head"
-          } else {
-            git -c core.autocrlf=false -c core.eol=lf archive --prefix=LLM-Bridge-v0.4.3/ --format=zip -o $zip HEAD
-          }
+          $head = $env:GITHUB_SHA
+          $version = uv run --locked python -c "import tomllib; print(tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']['version'])"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = uv run --locked python tests/qualify_delivery.py $zip $head 2>&1
+          $dist = Join-Path $env:RUNNER_TEMP 'Bridge Distribution'
+          uv run --locked python scripts/release_package.py build "v$version" $head $dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
+          uv run --locked python tests/qualify_delivery.py $zip $head --operational
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mode = @()
+          if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }
+          $result = uv run --locked python tests/qualify_operation.py $zip $head @mode 2>&1
           $exit = $LASTEXITCODE
           $result | Write-Output
           if ($exit -ne 0) {
             $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
             exit $exit
           }
-          Expand-Archive -LiteralPath $zip -DestinationPath $destination
-          $stable = (Get-ChildItem -LiteralPath $destination -Directory).FullName
-          & (Join-Path $stable 'Launch.cmd') --smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
+          if ($env:RUNNER_OS -eq 'Windows') {
+            $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
+            Expand-Archive -LiteralPath $zip -DestinationPath $destination
+            $stable = Join-Path $destination "LLM-Bridge-v$version"
+            & (Join-Path $stable 'Launch.cmd') --smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
+          }
+          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
       - name: Exchange using the published GitHub Desktop Git without PATH Git
         if: runner.os == 'Windows'
         shell: pwsh
@@ -66,6 +72,15 @@ jobs:
             exit $exit
           }
       - if: ${{ !cancelled() }}
-        run: uv run --locked python -m unittest discover -s tests -v
         env:
           BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
+        shell: pwsh
+        run: |
+          $result = uv run --locked python -m unittest discover -s tests -v 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|ValueError:)' |
+              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit $exit
+          }

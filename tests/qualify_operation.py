@@ -1,0 +1,185 @@
+"""Qualify an extracted package and independently consume its actual handoffs."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+import zipfile
+
+
+def git(repo, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "user.name=Bridge Qualification",
+         "-c", "user.email=bridge@example.invalid", *args],
+    )
+
+
+def cli(tool, *args, code=0):
+    result = subprocess.run([sys.executable, "-X", "utf8", tool, *map(str, args)],
+                            capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == code, result.stdout + result.stderr
+    return result.stdout + result.stderr
+
+
+def read_files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*")
+            if p.is_file() and ".git" not in p.relative_to(root).parts}
+
+
+def start_gui(stable, repo):
+    """Use the packaged Tk widgets with controlled file selection."""
+    sys.path.insert(0, str(stable))
+    import tkinter as tk
+    import app
+
+    window = tk.Tk()
+    interface = app.App(window)
+    with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+        interface.select()
+    return app, window, interface
+
+
+def gui_operation(gui, path, *, apply=False):
+    app, window, interface = gui
+    picker = "askopenfilename" if apply else "asksaveasfilename"
+    with patch.object(app.filedialog, picker, return_value=str(path)):
+        if apply:
+            interface.receive()
+        else:
+            interface.capture()
+    deadline = time.monotonic() + 45
+    while interface.busy and time.monotonic() < deadline:
+        window.update()
+        time.sleep(0.02)
+    assert not interface.busy, "Packaged GUI did not finish in time"
+    report = interface.report.get("1.0", "end").strip()
+    interface.copy.invoke()
+    assert window.clipboard_get().replace("\r\n", "\n") == report
+    return report
+
+
+def qualify(package, commit, *, use_gui=False):
+    with tempfile.TemporaryDirectory() as temp:
+        lab = Path(temp).resolve()
+        with zipfile.ZipFile(package) as archive:
+            root = archive.namelist()[0].split("/")[0]
+            archive.extractall(lab)
+        stable = lab / root
+        assert (stable / "SOURCE.txt").read_bytes() == (commit + "\n").encode()
+        owner = stable / "bridge.py"
+        original_tool = owner.read_bytes()
+        repo = lab / "development"
+        repo.mkdir()
+        git(repo, "init", "-q", "--template=", "-b", "qualification")
+        git(repo, "config", "core.autocrlf", "false")
+        git(repo, "remote", "add", "origin", "https://example.invalid/bridge-lab.git")
+        expected = {".gitignore": b"private/\n", "binary": b"\x00\xff\r\n",
+                    "note": b"begin\n", "delete": b"old"}
+        for path, data in expected.items():
+            (repo / path).write_bytes(data)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "Base")
+        (repo / "private").mkdir()
+        (repo / "private/local").write_bytes(b"private")
+        gui = start_gui(stable, repo) if use_gui else None
+
+        for number in (1, 2):
+            stage = lab / f"specialist-{number}"
+            stage.mkdir()
+            head = git(repo, "rev-parse", "HEAD").strip().decode()
+            index = (repo / ".git/index").read_bytes()
+            handoff = stage / "handoff.zip"
+            captured = gui_operation(gui, handoff) if gui else cli(owner, "handoff", repo, handoff)
+            assert head in captured
+            with zipfile.ZipFile(handoff) as archive:
+                assert set(archive.namelist()) == {"snapshot.zip", "bridge.py", "SPECIALIST.md"}
+                archive.extractall(stage)
+            specialist = stage / "bridge.py"
+            assert specialist.read_bytes() == original_tool
+            snap, work, mission = (stage / p for p in ("snapshot.zip", "work", "mission.zip"))
+            assert head in cli(specialist, "unpack", snap, work)
+            assert read_files(work) == expected
+            if number == 1:
+                wanted = {"binary": b"\x00\xff\n", "فارسی": b""}
+                deleted = ["delete"]
+            else:
+                wanted = {"note": b"second round\n"}
+                deleted = []
+            for name, data in wanted.items():
+                (work / name).write_bytes(data)
+            for name in deleted:
+                (work / name).unlink()
+            delete_args = [arg for name in deleted for arg in ("--delete", name)]
+            cli(specialist, "mission", snap, work, f"Round {number}", mission, *delete_args)
+            with zipfile.ZipFile(mission) as archive:
+                manifest = json.loads(archive.read("manifest.json"))
+                assert manifest["head"] == head
+                assert {c["path"] for c in manifest["changes"]} == set(wanted) | set(deleted)
+                assert all(archive.read("files/" + name) == data for name, data in wanted.items())
+            expected.update(wanted)
+            for name in deleted:
+                del expected[name]
+            prediction = stage / "next-base.zip"
+            with zipfile.ZipFile(prediction) as archive:
+                predicted = {name[6:]: archive.read(name) for name in archive.namelist()
+                             if name.startswith("files/")}
+            assert predicted == expected
+            cli(specialist, "unpack", prediction, stage / "wrong-base", code=3)
+            if gui and number == 1:
+                app, _, _ = gui
+                save = app.bridge.save_file
+
+                def fail_bin(path, *args, **kwargs):
+                    if path.name == "binary":
+                        raise PermissionError("controlled Windows qualification failure")
+                    return save(path, *args, **kwargs)
+
+                original = read_files(repo)
+                with patch.object(app.bridge, "save_file", side_effect=fail_bin):
+                    report = gui_operation(gui, mission, apply=True)
+                assert "ROLLED_BACK" in report and "Continuation READY" in report
+                assert read_files(repo) == original
+                assert (repo / ".git/index").read_bytes() == index
+                assert git(repo, "rev-parse", "HEAD").strip().decode() == head
+            result = gui_operation(gui, mission, apply=True) if gui else cli(owner, "apply", repo, mission)
+            assert "Continuation READY" in result
+            assert read_files(repo) == expected | {"private/local": b"private"}
+            assert git(repo, "rev-parse", "HEAD").strip().decode() == head
+            assert (repo / ".git/index").read_bytes() == index
+            cli(owner, "apply", repo, mission, code=3)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", f"Round {number}")
+            assert all(git(repo, "cat-file", "blob", f"HEAD:{name}") == data
+                       for name, data in expected.items())
+            assert git(repo, "status", "--porcelain") == b""
+            changed_head = git(repo, "rev-parse", "HEAD").strip().decode()
+            assert changed_head != head
+            fresh = stage / "fresh.zip"
+            assert changed_head in cli(owner, "snapshot", repo, fresh)
+            with zipfile.ZipFile(fresh) as archive:
+                files = {name[6:]: archive.read(name) for name in archive.namelist()
+                         if name.startswith("files/")}
+            assert files == expected
+            assert "differs" in cli(owner, "apply", repo, mission, code=3)
+            print(f"Round {number}: {head} -> {changed_head}; real Git and fresh capture verified")
+        if gui:
+            gui[1].destroy()
+        assert owner.read_bytes() == original_tool
+        with package.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        print(f"Operational ZIP {digest}; SOURCE {commit}; Handoff tool "
+              f"{hashlib.sha256(original_tool).hexdigest()}; "
+              f"{sys.platform} {sys.version.split()[0]}; {git(repo, '--version').decode().strip()}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("commit")
+    parser.add_argument("--gui", action="store_true")
+    args = parser.parse_args()
+    qualify(args.archive.resolve(), args.commit, use_gui=args.gui)
