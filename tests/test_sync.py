@@ -15,9 +15,11 @@ class Sync(unittest.TestCase):
         self.remote, self.local, self.peer = (root / n for n in ('remote', 'local', 'peer'))
         self.git(root, 'init', '--bare', '--initial-branch=main', str(self.remote))
         self.git(root, 'clone', str(self.remote), str(self.peer))
+        self.git(self.peer, 'config', 'core.autocrlf', 'false')
         self.commit(self.peer, 'base', 'base')
         self.git(self.peer, 'push', '-u', 'origin', 'main')
         self.git(root, 'clone', str(self.remote), str(self.local))
+        self.git(self.local, 'config', 'core.autocrlf', 'false')
         self.base = self.head(self.local)
 
     def git(self, repo, *args):
@@ -113,9 +115,11 @@ class Sync(unittest.TestCase):
         self.assert_original()
 
     def test_crlf_and_encoding(self):
-        self.commit(self.peer, '.gitattributes', 'incoming text eol=crlf\nencoded working-tree-encoding=UTF-16LE\n')
+        self.commit(self.peer, '.gitattributes', 'incoming text eol=crlf\nencoded text eol=lf working-tree-encoding=UTF-16LE\n')
         (self.peer / 'encoded').write_bytes('remote\n'.encode('utf-16le'))
         self.git(self.peer, 'add', 'encoded')
+        self.assertEqual(subprocess.check_output(['git', '-C', str(self.peer),
+                         'cat-file', 'blob', ':encoded']), b'remote\n')
         self.git(self.peer, 'commit', '-m', 'encoded')
         (self.peer / 'incoming').write_bytes(b'remote\n')
         self.git(self.peer, 'add', 'incoming')
@@ -124,6 +128,8 @@ class Sync(unittest.TestCase):
         self.assertIn('Synced by fast-forward', bridge.sync_repository(self.local))
         self.assertEqual((self.local / 'incoming').read_bytes(), b'remote\r\n')
         self.assertEqual((self.local / 'encoded').read_bytes(), 'remote\n'.encode('utf-16le'))
+        self.assertEqual(subprocess.check_output(['git', '-C', str(self.local),
+                         'cat-file', 'blob', 'HEAD:encoded']), b'remote\n')
         self.assertEqual(bridge.snapshot(self.local, self.local.parent / 'capture.zip')['head'], self.head(self.peer))
 
     def test_hooks_in_custom_path(self):
@@ -182,3 +188,29 @@ class Sync(unittest.TestCase):
         self.git(self.peer, 'push')
         self.assertIn('blocked', bridge.sync_repository(self.local))
         self.assert_original()
+
+    def test_file_directory_transitions_are_safe_rejections(self):
+        # Both directions share the same target-path safety boundary.
+        (self.peer / 'base').unlink()
+        (self.peer / 'base').mkdir()
+        (self.peer / 'base/child').write_bytes(b'child')
+        self.git(self.peer, 'add', '-A')
+        self.git(self.peer, 'commit', '-m', 'file to directory')
+        self.git(self.peer, 'push')
+        self.assertIn('blocked', bridge.sync_repository(self.local))
+        self.assert_original()
+        self.git(self.local, 'merge', '--ff-only', 'origin/main')
+        directory_head = self.head(self.local)
+        (self.local / '.git/info/exclude').write_bytes(b'base/private\n')
+        (self.local / 'base/private').write_bytes(b'private')
+        (self.peer / 'base/child').unlink()
+        (self.peer / 'base').rmdir()
+        (self.peer / 'base').write_bytes(b'replacement')
+        self.git(self.peer, 'add', '-A')
+        self.git(self.peer, 'commit', '-m', 'directory to file')
+        self.git(self.peer, 'push')
+        self.assertIn('blocked', bridge.sync_repository(self.local))
+        self.assertEqual(self.head(self.local), directory_head)
+        self.assertEqual((self.local / 'base/child').read_bytes(), b'child')
+        self.assertEqual((self.local / 'base/private').read_bytes(), b'private')
+        self.assertEqual(self.git(self.local, 'status', '--porcelain'), '')

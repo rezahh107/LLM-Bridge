@@ -170,7 +170,11 @@ class App:
                 message = uncertain_failure(error)
                 self.results.put((message, "", None))
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as error:
+            # A failed start must not leave the interface permanently busy.
+            self.results.put((uncertain_failure(error), "", None))
 
     def poll(self):
         try:
