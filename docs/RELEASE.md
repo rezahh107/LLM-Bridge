@@ -3,13 +3,13 @@
 The only active release version authority is `pyproject.toml`. `bridge.py`, `uv.lock` and the README heading are checked mirrors. The Windows ZIP is constructed by `scripts/release_package.py`; a build is not a published release.
 
 1. Prepare a reviewable release candidate on a branch and merge only after the existing Verify matrix passes. The reviewed source commit and its PR are recorded as release evidence.
-2. Select **Actions → Release → Run workflow → main**, enter the matching version (for example `0.4.3`). This is the explicit production boundary. Never dispatch against a feature branch.
+2. Select **Actions → Release → Run workflow → main**, enter the matching version (for example `0.4.4`). This is the explicit production boundary. Never dispatch against a feature branch.
 3. The workflow rechecks the exact checkout/main, version mirrors, tag conflicts and a successful Linux and Windows operational qualification on the exact main commit. It builds the ZIP, validates its source bytes and checksum and starts the Windows launcher before claiming the tag and creating the Release.
 4. Immediately before publication, the workflow confirms the last observed Main SHA and claims the tag with GitHub's create-ref operation. It verifies the tag target, creates the release using that tag, downloads both assets, compares them with the built files, and rechecks the digest and tag target. A remaining interval can still allow Main to advance. A tag without a release and a release that failed verification each require inspecting actual external state before a retry.
 
 Published tags and assets are immutable in this process. Do not retry publication blindly after an ambiguous failure. Inspect GitHub Releases, tag, workflow log and assets first. If a release is defective, keep the evidence, stop promotion, publish a corrected next version; do not silently replace the existing asset.
 
-The checksum file provides a file-integrity check, not an independent authenticity/signature proof. This first release has no SBOM or external registry, since runtime dependencies are empty and the only channel is GitHub Releases. After publication, Windows local Owner acceptance (Explorer download/extract/launch and a real repository round) remains distinct from runner tests.
+The checksum file provides a file-integrity check, not an independent authenticity/signature proof. The current release process has no SBOM or external registry, since runtime dependencies are empty and the only channel is GitHub Releases. After publication, Windows local Owner acceptance (Explorer download/extract/launch and a real repository round) remains distinct from runner tests.
 
 ## Windows quick start (فارسی)
 
