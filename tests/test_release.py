@@ -1,10 +1,15 @@
-"""Exercise the actual reusable release package and negative integrity cases."""
+"""Release identity, integrity, and failure tests using disposable Git commits."""
+import hashlib
 import importlib.util
+import re
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -15,39 +20,160 @@ spec.loader.exec_module(release_package)
 
 
 class ReleasePackage(unittest.TestCase):
-    def test_exact_commit_operational_zip_and_integrity_rejection(self):
-        head = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-        ).strip()
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp)
-            release_package.build("v0.4.3", head, folder)
-            archive = folder / "LLM-Bridge-v0.4.3-Windows.zip"
-            check = [sys.executable, str(ROOT / "tests/qualify_delivery.py"),
-                     str(archive), head, "--operational"]
-            correct = subprocess.run(check, cwd=ROOT, capture_output=True, text=True)
-            self.assertEqual(correct.returncode, 0, correct.stderr)
-            with zipfile.ZipFile(archive) as original:
-                entries = [(member, original.read(member.filename))
-                           for member in original.infolist()]
-            bad = folder / "broken.zip"
-            with zipfile.ZipFile(bad, "w") as mutated:
-                for member, data in entries:
-                    mutated.writestr(member, b"wrong bytes" if member.filename.endswith("/bridge.py") else data)
-            invalid = subprocess.run(
-                [*check[:2], str(bad), *check[3:]],
-                cwd=ROOT, capture_output=True, text=True,
-            )
-            self.assertNotEqual(invalid.returncode, 0, invalid.stdout)
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve()
+        self.repo = self.directory / "fixture"
+        self.repo.mkdir()
+        for name in ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
+                     ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"):
+            shutil.copyfile(ROOT / name, self.repo / name)
+        self.git("init", "--quiet", "--template=")
+        self.git("config", "core.autocrlf", "false")
+        self.set_version("0.9.17")
+        self.commit = self.save("Future release fixture")
+        override = patch.object(release_package, "ROOT", self.repo)
+        override.start()
+        self.addCleanup(override.stop)
+        self.output = self.directory / "dist"
 
-    def test_version_and_source_mismatch_are_rejected(self):
-        with self.assertRaises(ValueError):
-            release_package.check_version("0.4.4")
-        with self.assertRaises(ValueError):
-            release_package.check_version("not-a-version")
-        with tempfile.TemporaryDirectory() as temp:
-            with self.assertRaises(ValueError):
-                release_package.build("v0.4.3", "0" * 40, Path(temp))
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(self.repo), "-c", "user.name=Release QA",
+             "-c", "user.email=release@example.invalid", *args],
+        ).decode().strip()
+
+    def save(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def set_version(self, value):
+        for name in ("bridge.py", "pyproject.toml", "uv.lock", "README.md"):
+            path = self.repo / name
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r'(?m)^(VERSION = "|version = "|# LLM Bridge v)0\.\d+\.\d+',
+                          rf'\g<1>{value}', text)
+            path.write_bytes(text.encode("utf-8"))
+
+    @staticmethod
+    def checksum(archive):
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_name("SHA256SUMS.txt").write_bytes(f"{digest}  {archive.name}\n".encode())
+
+    def build(self):
+        release_package.build("v0.9.17", self.commit, self.output)
+        return self.output / "LLM-Bridge-v0.9.17-Windows.zip"
+
+    def verify(self, path, error=None):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests/qualify_delivery.py"), str(path), self.commit,
+             "--operational"], cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(error, result.stderr)
+
+    def test_future_version_and_dirty_checkout_identity(self):
+        self.set_version("0.9.18")
+        with self.assertRaisesRegex(ValueError, "Tag does not match committed version"):
+            release_package.build("v0.9.18", self.commit, self.output)
+        archive = self.build()
+        self.verify(archive)
+        with zipfile.ZipFile(archive) as package:
+            self.assertEqual(package.read("LLM-Bridge-v0.9.17/SOURCE.txt"),
+                             (self.commit + "\n").encode())
+            self.assertIn(b'VERSION = "0.9.17"', package.read("LLM-Bridge-v0.9.17/bridge.py"))
+        expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual((self.output / "SHA256SUMS.txt").read_bytes(),
+                         f"{expected}  {archive.name}\n".encode())
+
+    def test_existing_wrong_commit_and_version_mirrors(self):
+        self.git("commit", "--allow-empty", "-qm", "Second commit with the same tree")
+        with self.assertRaisesRegex(ValueError, "Checkout commit mismatch"):
+            self.build()
+        self.commit = self.git("rev-parse", "HEAD")
+        path = self.repo / "bridge.py"
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b'VERSION = "0.9.17"', b'VERSION = "0.9.18"'))
+        self.commit = self.save("Wrong bridge mirror")
+        with self.assertRaisesRegex(ValueError, "bridge.py version mismatch"):
+            self.build()
+        path.write_bytes(original)
+        lock = self.repo / "uv.lock"
+        lock.write_bytes(lock.read_bytes().replace(b'version = "0.9.17"', b'version = "0.9.18"')
+                         + b'\n[[package]]\nname = "unrelated"\nversion = "0.9.17"\n')
+        self.commit = self.save("Wrong lock mirror with unrelated version match")
+        with self.assertRaisesRegex(ValueError, "uv.lock project version mismatch"):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_zip_bytes_structure_checksum_and_renamed_control(self):
+        archive = self.build()
+        self.verify(archive)
+        copied = self.directory / "copy"
+        copied.mkdir()
+        renamed = copied / "chosen-local-name.zip"
+        shutil.copyfile(archive, renamed)
+        self.checksum(renamed)
+        self.verify(renamed)
+        (copied / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {renamed.name}\n", encoding="ascii")
+        self.verify(renamed, "SHA256SUMS.txt does not match")
+        with zipfile.ZipFile(archive) as original:
+            entries = [(member.filename, original.read(member)) for member in original.infolist()]
+        for case, reason in (
+            ("content", "ZIP content differs from Git: bridge.py"),
+            ("dot", "Unexpected archive path"),
+            ("symlink", "Unsupported archive metadata"),
+            ("source", "ZIP content differs from Git: SOURCE.txt"),
+        ):
+            with self.subTest(case=case):
+                bad = copied / archive.name
+                with zipfile.ZipFile(bad, "w") as mutated:
+                    for name, data in entries:
+                        if name.endswith("/bridge.py"):
+                            if case == "content":
+                                data = b"wrong bytes"
+                            elif case == "dot":
+                                name = name.replace("/bridge.py", "/./bridge.py")
+                            elif case == "symlink":
+                                name = zipfile.ZipInfo(name)
+                                name.create_system = 3
+                                name.external_attr = (stat.S_IFLNK | 0o777) << 16
+                        if case == "source" and name.endswith("/SOURCE.txt"):
+                            data = b"0" * 40 + b"\n"
+                        mutated.writestr(name, data)
+                self.checksum(bad)
+                self.verify(bad, reason)
+
+    def test_missing_member_rejected_by_both_boundaries(self):
+        archive = self.build()
+        (self.repo / "LICENSE").unlink()
+        self.commit = self.save("Missing mandatory license")
+        with self.assertRaisesRegex(ValueError, "Missing regular committed release member: LICENSE"):
+            self.build()
+        self.verify(archive, "Missing required committed files")
+
+    def test_invalid_source_template_cannot_be_substituted(self):
+        (self.repo / "SOURCE.txt").write_bytes(b"unexpected content\n")
+        self.commit = self.save("Unexpected SOURCE template")
+        with self.assertRaisesRegex(ValueError, "Unexpected SOURCE.txt source template"):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_failed_build_preserves_existing_outputs_and_can_retry(self):
+        self.output.mkdir()
+        archive = self.output / "LLM-Bridge-v0.9.17-Windows.zip"
+        archive.write_bytes(b"existing output")
+        with self.assertRaises(FileExistsError):
+            self.build()
+        self.assertEqual(archive.read_bytes(), b"existing output")
+        self.assertEqual(list(self.output.iterdir()), [archive])
+        archive.unlink()
+        self.verify(self.build())
 
 
 if __name__ == "__main__":

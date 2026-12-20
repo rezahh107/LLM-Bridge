@@ -46,16 +46,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          if ($head -ne $env:GITHUB_SHA) { throw 'Checkout does not match workflow source.' }
-          $remoteMain = ((git ls-remote origin refs/heads/main) -split '\s+')[0]
-          if ($remoteMain -ne $head) { throw 'main moved: do not publish stale source.' }
+          $head = @(git rev-parse --verify HEAD)
+          if ($LASTEXITCODE -ne 0 -or $head.Count -ne 1 -or $head[0] -cne $env:GITHUB_SHA) {
+            throw 'Checkout does not match workflow source.'
+          }
+          $remoteMain = @(git ls-remote --refs origin refs/heads/main)
+          if ($LASTEXITCODE -ne 0 -or $remoteMain.Count -ne 1 -or
+              $remoteMain[0] -cne "$env:GITHUB_SHA`trefs/heads/main") {
+            throw 'Unable to confirm exact remote main.'
+          }
           uv run --locked python scripts/release_package.py check-version $env:REQUESTED_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tags = @(git ls-remote origin "refs/tags/$env:RELEASE_TAG")
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect remote tags.' }
           if ($tags.Count -ne 0) { throw 'Tag exists; never overwrite.' }
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
+          $release = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect releases.' }
           if (@($release) -contains $env:RELEASE_TAG) { throw 'Release exists; never overwrite.' }
       - name: Require successful Linux and Windows Verify for exact main commit
@@ -63,10 +68,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $head = (git rev-parse HEAD).Trim()
-          $runs = @(gh run list --workflow verify.yml --commit $head --event push --status success --json databaseId --jq '.[].databaseId' --limit 5)
-          if ($LASTEXITCODE -ne 0) { throw 'Could not verify CI history.' }
-          if ($runs.Count -eq 0 -or -not $runs[0]) { throw 'No successful main Verify run for exact commit.' }
+          $runs = @(gh run list --workflow verify.yml --commit $env:GITHUB_SHA --branch main --event push --status success --json databaseId --jq '.[].databaseId' --limit 5)
+          if ($LASTEXITCODE -ne 0 -or $runs.Count -eq 0 -or $runs[0] -notmatch '^\d+$') {
+            throw 'No successful main Verify run for exact commit.'
+          }
+          $runJson = gh run view $runs[0] --json headSha,event,headBranch,conclusion,jobs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify CI jobs.' }
+          $run = ($runJson | Out-String) | ConvertFrom-Json
+          if ($run.headSha -cne $env:GITHUB_SHA -or $run.event -ne 'push' -or
+              $run.headBranch -ne 'main' -or $run.conclusion -ne 'success') {
+            throw 'CI observation does not match the authorized source.'
+          }
+          foreach ($os in @('ubuntu-latest', 'windows-latest')) {
+            $qualified = @($run.jobs | Where-Object {
+              $_.name -eq "verify ($os)" -and $_.conclusion -eq 'success' -and
+              ($_.steps | Where-Object {
+                $_.name -eq 'Qualify the exact operational ZIP and independently extracted Handoff' -and
+                $_.conclusion -eq 'success'
+              })
+            })
+            if ($qualified.Count -ne 1) { throw "Missing operational qualification for $os." }
+          }
       - name: Build and verify operational ZIP
         shell: pwsh
         run: |
@@ -85,12 +107,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $head = (git rev-parse HEAD).Trim()
-          $remoteMain = ((git ls-remote origin refs/heads/main) -split '\s+')[0]
-          if ($remoteMain -ne $head) { throw 'main moved before publication.' }
-          $tags = @(git ls-remote origin "refs/tags/$env:RELEASE_TAG")
-          if ($LASTEXITCODE -ne 0 -or $tags.Count -ne 0) { throw 'Tag conflict before publication.' }
-          gh release create $env:RELEASE_TAG "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" "dist/SHA256SUMS.txt" --target $head --title "LLM Bridge $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md
+          $head = $env:GITHUB_SHA
+          $remoteMain = @(git ls-remote --refs origin refs/heads/main)
+          if ($LASTEXITCODE -ne 0 -or $remoteMain.Count -ne 1 -or
+              $remoteMain[0] -cne "$head`trefs/heads/main") {
+            throw 'Unable to confirm exact remote main before publication.'
+          }
+          $ref = "refs/tags/$env:RELEASE_TAG"
+          function Confirm-ReleaseTag {
+            $observed = @(git ls-remote --refs origin $ref)
+            if ($LASTEXITCODE -ne 0 -or $observed.Count -ne 1 -or $observed[0] -cne "$head`t$ref") {
+              throw 'Unable to confirm release tag points to the authorized source.'
+            }
+          }
+          # GitHub's create-ref operation fails if a competing tag already exists.
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=$ref" -f "sha=$head" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Tag creation failed or was ambiguous. Inspect before retrying.' }
+          Confirm-ReleaseTag
+          gh release create $env:RELEASE_TAG "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" "dist/SHA256SUMS.txt" --verify-tag --title "LLM Bridge $env:RELEASE_TAG" --notes-file RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { throw 'Publication failed: inspect the release before retrying.' }
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/download" | Out-Null
           gh release download $env:RELEASE_TAG --dir "$env:RUNNER_TEMP/download" --pattern '*.zip' --pattern 'SHA256SUMS.txt'
@@ -100,4 +134,7 @@ jobs:
             $b = (Get-FileHash "$env:RUNNER_TEMP/download/$file" -Algorithm SHA256).Hash
             if ($a -ne $b) { throw "Published artifact differs: $file" }
           }
+          uv run --locked python tests/qualify_delivery.py "$env:RUNNER_TEMP/download/LLM-Bridge-$env:RELEASE_TAG-Windows.zip" $head --operational
+          if ($LASTEXITCODE -ne 0) { throw 'Published artifacts failed integrity verification.' }
+          Confirm-ReleaseTag
           Write-Host "PUBLISHED_AND_VERIFIED $env:RELEASE_TAG $head"
