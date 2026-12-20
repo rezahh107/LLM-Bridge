@@ -72,6 +72,15 @@ jobs:
             exit $exit
           }
       - if: ${{ !cancelled() }}
-        run: uv run --locked python -m unittest discover -s tests -v
         env:
           BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
+        shell: pwsh
+        run: |
+          $result = uv run --locked python -m unittest discover -s tests -v 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|ValueError:)' |
+              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit $exit
+          }

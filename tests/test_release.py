@@ -3,7 +3,6 @@ import hashlib
 import importlib.util
 import re
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -28,7 +27,8 @@ class ReleasePackage(unittest.TestCase):
         self.repo.mkdir()
         for name in ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
                      ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"):
-            shutil.copyfile(ROOT / name, self.repo / name)
+            data = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT)
+            (self.repo / name).write_bytes(data)
         self.git("init", "--quiet", "--template=")
         self.git("config", "core.autocrlf", "false")
         self.set_version("0.9.17")
@@ -117,7 +117,7 @@ class ReleasePackage(unittest.TestCase):
         copied = self.directory / "copy"
         copied.mkdir()
         renamed = copied / "chosen-local-name.zip"
-        shutil.copyfile(archive, renamed)
+        renamed.write_bytes(archive.read_bytes())
         self.checksum(renamed)
         self.verify(renamed)
         (copied / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {renamed.name}\n", encoding="ascii")
