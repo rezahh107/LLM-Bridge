@@ -19,7 +19,7 @@ import traceback
 import zipfile
 from uuid import uuid4
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024

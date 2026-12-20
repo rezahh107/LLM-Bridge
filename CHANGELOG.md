@@ -2,6 +2,14 @@
 
 Changes are recorded by release version. Only confirmed project changes belong here; unpublished work is not a release.
 
+## [0.4.4] — prepared for release
+
+- Add optional **Sync repository**: fetch the active branch's configured upstream and advance a clean, behind-only checkout by fast-forward, without opening GitHub Desktop.
+- Preserve local commits, uncommitted changes and ignored files; report ahead/diverged branches, missing upstream, fetch failures and unconfirmed results. No push, reset, rebase or automatic conflict resolution.
+- Protect checkout transitions against unsupported path changes, external filters, changed conversion policies and relevant Git hooks; retain configured SSH and signature verification.
+- Recover the interface when a worker fails to start; strengthen encoding and operational GUI qualification, including Sync and subsequent exchange rounds.
+- Retain Protocol 3, Capture, Apply, Recovery and the existing release workflow.
+
 ## [0.4.3] — 2026-12-19
 
 First stable Windows distribution candidate after the D01–D10 foundation and D10-F01/D10-F03 corrections.
