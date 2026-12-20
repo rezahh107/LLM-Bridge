@@ -1,7 +1,7 @@
 """Verify extracted-file identity and the checksum of a Windows operational ZIP."""
 import argparse
 import hashlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -15,7 +15,7 @@ OPERATIONAL = {"Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
 
 def archived_files(path):
     with zipfile.ZipFile(path) as archive:
-        files, directories, entries, case_names = {}, set(), set(), {}
+        files, entries, case_names = {}, set(), {}
         roots = set()
         for item in archive.infolist():
             name = item.orig_filename
@@ -23,7 +23,7 @@ def archived_files(path):
             parts = relative.split("/")
             if (name != item.filename or any(
                     part in {"", ".", ".."} or part.endswith((" ", "."))
-                    or re.search(r'[<>:"|?*\\\x00-\x1f]', part) for part in parts)):
+                    or PureWindowsPath(part).is_reserved() or re.search(r'[<>:"|?*\\\x00-\x1f]', part) for part in parts)):
                 raise ValueError(f"Unexpected archive path: {name!r}")
             if relative in entries:
                 raise ValueError(f"Duplicate archive entry: {name}")
@@ -39,25 +39,16 @@ def archived_files(path):
                     or mode not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG)
                     or (not item.is_dir() and item.external_attr & 0x10)):
                 raise ValueError(f"Unsupported archive metadata: {name}")
-            if item.is_dir():
-                directories.add(relative)
-            elif len(parts) < 2:
-                raise ValueError(f"Archive file outside its root folder: {name}")
-            else:
+            if not item.is_dir():
+                if len(parts) < 2:
+                    raise ValueError(f"Archive file outside its root folder: {name}")
                 files["/".join(parts[1:])] = archive.read(item)
         if len(roots) != 1:
             raise ValueError("Expected one top-level directory.")
-        root = roots.pop()
-        for name in files:
-            parts = name.split("/")
+        for entry in entries:
+            parts = entry.split("/")[1:]
             if any("/".join(parts[:i]) in files for i in range(1, len(parts))):
-                raise ValueError(f"Archive file/directory conflict: {name}")
-        required_dirs = {root}
-        for name in files:
-            parts = [root, *name.split("/")]
-            required_dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
-        if directories - required_dirs:
-            raise ValueError("Unexpected empty archive directory.")
+                raise ValueError(f"Archive file/directory conflict: {entry}")
     return files
 
 

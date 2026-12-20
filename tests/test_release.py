@@ -124,16 +124,25 @@ class ReleasePackage(unittest.TestCase):
         self.verify(renamed, "SHA256SUMS.txt does not match")
         with zipfile.ZipFile(archive) as original:
             entries = [(member.filename, original.read(member)) for member in original.infolist()]
+        with zipfile.ZipFile(renamed, "w") as alternate:
+            alternate.writestr("safe extracted folder/empty/", b"")
+            for name, data in entries:
+                alternate.writestr("safe extracted folder/" + name.split("/", 1)[1], data)
+        self.checksum(renamed)
+        self.verify(renamed)
         for case, reason in (
             ("content", "ZIP content differs from Git: bridge.py"),
             ("dot", "Unexpected archive path"),
             ("symlink", "Unsupported archive metadata"),
+            ("reserved", "Unexpected archive path"),
             ("source", "ZIP content differs from Git: SOURCE.txt"),
         ):
             with self.subTest(case=case):
-                bad = copied / archive.name
+                bad = renamed if case == "content" else copied / archive.name
                 with zipfile.ZipFile(bad, "w") as mutated:
                     for name, data in entries:
+                        if case == "reserved":
+                            name = "NUL/" + name.split("/", 1)[1]
                         if name.endswith("/bridge.py"):
                             if case == "content":
                                 data = b"wrong bytes"
