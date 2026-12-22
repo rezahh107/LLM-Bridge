@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -190,6 +191,9 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertGreater(r.process_identity.pid, 0)
         self.assertEqual(r.process_identity.started_at_utc, r.started_at_utc)
         self.assertTrue(r.process_identity.native_identity_source)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(r.process_identity.native_creation_identity)
+            self.assertEqual(r.process_identity.native_identity_source, "linux-proc-starttime-ticks")
         self.assertEqual(r.arguments[-2:], ("rev-parse", "HEAD"))
         self.assertEqual(len(r.argument_sha256), 64)
         self.assertRegex(r.git_version, r"^\d+\.\d+\.\d+$")
