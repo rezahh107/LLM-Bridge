@@ -260,14 +260,14 @@ def _native_process_identity(pid: int):
 
 
 def _config_entries(raw: bytes):
-    out, parts = [], raw.split(b"\\0")
+    out, parts = [], raw.split(b"\0")
     # With --null and --list, Git emits three fields per entry:
     # scope, origin, then key + newline + value.
     for i in range(0, len(parts) - 2, 3):
         scope, origin, pair = parts[i:i + 3]
         if not pair:
             continue
-        key_b, sep, value_b = pair.partition(b"\\n")
+        key_b, sep, value_b = pair.partition(b"\n")
         if not sep:
             value_b = b""
         key, value = key_b.decode("utf-8", "replace"), value_b.decode("utf-8", "replace")
