@@ -353,10 +353,18 @@ class GitRuntime:
             raise GitRuntimeError("Git arguments must be non-empty NUL-free strings.")
         if args[0] not in profile.allowed_commands:
             raise GitRuntimeError(f"Command {args[0]!r} is not permitted by {profile.name!r}.")
-        if any(a == "-c" or a.startswith("--config-env=") for a in args):
+        if any(a in {"-c", "--config-env"} or a.startswith("--config-env=") for a in args):
             raise GitRuntimeError("Use explicit ConfigOverride records for Git configuration.")
         if args[0] == "config" and (len(args) < 2 or args[1] not in {"--get", "--get-all", "--get-regexp", "--list"}):
             raise GitRuntimeError("Only read-only git config queries are allowed.")
+        if args[0] == "remote" and (len(args) < 2 or args[1] != "get-url"):
+            raise GitRuntimeError("Only read-only git remote get-url is allowed by this profile.")
+        if args[0] == "symbolic-ref" and tuple(args[1:]) != ("--short", "HEAD"):
+            raise GitRuntimeError("Only symbolic-ref --short HEAD is allowed by this profile.")
+        if args[0] == "hash-object" and "-w" in args:
+            raise GitRuntimeError("The read-only profile cannot write Git objects.")
+        if args[0] == "merge" and "--ff-only" not in args:
+            raise GitRuntimeError("The Sync merge profile requires --ff-only.");
 
     def _argv_prefix(self, cwd, overrides):
         argv = [self.executable]
@@ -388,6 +396,10 @@ class GitRuntime:
     def inspect_effective_configuration(self, *, cwd=None, profile="read-only",
                                         overrides=(), repository_environment=RepositoryEnvironment()):
         p = self._profile(profile)
+        if any(not isinstance(x, ConfigOverride) for x in overrides):
+            raise GitRuntimeError("Overrides must use ConfigOverride records.")
+        if not isinstance(repository_environment, RepositoryEnvironment):
+            raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
         cwd = Path(cwd).resolve() if cwd is not None else None
         env, _ = build_environment(self.source, p, self.policy, repository_environment)
         argv = self._argv_prefix(cwd, (*p.base_overrides, *tuple(overrides)))
