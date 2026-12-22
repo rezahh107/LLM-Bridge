@@ -15,6 +15,8 @@ This is an index and interpretation guide. The complete recovered source texts a
 
 | Owner Decision — A-2 Sync Trust Boundary | Accepted Owner implementation clarification (2026-12-22) | Strict isolation applies to Patch/Mission and non-Sync operations; existing Sync retains Fetch and SSH/signature behavior under controlled trust inputs. Fetch/Merge migration remains blocked pending trust inventory and compatibility evidence. |
 
+| A-2 Independent Non-Sync Call-Site Mapping | Source analysis at `64af3324ebfc1134f6f7ec131ee581a9da0b8faf`; no code/test changes | Non-Sync call sites, profiles, config/environment, postconditions, A-1 blockers, exact test plan and per-item execution limits. Sync migration remains blocked. |
+
 ## Precedence
 
 1. Current actual platform/security constraints and approved Owner rights remain binding.

@@ -14,6 +14,12 @@
 
 ## Not performed
 
+- A-2 independent non-Sync call-site/profile/dependency mapping completed and recorded in `a-2-independent-non-sync-callsite-mapping.md` at inspected HEAD `64af3324ebfc1134f6f7ec131ee581a9da0b8faf`.
+- No A-2 application source or test files changed. The execution container has no repository checkout or LLM-Bridge ZIP; Python 3.13.5 is outside the project's required Python 3.12 range. Focused tests and full suite were not run.
+- Non-Sync Bridge integration remains blocked by missing local source/test execution, A-1 environment/config/error-contract gaps, missing `temporary-init` and `object-write` profiles, typed Git dir/Worktree context, and the `git_runtime.py` operational-package dependency.
+- Existing Sync call sites remain unchanged. Fetch/Merge migration remains blocked pending actual Owner-environment trust-input identification and compatibility evidence. Credential acquisition remains unresolved and unauthorized.
+
+
 - Owner Decision — A-2 Sync Trust Boundary accepted (2026-12-22): strict isolation remains binding for Patch/Mission and non-Sync operations; Sync Fetch/SSH/signature preservation is a narrow exception with controlled trust inputs. Fetch/Merge Runtime migration remains blocked pending actual trust-input identification and compatibility evidence.
 
 - No `bridge.py` public façade or existing Bridge call site changed; A-2 integration has not started.
