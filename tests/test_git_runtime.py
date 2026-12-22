@@ -161,6 +161,15 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(any(x.key == "user.name" and x.value == "Runtime Fixture" and x.scope == "local"
                             for x in result.record.effective_configuration))
 
+    def test_effective_config_redacts_embedded_url_credentials(self):
+        oracle(self.repo, "remote", "add", "origin", "https://user:secret@example.invalid/repo.git")
+        entries = self.runtime().inspect_effective_configuration(cwd=self.repo)
+        remote_url = [x for x in entries if x.key == "remote.origin.url"]
+        self.assertEqual(len(remote_url), 1)
+        self.assertTrue(remote_url[0].redacted)
+        self.assertNotIn("secret@", remote_url[0].value)
+        self.assertEqual(len(remote_url[0].value_sha256), 64)
+
     def test_local_signature_verification_configuration_remains_effective(self):
         oracle(self.repo, "config", "merge.verifySignatures", "true")
         entries = self.runtime().inspect_effective_configuration(cwd=self.repo, profile="sync-fast-forward")
