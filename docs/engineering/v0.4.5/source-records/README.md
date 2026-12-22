@@ -26,3 +26,17 @@ The following source texts were recovered from the project Library and copied as
 ## Missing artifact
 
 A distinct standalone document titled **Final Contract Clarification** was not located among accessible records. It is not fabricated here. The accepted Design Closure and later clarifications/errata are preserved; the Owner should provide the missing artifact if it contains additional normative material.
+
+
+## Additional recovered analysis and package-integrity records
+
+- `transaction-recovery-deep-dive.md` — detailed root-cause analysis of transaction/recovery findings FND-05–FND-14, invariant model, option comparison and verification plan. This is preserved as analytical history; any proposal that conflicts with later approved Hybrid architecture or accepted Owner decisions is not normative.
+- `checksum-native-main-support-v0.1.0.txt`
+- `checksum-native-main-support-v0.2.0.txt`
+- `checksum-native-main-support-v0.3.0.txt`
+- `checksum-native-main-support-v0.4.0.txt`
+- `checksum-native-main-support-v0.2.0-manifest.txt`
+- `checksum-native-main-support-v0.3.0-manifest.txt`
+- `checksum-native-main-support-v0.4.0-manifest.txt`
+
+The actual candidate ZIP binaries were not located in the accessible Library/project records. Only the above checksum/manifest records and audit/correction reports were recovered. No package contents are inferred from a checksum.

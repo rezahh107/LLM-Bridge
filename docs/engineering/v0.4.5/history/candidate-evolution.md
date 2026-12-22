@@ -28,3 +28,8 @@ The audit did not accept v0.4.0 as v0.4.5. The final v0.4.5 mission explicitly r
 ## Current implementation baseline
 
 The only approved source baseline for v0.4.5 is the exact repository commit `78cf41866b11bb9d18804b8e66c988fcbd6241a5` (v0.4.4). Historical candidate ZIPs are retained solely to explain design evolution, defect discovery and prior correction attempts.
+
+
+## Binary candidate package availability
+
+The accessible Library search surfaced audit reports, correction missions and checksum files for the v0.1.0–v0.4.0 candidate packages, but did not surface the candidate ZIP binaries themselves. The available checksum records are preserved under `source-records/`; the ZIP payloads are not represented as recovered or inspected. If those original archives are needed for package-level reproduction, they must be supplied separately.

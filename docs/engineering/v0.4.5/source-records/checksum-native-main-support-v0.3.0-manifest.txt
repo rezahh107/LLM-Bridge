@@ -1,0 +1,7 @@
+Package: LLM-Bridge-Native-Main-Support-v0.3.0-CANDIDATE.zip
+SHA-256: 6355eb53ef938280ec29df5435500cbbec29c8883598dc3b858407d13fea17e3
+Required repository: rezahh107/LLM-Bridge
+Required baseline: 78cf41866b11bb9d18804b8e66c988fcbd6241a5
+Source version: 0.4.4
+Target development version: 0.4.5
+Mission Protocol: 3 (unchanged)
