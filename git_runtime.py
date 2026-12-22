@@ -260,21 +260,22 @@ def _native_process_identity(pid: int):
 
 
 def _config_entries(raw: bytes):
-    out, parts = [], raw.split(b"\0")
-    # With --null, Git emits four NUL-delimited fields per entry:
-    # scope, origin, key, value.
-    for i in range(0, len(parts) - 3, 4):
-        scope, origin, key_b, value_b = parts[i:i + 4]
-        if not key_b:
+    out, parts = [], raw.split(b"\\0")
+    # With --null and --list, Git emits three fields per entry:
+    # scope, origin, then key + newline + value.
+    for i in range(0, len(parts) - 2, 3):
+        scope, origin, pair = parts[i:i + 3]
+        if not pair:
             continue
-        key = key_b.decode("utf-8", "replace")
-        value = value_b.decode("utf-8", "replace")
+        key_b, sep, value_b = pair.partition(b"\\n")
+        if not sep:
+            value_b = b""
+        key, value = key_b.decode("utf-8", "replace"), value_b.decode("utf-8", "replace")
         digest, redacted = _sha(value_b), bool(_SENSITIVE.search(key))
         out.append(EffectiveConfigEntry(
             scope.decode("ascii", "replace"), origin.decode("utf-8", "replace"), key,
             f"<redacted sha256:{digest}>" if redacted else value, digest, redacted))
     return tuple(out)
-
 
 @dataclass(frozen=True)
 class ConfigOverrideEvidence:
