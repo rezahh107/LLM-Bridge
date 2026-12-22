@@ -9,7 +9,7 @@
 - Baseline `pyproject.toml` version `0.4.4` and Python requirement `>=3.12,<3.13`.
 - Existing repository tree is complete in the GitHub API response (`truncated=false`).
 - A-1 `git_runtime.py`, focused Runtime tests, and the A-1 trust-boundary note are committed on the implementation branch.
-- A-1 focused tests: 15 passed under the available Python 3.13.5 / Git 2.47.3 development environment; this is not Python 3.12 qualification.
+- A-1 focused tests: 16 passed under the available Python 3.13.5 / Git 2.47.3 development environment; this is not Python 3.12 qualification.
 - Dedicated branch created from the exact baseline commit.
 
 ## Not performed
