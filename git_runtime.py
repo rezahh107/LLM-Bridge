@@ -340,8 +340,8 @@ class GitRuntime:
         if probe.returncode or not match:
             raise GitRuntimeError("Git returned an unrecognized version.")
         version = tuple(map(int, match.groups()))
-        if version < (2, 32, 0):
-            raise GitRuntimeError("Git 2.32.0+ is required for isolated global configuration.")
+        if version < (2, 36, 0):
+            raise GitRuntimeError("Git 2.36.0+ is required by the Bridge Git Runtime contract.")
         self.git_version = ".".join(map(str, version))
 
     @staticmethod

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from git_runtime import (
     ConfigOverride, EnvironmentPolicy, ExpectedPostcondition, GitRuntime,
@@ -227,6 +228,27 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(caught.exception.record)
         self.assertNotEqual(caught.exception.record.exit_code, 0)
         self.assertTrue(caught.exception.record.operation_id)
+
+
+    def test_git_235_is_rejected_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.35.2",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            with self.assertRaisesRegex(GitRuntimeError, "Git 2.36.0"):
+                GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+
+    def test_git_236_is_accepted_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.36.0",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            runtime = GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+        self.assertEqual(runtime.git_version, "2.36.0")
 
 
 if __name__ == "__main__":
