@@ -126,6 +126,20 @@ class GitRuntimeTests(unittest.TestCase):
         with self.assertRaises(GitRuntimeError):
             self.runtime().execute(("merge", "--ff-only", "HEAD"), cwd=self.repo, profile="read-only")
 
+    def test_profiles_reject_mutating_variants_of_read_commands(self):
+        runtime = self.runtime()
+        for args in (
+            ("remote", "set-url", "origin", "https://example.invalid/repo.git"),
+            ("symbolic-ref", "HEAD", "refs/heads/redirected"),
+            ("hash-object", "-w", "--stdin"),
+            ("rev-parse", "--config-env", "x"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(GitRuntimeError):
+                    runtime.execute(args, cwd=self.repo, profile="read-only")
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("merge", "HEAD"), cwd=self.repo, profile="sync-fast-forward")
+
     def test_explicit_command_scope_override_is_effective_and_traceable(self):
         override = ConfigOverride("demo.runtime-scope", "approved", "A-1 test authorization")
         result = self.runtime().execute(("config", "--get", "demo.runtime-scope"), cwd=self.repo,
