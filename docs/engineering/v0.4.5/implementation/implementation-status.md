@@ -1,6 +1,6 @@
 # Implementation Status — LLM-Bridge v0.4.5
 
-**Classification:** A-1 Runtime Foundation implementation committed and read back; Python 3.12 qualification and all later Mission A units remain incomplete.
+**Classification:** A-1 Runtime Foundation exists but remains PARTIAL. The Git minimum-version contract defect has been repaired in source; environment/configuration/process-record conformance and A-2 integration remain incomplete.
 
 ## Verified in this workspace setup
 
@@ -9,7 +9,7 @@
 - Baseline `pyproject.toml` version `0.4.4` and Python requirement `>=3.12,<3.13`.
 - Existing repository tree is complete in the GitHub API response (`truncated=false`).
 - A-1 `git_runtime.py`, focused Runtime tests, and the A-1 trust-boundary note are committed on the implementation branch.
-- A-1 focused tests: 16 passed under the available Python 3.13.5 / Git 2.47.3 development environment; this is not Python 3.12 qualification.
+- Previously recorded A-1 focused tests: 16 passed under Python 3.13.5 / Git 2.47.3; this is not Python 3.12 qualification. Two new version-boundary tests were added in commit `46be6315bc83b278032a2c5cc32df8abe850c527`; they have NOT RUN.
 - Dedicated branch created from the exact baseline commit.
 
 ## Not performed
@@ -51,7 +51,7 @@ The Mission defines dependencies and priority; this list is an execution index, 
 
 ## Completion gates
 
-- A-1 Implementation: COMPLETE at the source/vertical-slice boundary; qualification remains incomplete.
+- A-1 Implementation: PARTIAL; one contract mismatch (Git >=2.36.0) is repaired, but remaining Runtime conformance is incomplete.
 - Mission A / v0.4.5 Implementation: INCOMPLETE.
 - Qualification Complete: NOT STARTED.
 - Release Ready: NOT READY.
@@ -66,3 +66,58 @@ FND-10 through FND-14 remain individually OPEN until actual implementation and r
 - The original standalone Final Contract Clarification remains unavailable; the repository's same-named file is only an explicit source-gap record. No normative text was inferred from it.
 - The source archive could not be obtained in the current container: `codeload.github.com` DNS resolution failed. The available GitHub Connector supports source inspection and repository writes but does not provide a local checkout or test execution environment.
 - No workflow, branch, release, PR, merge, or Sync operation was triggered by this advancement. This update is documentation-only.
+
+
+## Engineering Execution Directive — A-1 / A-2 execution update
+
+**Inspected branch:** `feat/v0.4.5-hybrid-candidate-lifecycle`  
+**Pre-change HEAD:** `ae37a6e5ee381787db00fa4da4151cdca06bc2fc`  
+**Current HEAD:** `46be6315bc83b278032a2c5cc32df8abe850c527`  
+**Baseline:** `78cf41866b11bb9d18804b8e66c988fcbd6241a5`
+
+### Actual source change
+
+Commit `46be6315bc83b278032a2c5cc32df8abe850c527` (`fix(runtime): enforce Git 2.36 minimum`) changes:
+- `git_runtime.py`: minimum accepted Git version raised from 2.32.0 to 2.36.0, matching Contract Errata §3.3.
+- `tests/test_git_runtime.py`: added boundary tests that reject 2.35.2 and accept 2.36.0.
+
+Commit and both changed blobs were read back from GitHub. No other source, Sync, Protocol 3, workflow, release, or packaging files were changed.
+
+### Execution environment and attempts
+
+- Available interpreter: Python 3.13.5 only; no Python 3.12 interpreter is installed.
+- Available Git: 2.47.3.
+- No local repository checkout or ZIP exists in the execution container.
+- One authorized shallow clone attempt was made: `git clone --filter=blob:none --no-checkout --branch feat/v0.4.5-hybrid-candidate-lifecycle https://github.com/rezahh107/LLM-Bridge.git /mnt/data/LLM-Bridge`; it failed with exit 128 because DNS could not resolve `github.com`.
+- A GitHub API tarball download and a raw.githubusercontent.com download were also unavailable in this container; the web URL-open prerequisite failed with internal error.
+- Exact-commit GitHub Actions push-run lookup for `46be6315bc83b278032a2c5cc32df8abe850c527` returned no workflow runs. The existing Verify workflow only runs on `main` pushes and pull requests; no PR or workflow change/run was authorized.
+
+### Gate status at this HEAD
+
+| Gate | Status | Evidence / remaining dependency |
+|---|---|---|
+| A-1 Runtime Conformance | PARTIAL | Git >=2.36.0 source guard and two boundary tests added. HOME/XDG/PATH, config deny policy, command overrides, Attributes preflight and process failure records remain incomplete. |
+| Runtime Profile and Context Extensions | BLOCKED | `temporary-init`, `object-write`, `release-read` and typed Git-dir/Worktree context not implemented. |
+| Non-Sync Integration | BLOCKED | `bridge.py` and `scripts/release_package.py` unchanged; no explicit Runtime injection. |
+| Regression Testing | NOT RUN | No checkout; Python 3.12 unavailable. Exact focused and full-suite commands remain those in AGENTS.md / A-2 mapping. |
+| Packaging and Delivery Integration | BLOCKED | `git_runtime.py` is not yet included in operational ZIP or handoff package; Bridge has not imported it. |
+| Qualification | NOT QUALIFIED | No current-HEAD Python 3.12 run, Linux/Windows workflow run, or package qualification. |
+
+### Required next executable prerequisites
+
+To execute the remaining source changes and tests without reducing assurance:
+1. Exact checkout at this branch HEAD (or later verified HEAD).
+2. Python 3.12.x and uv lock-compatible environment.
+3. Real Git executable >=2.36.0.
+4. Ability to execute disposable repository fixtures and the project test suite.
+
+Exact commands:
+```bash
+uv run --locked python -m unittest discover -s tests -p 'test_git_runtime.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_bridge.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_release.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_sync.py' -v
+uv run --locked python -m unittest discover -s tests -v
+```
+
+Sync Fetch/Merge, Credential Helper, GCM and interactive acquisition remain outside scope. Existing Sync call sites were not modified. No PR, main-branch change, release, or publication was performed.

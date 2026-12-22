@@ -32,7 +32,7 @@ The child environment is constructed from an explicit allowlist; inherited `GIT_
 
 Runtime-owned settings are applied after filtering: `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=os.devnull`, `GIT_EDITOR=:`, and `GIT_SEQUENCE_EDITOR=:`. The editor commands are shell built-ins, not PATH-resolved executables.
 
-Git 2.32.0 or newer is required because `GIT_CONFIG_GLOBAL` suppresses both legacy and XDG global config while preserving `HOME` / `USERPROFILE` for SSH configuration. Older Git fails closed.
+Git 2.36.0 or newer is required by Contract Errata §3.3 because older Git versions can interpret boolean `core.fsmonitor` values as hook names. The Runtime version guard now enforces 2.36.0. This source correction is not yet qualified under Python 3.12 or Linux/Windows CI.
 
 Only explicit `RepositoryEnvironment` values may set `GIT_INDEX_FILE` or `GIT_OBJECT_DIRECTORY`; the paths are validated and recorded. `GIT_ALTERNATE_OBJECT_DIRECTORIES` is not supported.
 
