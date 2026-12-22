@@ -13,7 +13,7 @@ This is an index and interpretation guide. The complete recovered source texts a
 | Final Engineering Mission Errata — Handoff Ownership Boundary and Mission Registration States | Accepted mandatory Mission Errata; latest precedence | Patch handoff ownership transfers at successful Rename; Mission Candidate registration states/guards are refined; no destructive post-rename recovery. |
 | v0.4.5 Engineering Mission | Authorized implementation mission | Execute work packages, dependencies, prohibitions, regression requirements and independent completion gates exactly as recorded. |
 
-## Precedence
+| Owner Decision — A-2 Sync Trust Boundary | Accepted Owner implementation clarification (2026-12-22) | Strict isolation applies to Patch/Mission and non-Sync operations; existing Sync retains Fetch and SSH/signature behavior under controlled trust inputs. Fetch/Merge migration remains blocked pending trust inventory and compatibility evidence. |\n\n## Precedence
 
 1. Current actual platform/security constraints and approved Owner rights remain binding.
 2. Approved Owner product decisions and frozen Hybrid Architecture.
