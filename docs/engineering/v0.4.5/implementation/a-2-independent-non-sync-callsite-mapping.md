@@ -239,3 +239,37 @@ Owner-environment evidence must be collected through an explicitly authorized, p
 **Sync Fetch/Merge migration: BLOCKED BY OWNER-ENVIRONMENT TRUST EVIDENCE.**
 
 The next useful implementation environment is an exact checkout of this branch at the inspected HEAD plus project-supported Python 3.12.x. Before Bridge call-site integration, resolve the A-1 conformance gaps and the git_runtime.py operational-package dependency. This is not a request to change the frozen architecture, Protocol 3, Sync trust boundary, or publication workflow.
+
+
+## 11. Complete Python-source scan and call-site boundary confirmation
+
+A complete recursive Git tree scan at the inspected HEAD returned 86 entries (not truncated), including all 11 Python files. Each Python file was fetched and scanned for subprocess creation and Bridge `git()` calls. This closes the earlier inventory against omitted Python modules at this HEAD.
+
+### Production call-site results
+
+- `bridge.py` is the only production module that owns the general Bridge `git()` façade and its product Git call sites.
+- `git_executable()` is the executable-selection dependency of the current façade. It selects PATH Git and, on Windows, the GitHub Desktop bundled Git fallback. For migrated non-Sync calls, the A-1 Runtime's executable selection must own this choice; the legacy selection path must remain available to untouched Sync callers until Sync migration is separately authorized and qualified.
+- `git_state()` is shared by Snapshot, Apply and Sync. Runtime routing must be explicit at each caller; a global replacement of `git()` or an implicit default Runtime would alter Sync.
+- `verify_index_bytes()` is shared by Snapshot, Apply and Sync. It requires the same explicit caller-level routing split.
+- `ignored()` is used by Mission generation with a temporary repository and by Apply with the actual repository. The Mission Work mode needs the typed Git-directory/Worktree context described under NS-03.
+- `git_attributes()` is an Apply-side helper used by `verify_commit_effect()`; it is distinct from `sync_attributes()`, which must remain unchanged.
+- `sync_hooks()`, `sync_attributes()`, `sync_repository()`, and the Sync-only `for-each-ref`, Fetch, Merge and `write-tree` checks remain on the existing route.
+- `scripts/release_package.py` remains the only additional production Python module with direct Git subprocess calls outside the Bridge façade: `rev-parse --verify HEAD`, `ls-tree`, and `cat-file blob`. It is the NS-09 migration target.
+
+### Runtime-internal and non-Git subprocesses
+
+- `git_runtime.py` creates subprocesses for its own Git version probe and the actual Runtime execution. These are the Runtime implementation, not bypass call sites.
+- `app.py` launches `xdg-open`; it is not a Git operation and is outside this migration.
+- No other production Python module contains direct Git subprocess creation at this HEAD.
+
+### Test and qualification boundaries confirmed
+
+- `tests/test_bridge.py`, `tests/test_sync.py`, `tests/test_release.py`, `tests/test_git_runtime.py`, and `tests/qualify_operation.py` use direct Git for disposable fixtures and/or independent state oracles. Keep these independent of the Runtime under test.
+- `tests/qualify_delivery.py` reads the committed Git tree and blobs independently to verify packaging. Keep it independent.
+- `tests/qualify_desktop_git.py` calls `bridge.git()` for both fixture setup (`init/config/remote/add/commit`) and behavior checks (`show`). The fixture setup should use direct Git rather than expanding production Runtime profiles for test-only commands. The actual executable-selection/Bridge behavior must be tested through the intended Runtime boundary, not by treating the fixture setup as product behavior.
+
+### Contract-source artifact status
+
+The repository contains `contracts/final-contract-clarifications.md`, but its content is explicitly a **gap record** stating that the standalone original artifact was not recovered. It is not the missing clarification itself and contributes no reconstructed normative content. The accepted Owner Decision — A-2 Sync Trust Boundary remains the controlling clarification for the Sync/non-Sync scope split; the source artifact gap remains recorded without blocking independent non-Sync analysis.
+
+This scan is source inspection only. It does not qualify subprocess behavior or substitute for the focused tests listed above.

@@ -14,8 +14,8 @@
 
 ## Not performed
 
-- A-2 independent non-Sync call-site/profile/dependency mapping completed and recorded in `a-2-independent-non-sync-callsite-mapping.md` at inspected HEAD `64af3324ebfc1134f6f7ec131ee581a9da0b8faf`.
-- No A-2 application source or test files changed. The execution container has no repository checkout or LLM-Bridge ZIP; Python 3.13.5 is outside the project's required Python 3.12 range. Focused tests and full suite were not run.
+- A-2 independent non-Sync call-site/profile/dependency mapping completed and recorded in `a-2-independent-non-sync-callsite-mapping.md`; the document was further verified against the complete 86-entry tree and all 11 Python files at HEAD `a965926989600e1cd2a1fd13740feb25aac19735`.
+- No A-2 application source or test files changed. The execution container has no repository checkout or LLM-Bridge ZIP; Python 3.13.5 is outside the project's required Python 3.12 range. A direct codeload reachability check failed because the container could not resolve codeload.github.com. Focused tests and full suite were not run.
 - Non-Sync Bridge integration remains blocked by missing local source/test execution, A-1 environment/config/error-contract gaps, missing `temporary-init` and `object-write` profiles, typed Git dir/Worktree context, and the `git_runtime.py` operational-package dependency.
 - Existing Sync call sites remain unchanged. Fetch/Merge migration remains blocked pending actual Owner-environment trust-input identification and compatibility evidence. Credential acquisition remains unresolved and unauthorized.
 
@@ -57,3 +57,12 @@ The Mission defines dependencies and priority; this list is an execution index, 
 - Release Ready: NOT READY.
 
 FND-10 through FND-14 remain individually OPEN until actual implementation and reproducible tests justify another status.
+
+
+## A-2 advancement readback — 2026-12-22
+
+- Latest inspected branch HEAD before this status update: `a965926989600e1cd2a1fd13740feb25aac19735`.
+- Complete source scan: 86 tree entries, 11 Python files; no additional production Git subprocess module beyond `bridge.py` and `scripts/release_package.py`.
+- The original standalone Final Contract Clarification remains unavailable; the repository's same-named file is only an explicit source-gap record. No normative text was inferred from it.
+- The source archive could not be obtained in the current container: `codeload.github.com` DNS resolution failed. The available GitHub Connector supports source inspection and repository writes but does not provide a local checkout or test execution environment.
+- No workflow, branch, release, PR, merge, or Sync operation was triggered by this advancement. This update is documentation-only.
