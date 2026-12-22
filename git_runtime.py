@@ -272,8 +272,8 @@ def _config_entries(raw: bytes):
             value_b = b""
         key, value = key_b.decode("utf-8", "replace"), value_b.decode("utf-8", "replace")
         digest = _sha(value_b)
-        safe_value = re.sub(r"(://[^/:@]+:)[^@/]+@", r"\\1<redacted>@", value)
-        safe_value = re.sub(r"(?i)(password|token|secret)=([^&]+)", r"\\1=<redacted>", safe_value)
+        safe_value = re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1<redacted>@", value)
+        safe_value = re.sub(r"(?i)(password|token|secret)=([^&]+)", r"\1=<redacted>", safe_value)
         redacted = bool(_SENSITIVE.search(key)) or safe_value != value
         out.append(EffectiveConfigEntry(
             scope.decode("ascii", "replace"), origin.decode("utf-8", "replace"), key,
