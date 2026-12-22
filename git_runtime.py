@@ -1,0 +1,464 @@
+"""Controlled Git execution foundation; Bridge integration is a separate A-2 unit."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from types import MappingProxyType
+from typing import Mapping, Sequence
+from uuid import uuid4
+
+
+class GitRuntimeError(RuntimeError):
+    def __init__(self, message: str, *, record: OperationRecord | None = None):
+        super().__init__(message)
+        self.record = record
+
+
+@dataclass(frozen=True)
+class ConfigOverride:
+    key: str
+    value: str
+    source: str
+
+    def __post_init__(self):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]*", self.key):
+            raise ValueError("Invalid Git config key.")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("Config override provenance is required.")
+        if not isinstance(self.value, str) or any(c in self.value for c in "\x00\r\n"):
+            raise ValueError("Config override value must be a single-line string.")
+
+
+@dataclass(frozen=True)
+class ExpectedPostcondition:
+    kind: str
+    target: str
+    expected: str | int | bool
+    required: bool = True
+
+    def __post_init__(self):
+        if self.kind not in {"exit_code", "path_exists", "file_sha256", "stdout_sha256"} or not self.target:
+            raise ValueError("Invalid expected postcondition.")
+        if self.kind == "exit_code" and type(self.expected) is not int:
+            raise ValueError("exit_code expects an integer.")
+        if self.kind == "path_exists" and type(self.expected) is not bool:
+            raise ValueError("path_exists expects a boolean.")
+        if self.kind in {"file_sha256", "stdout_sha256"} and not re.fullmatch(r"[0-9a-f]{64}", str(self.expected)):
+            raise ValueError("SHA-256 postconditions require a lowercase digest.")
+
+
+@dataclass(frozen=True)
+class PostconditionResult:
+    condition: ExpectedPostcondition
+    observed: str | int | bool | None
+    satisfied: bool
+
+
+@dataclass(frozen=True)
+class EffectiveConfigEntry:
+    scope: str
+    origin: str
+    key: str
+    value: str
+    value_sha256: str
+    redacted: bool = False
+
+
+@dataclass(frozen=True)
+class ProcessIdentity:
+    pid: int
+    platform: str
+    started_at_utc: str
+    native_creation_identity: str | None
+    native_identity_source: str
+
+
+@dataclass(frozen=True)
+class OperationProfile:
+    name: str
+    allowed_commands: frozenset[str]
+    timeout_seconds: float = 120.0
+    metadata_effects: tuple[str, ...] = ()
+    base_overrides: tuple[ConfigOverride, ...] = ()
+    preserve_ssh_environment: bool = False
+
+    @property
+    def policy_id(self) -> str:
+        return f"git-operation-{self.name}-v1"
+
+
+@dataclass(frozen=True)
+class EnvironmentPolicy:
+    name: str = "bridge-git-environment-v1"
+    base_allowlist: tuple[str, ...] = (
+        "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT",
+        "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "APPDATA",
+        "LOCALAPPDATA", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+    )
+    ssh_allowlist: tuple[str, ...] = (
+        "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_SSH", "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT", "PLINK_PROTOCOL",
+    )
+
+    def __post_init__(self):
+        allowed_ssh = {"SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_SSH", "GIT_SSH_COMMAND",
+                       "GIT_SSH_VARIANT", "PLINK_PROTOCOL"}
+        if any(k.upper().startswith("GIT_") for k in self.base_allowlist):
+            raise ValueError("Base environment policy cannot admit Git variables.")
+        if any(k not in allowed_ssh for k in self.ssh_allowlist):
+            raise ValueError("SSH environment policy contains an unapproved variable.")
+
+    @property
+    def policy_id(self) -> str:
+        raw = json.dumps((self.name, self.base_allowlist, self.ssh_allowlist), separators=(",", ":")).encode()
+        return "env-v1-" + hashlib.sha256(raw).hexdigest()[:20]
+
+
+@dataclass(frozen=True)
+class RepositoryEnvironment:
+    index_file: str | Path | None = None
+    object_directory: str | Path | None = None
+
+    def variables(self) -> dict[str, str]:
+        out = {}
+        if self.index_file is not None:
+            p = Path(self.index_file)
+            if not p.is_absolute() or not p.parent.is_dir():
+                raise ValueError("Controlled index path must be absolute and its parent must exist.")
+            out["GIT_INDEX_FILE"] = str(p)
+        if self.object_directory is not None:
+            p = Path(self.object_directory)
+            if not p.is_absolute() or not p.is_dir():
+                raise ValueError("Controlled object directory must be an existing absolute directory.")
+            out["GIT_OBJECT_DIRECTORY"] = str(p)
+        return out
+
+
+_FS = ConfigOverride("core.fsmonitor", "false", "Bridge runtime invariant")
+_EDITOR = ConfigOverride("core.editor", ":", "Bridge noninteractive policy")
+_SEQ_EDITOR = ConfigOverride("sequence.editor", ":", "Bridge noninteractive policy")
+PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
+    "read-only": OperationProfile(
+        "read-only", frozenset({"--version", "version", "rev-parse", "remote", "symbolic-ref",
+        "ls-files", "status", "for-each-ref", "check-ignore", "ls-tree", "rev-list",
+        "cat-file", "hash-object", "check-attr", "config"}),
+        metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "sync-fetch": OperationProfile(
+        "sync-fetch", frozenset({"fetch", "rev-parse", "for-each-ref", "rev-list", "remote"}),
+        metadata_effects=("FETCH_HEAD", "refs/remotes/<selected-upstream>"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), preserve_ssh_environment=True),
+    "sync-fast-forward": OperationProfile(
+        "sync-fast-forward", frozenset({"merge", "rev-parse", "ls-files", "status", "write-tree"}),
+        metadata_effects=("HEAD", "index", "working-tree", "refs/heads/<current-branch>"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "version-probe": OperationProfile(
+        "version-probe", frozenset({"--version", "version"}), timeout_seconds=10,
+        metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+})
+_SENSITIVE = re.compile(
+    r"(?:^|\.)(?:password|token|extraheader|privatekey|signingkey|sshcommand)$|^credential\.|^http\..*\.extraheader$",
+    re.I,
+)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _lookup(env: Mapping[str, str], key: str) -> str | None:
+    if os.name == "nt":
+        return next((v for k, v in env.items() if k.casefold() == key.casefold()), None)
+    return env.get(key)
+
+
+def build_environment(source: Mapping[str, str], profile: OperationProfile,
+                      policy: EnvironmentPolicy = EnvironmentPolicy(),
+                      repository: RepositoryEnvironment = RepositoryEnvironment()):
+    allowed = list(policy.base_allowlist)
+    if profile.preserve_ssh_environment:
+        allowed.extend(policy.ssh_allowlist)
+    child, evidence = {}, {}
+    for key in allowed:
+        value = _lookup(source, key)
+        if value is not None:
+            child[key] = value
+            evidence[key] = _sha(value.encode("utf-8", "surrogatepass"))
+    child.update({
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
+    })
+    controlled = repository.variables()
+    child.update(controlled)
+    for key, value in child.items():
+        evidence.setdefault(key, _sha(value.encode("utf-8", "surrogatepass")))
+    return child, evidence
+
+
+def select_git_executable(source: Mapping[str, str] | None = None) -> str:
+    source = os.environ if source is None else source
+    found = shutil.which("git", path=_lookup(source, "PATH"))
+    if found:
+        return str(Path(found).resolve())
+    if os.name == "nt" and _lookup(source, "LOCALAPPDATA"):
+        root = Path(_lookup(source, "LOCALAPPDATA")) / "GitHubDesktop"
+        versions = []
+        for app in root.glob("app-*"):
+            m = re.fullmatch(r"app-(\d+)\.(\d+)\.(\d+)(-.+)?", app.name)
+            if m:
+                versions.append(((*map(int, m.groups()[:3]), m[4] is None), app))
+        for _, app in sorted(versions, reverse=True):
+            candidate = app / "resources/app/git/cmd/git.exe"
+            if candidate.is_file():
+                return str(candidate.resolve())
+    raise GitRuntimeError("Git is required. Install Git or GitHub Desktop.")
+
+
+def _native_process_identity(pid: int):
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            return stat[stat.rfind(")") + 2:].split()[19], "linux-proc-starttime-ticks"
+        except (OSError, IndexError):
+            return None, "unavailable"
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            k.GetProcessTimes.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            h = k.OpenProcess(0x1000, False, pid)
+            if not h:
+                return None, "windows-openprocess-unavailable"
+            try:
+                c, e, kt, ut = (wintypes.FILETIME() for _ in range(4))
+                if not k.GetProcessTimes(h, *(ctypes.byref(x) for x in (c, e, kt, ut))):
+                    return None, "windows-getprocesstimes-unavailable"
+                return str((c.dwHighDateTime << 32) | c.dwLowDateTime), "windows-process-creation-filetime"
+            finally:
+                k.CloseHandle(h)
+        except (AttributeError, OSError):
+            return None, "windows-native-identity-unavailable"
+    return None, "platform-native-identity-unavailable"
+
+
+def _config_entries(raw: bytes):
+    out, parts = [], raw.split(b"\0")
+    for i in range(0, len(parts) - 1, 3):
+        scope, origin, pair = parts[i:i + 3]
+        if not pair:
+            continue
+        key_b, sep, value_b = pair.partition(b"\n")
+        if not sep:
+            value_b = b""
+        key, value = key_b.decode("utf-8", "replace"), value_b.decode("utf-8", "replace")
+        digest, redacted = _sha(value_b), bool(_SENSITIVE.search(key))
+        out.append(EffectiveConfigEntry(
+            scope.decode("ascii", "replace"), origin.decode("utf-8", "replace"), key,
+            f"<redacted sha256:{digest}>" if redacted else value, digest, redacted))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ConfigOverrideEvidence:
+    key: str
+    value: str
+    source: str
+    value_sha256: str
+    redacted: bool = False
+
+
+@dataclass(frozen=True)
+class OperationRecord:
+    operation_id: str
+    profile_id: str
+    environment_policy_id: str
+    git_version: str
+    executable: str
+    arguments: tuple[str, ...]
+    argument_sha256: str
+    working_directory: str | None
+    started_at_utc: str
+    finished_at_utc: str
+    process_identity: ProcessIdentity
+    environment_keys: tuple[str, ...]
+    environment_value_digests: tuple[tuple[str, str], ...]
+    repository_environment: RepositoryEnvironment
+    command_scope_overrides: tuple[ConfigOverrideEvidence, ...]
+    effective_configuration: tuple[EffectiveConfigEntry, ...]
+    permitted_metadata_effects: tuple[str, ...]
+    expected_postconditions: tuple[ExpectedPostcondition, ...]
+    postcondition_results: tuple[PostconditionResult, ...]
+    exit_code: int
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    stdout: bytes
+    stderr: bytes
+    record: OperationRecord
+
+
+class GitRuntime:
+    def __init__(self, *, executable: str | None = None,
+                 environment_source: Mapping[str, str] | None = None,
+                 environment_policy: EnvironmentPolicy = EnvironmentPolicy()):
+        self.source = dict(os.environ if environment_source is None else environment_source)
+        self.policy = environment_policy
+        selected = executable or select_git_executable(self.source)
+        if not Path(selected).is_file():
+            raise GitRuntimeError("Selected Git executable does not exist.")
+        self.executable = str(Path(selected).resolve())
+        env, _ = build_environment(self.source, PROFILES["version-probe"], self.policy)
+        try:
+            probe = subprocess.run([self.executable, "--version"], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise GitRuntimeError("Git version probe failed.") from error
+        match = re.search(rb"git version (\d+)\.(\d+)\.(\d+)", probe.stdout)
+        if probe.returncode or not match:
+            raise GitRuntimeError("Git returned an unrecognized version.")
+        version = tuple(map(int, match.groups()))
+        if version < (2, 32, 0):
+            raise GitRuntimeError("Git 2.32.0+ is required for isolated global configuration.")
+        self.git_version = ".".join(map(str, version))
+
+    @staticmethod
+    def _profile(value):
+        profile = PROFILES.get(value) if isinstance(value, str) else PROFILES.get(value.name) if isinstance(value, OperationProfile) else None
+        if profile is None or (isinstance(value, OperationProfile) and profile is not value):
+            raise GitRuntimeError("Unregistered or invalid Git operation profile.")
+        return profile
+
+    @staticmethod
+    def _validate_command(args: Sequence[str], profile: OperationProfile):
+        if not args or any(not isinstance(a, str) or "\x00" in a for a in args):
+            raise GitRuntimeError("Git arguments must be non-empty NUL-free strings.")
+        if args[0] not in profile.allowed_commands:
+            raise GitRuntimeError(f"Command {args[0]!r} is not permitted by {profile.name!r}.")
+        if any(a == "-c" or a.startswith("--config-env=") for a in args):
+            raise GitRuntimeError("Use explicit ConfigOverride records for Git configuration.")
+        if args[0] == "config" and (len(args) < 2 or args[1] not in {"--get", "--get-all", "--get-regexp", "--list"}):
+            raise GitRuntimeError("Only read-only git config queries are allowed.")
+
+    def _argv_prefix(self, cwd, overrides):
+        argv = [self.executable]
+        for item in overrides:
+            argv.extend(("-c", f"{item.key}={item.value}"))
+        if cwd is not None:
+            argv.extend(("-C", str(cwd)))
+        return argv
+
+    @staticmethod
+    def _spawn(argv, *, cwd, env, input_data, timeout):
+        started = _now()
+        try:
+            proc = subprocess.Popen(argv, cwd=str(cwd) if cwd is not None else None, env=dict(env),
+                stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        except OSError as error:
+            raise GitRuntimeError(f"Git process could not start ({type(error).__name__}).") from error
+        identity = ProcessIdentity(proc.pid, sys.platform, started, *_native_process_identity(proc.pid))
+        try:
+            stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            proc.kill()
+            proc.communicate()
+            raise GitRuntimeError(f"Git root process timed out after {timeout:g}s (pid={proc.pid}).") from error
+        return stdout, stderr, proc.returncode, identity, started, _now()
+
+    def inspect_effective_configuration(self, *, cwd=None, profile="read-only",
+                                        overrides=(), repository_environment=RepositoryEnvironment()):
+        p = self._profile(profile)
+        cwd = Path(cwd).resolve() if cwd is not None else None
+        env, _ = build_environment(self.source, p, self.policy, repository_environment)
+        argv = self._argv_prefix(cwd, (*p.base_overrides, *tuple(overrides)))
+        out, _, code, _, _, _ = self._spawn([*argv, "config", "--null", "--show-origin", "--show-scope", "--list"],
+                                             cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
+        if code:
+            raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
+        return _config_entries(out)
+
+    def execute(self, args: Sequence[str], *, cwd=None, profile="read-only", input_data=None,
+                allowed_exit_codes=(0,), overrides=(), expected_postconditions=(),
+                repository_environment=RepositoryEnvironment()):
+        p = self._profile(profile)
+        self._validate_command(args, p)
+        if any(type(code) is not int for code in allowed_exit_codes):
+            raise GitRuntimeError("Allowed exit codes must be integers.")
+        if any(not isinstance(x, ConfigOverride) for x in overrides):
+            raise GitRuntimeError("Overrides must use ConfigOverride records.")
+        if any(not isinstance(x, ExpectedPostcondition) for x in expected_postconditions):
+            raise GitRuntimeError("Postconditions must use ExpectedPostcondition records.")
+        if not isinstance(repository_environment, RepositoryEnvironment):
+            raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
+        cwd = Path(cwd).resolve() if cwd is not None else None
+        all_overrides = (*p.base_overrides, *tuple(overrides))
+        env, env_evidence = build_environment(self.source, p, self.policy, repository_environment)
+        prefix = self._argv_prefix(cwd, all_overrides)
+        audit, _, code, _, _, _ = self._spawn([*prefix, "config", "--null", "--show-origin", "--show-scope", "--list"],
+                                               cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
+        if code:
+            raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
+        effective = _config_entries(audit)
+        argv = [*prefix, *args]
+        stdout, stderr, code, identity, started, finished = self._spawn(
+            argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
+        conditions = tuple(expected_postconditions)
+        results = []
+        for c in conditions:
+            if c.kind == "exit_code":
+                observed = code
+            elif c.kind == "path_exists":
+                observed = Path(c.target).exists()
+            elif c.kind == "file_sha256":
+                try: observed = _sha(Path(c.target).read_bytes())
+                except OSError: observed = None
+            else:
+                observed = _sha(stdout)
+            results.append(PostconditionResult(c, observed, observed == c.expected))
+        override_evidence = tuple(ConfigOverrideEvidence(
+            x.key, f"<redacted sha256:{_sha(x.value.encode())}>" if _SENSITIVE.search(x.key) else x.value,
+            x.source, _sha(x.value.encode()), bool(_SENSITIVE.search(x.key))) for x in all_overrides)
+        safe_argv = []
+        i = 0
+        while i < len(argv):
+            a = argv[i]
+            safe_argv.append(re.sub(r"(?i)(password|token|secret)=([^&]+)", r"\1=<redacted>", re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1<redacted>@", a)))
+            if a == "-c" and i + 1 < len(argv):
+                spec = argv[i + 1]
+                key, sep, val = spec.partition("=")
+                safe_argv.append(f"{key}=<redacted sha256:{_sha(val.encode())}>" if sep and _SENSITIVE.search(key) else spec)
+                i += 2
+            else:
+                i += 1
+        record = OperationRecord(
+            str(uuid4()), p.policy_id, self.policy.policy_id, self.git_version, self.executable,
+            tuple(safe_argv), _sha(json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode()),
+            str(cwd) if cwd else None, started, finished, identity, tuple(sorted(env)),
+            tuple(sorted(env_evidence.items())), repository_environment, override_evidence, effective,
+            p.metadata_effects, conditions, tuple(results), code)
+        failed = [x for x in results if x.condition.required and not x.satisfied]
+        if code not in allowed_exit_codes:
+            raise GitRuntimeError(f"Git command {args[0]!r} failed (exit={code}, operation_id={record.operation_id}).", record=record)
+        if failed:
+            raise GitRuntimeError(f"Required postcondition failed (operation_id={record.operation_id}).", record=record)
+        return ExecutionResult(stdout, stderr, record)
