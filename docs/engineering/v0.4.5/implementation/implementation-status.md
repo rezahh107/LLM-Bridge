@@ -1,4 +1,4 @@
-\n- Owner Decision — A-2 Sync Trust Boundary accepted (2026-12-22): strict isolation remains binding for Patch/Mission and non-Sync operations; Sync Fetch/SSH/signature preservation is a narrow exception with controlled trust inputs. Fetch/Merge Runtime migration remains blocked pending actual trust-input identification and compatibility evidence.\n# Implementation Status — LLM-Bridge v0.4.5
+# Implementation Status — LLM-Bridge v0.4.5
 
 **Classification:** A-1 Runtime Foundation implementation committed and read back; Python 3.12 qualification and all later Mission A units remain incomplete.
 
@@ -13,6 +13,8 @@
 - Dedicated branch created from the exact baseline commit.
 
 ## Not performed
+
+- Owner Decision — A-2 Sync Trust Boundary accepted (2026-12-22): strict isolation remains binding for Patch/Mission and non-Sync operations; Sync Fetch/SSH/signature preservation is a narrow exception with controlled trust inputs. Fetch/Merge Runtime migration remains blocked pending actual trust-input identification and compatibility evidence.
 
 - No `bridge.py` public façade or existing Bridge call site changed; A-2 integration has not started.
 - No local checkout/clone of the full repository.
