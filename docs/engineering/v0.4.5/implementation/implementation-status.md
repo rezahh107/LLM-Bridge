@@ -1,6 +1,6 @@
 # Implementation Status — LLM-Bridge v0.4.5
 
-**Classification:** Documentation transfer complete only after the commit is read back; application implementation remains NOT STARTED.
+**Classification:** A-1 Runtime Foundation implementation committed and read back; Python 3.12 qualification and all later Mission A units remain incomplete.
 
 ## Verified in this workspace setup
 
@@ -8,14 +8,15 @@
 - Exact baseline commit and root tree.
 - Baseline `pyproject.toml` version `0.4.4` and Python requirement `>=3.12,<3.13`.
 - Existing repository tree is complete in the GitHub API response (`truncated=false`).
+- A-1 `git_runtime.py`, focused Runtime tests, and the A-1 trust-boundary note are committed on the implementation branch.
+- A-1 focused tests: 15 passed under the available Python 3.13.5 / Git 2.47.3 development environment; this is not Python 3.12 qualification.
 - Dedicated branch created from the exact baseline commit.
 
 ## Not performed
 
-- No application source file changed.
-- No v0.4.5 runtime module implemented.
-- No local checkout/clone.
-- No Python test, syntax, integration or CI run.
+- No `bridge.py` public façade or existing Bridge call site changed; A-2 integration has not started.
+- No local checkout/clone of the full repository.
+- No Python 3.12 test run; no full Bridge regression or CI run.
 - No Linux filesystem runtime qualification.
 - No Windows/NTFS/Job Object qualification.
 - No GitHub Desktop application qualification.
@@ -42,7 +43,8 @@ The Mission defines dependencies and priority; this list is an execution index, 
 
 ## Completion gates
 
-- Implementation Complete: NOT STARTED.
+- A-1 Implementation: COMPLETE at the source/vertical-slice boundary; qualification remains incomplete.
+- Mission A / v0.4.5 Implementation: INCOMPLETE.
 - Qualification Complete: NOT STARTED.
 - Release Ready: NOT READY.
 
