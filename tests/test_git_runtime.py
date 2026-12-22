@@ -163,7 +163,7 @@ class GitRuntimeTests(unittest.TestCase):
     def test_local_signature_verification_configuration_remains_effective(self):
         oracle(self.repo, "config", "merge.verifySignatures", "true")
         entries = self.runtime().inspect_effective_configuration(cwd=self.repo, profile="sync-fast-forward")
-        signature = [x for x in entries if x.key == "merge.verifySignatures"]
+        signature = [x for x in entries if x.key.lower() == "merge.verifysignatures"]
         self.assertEqual(len(signature), 1)
         self.assertEqual(signature[0].scope, "local")
         self.assertEqual(signature[0].value, "true")
