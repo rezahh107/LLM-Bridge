@@ -1,0 +1,49 @@
+# Implementation Status — LLM-Bridge v0.4.5
+
+**Classification:** Documentation transfer complete only after the commit is read back; application implementation remains NOT STARTED.
+
+## Verified in this workspace setup
+
+- Repository identity and visibility.
+- Exact baseline commit and root tree.
+- Baseline `pyproject.toml` version `0.4.4` and Python requirement `>=3.12,<3.13`.
+- Existing repository tree is complete in the GitHub API response (`truncated=false`).
+- Dedicated branch created from the exact baseline commit.
+
+## Not performed
+
+- No application source file changed.
+- No v0.4.5 runtime module implemented.
+- No local checkout/clone.
+- No Python test, syntax, integration or CI run.
+- No Linux filesystem runtime qualification.
+- No Windows/NTFS/Job Object qualification.
+- No GitHub Desktop application qualification.
+- No local Owner commit workflow test.
+- No release package build, tag, PR, merge, push, or release.
+
+## Required implementation order
+
+Execute the existing Engineering Mission, not a new plan:
+1. Mission A — Git Runtime and effective configuration isolation.
+2. Mission B — exact Source Snapshot, conditional pin, independently verified durable Bundle.
+3. Mission E — canonical registry foundations and identity/recovery primitives as dependencies require.
+4. Mission C — Mission Candidate Linked Worktree lifecycle and REGISTERING boundary.
+5. Mission D — Patch Candidate Standalone Repository and handoff ownership boundary.
+6. Mission F — complete phase-aware Git Metadata Inventory.
+7. Mission G — isolated Expected Tree/Temporary ODB verification.
+8. Mission H — Linux/Windows filesystem safety primitives.
+9. Mission I — Windows Job Object and complete process-tree completion.
+10. Mission J — UI/product behavior and actual Desktop workflow.
+11. Mission K — packaging/version mirrors and Protocol 3 preservation.
+12. Mission L — regression, platform and end-to-end qualification.
+
+The Mission defines dependencies and priority; this list is an execution index, not permission to bypass prerequisites or reorder tightly coupled operations.
+
+## Completion gates
+
+- Implementation Complete: NOT STARTED.
+- Qualification Complete: NOT STARTED.
+- Release Ready: NOT READY.
+
+FND-10 through FND-14 remain individually OPEN until actual implementation and reproducible tests justify another status.
