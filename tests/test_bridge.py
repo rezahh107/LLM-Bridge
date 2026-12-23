@@ -824,9 +824,11 @@ class Exchange(unittest.TestCase):
         self.git("config", "filter.bridge-test.required", "true")
         put(self.work, "new.txt", b"content")
         self.make()
-        with self.assertRaisesRegex(bridge.ApplyFailed, "external Git content filter") as outcome:
+        with self.assertRaisesRegex(
+                bridge.Rejected,
+                "Forbidden repository Git configuration detected: filter.bridge-test.clean") as outcome:
             self.apply()
-        self.assertTrue(outcome.exception.restored)
+        self.assertIn("filter.bridge-test.required", str(outcome.exception))
         self.assertEqual(tree(self.repo), self.base)
         self.assertFalse((self.repo / ".git" / "llm-bridge-recovery").exists())
 
@@ -844,6 +846,15 @@ class Exchange(unittest.TestCase):
             with self.assertRaises(bridge.Rejected):
                 bridge.write_archive(self.output, "snapshot.json", meta, data)
         self.assertFalse(self.output.exists())
+
+    def test_snapshot_public_api_uses_controlled_runtime_by_default(self):
+        self.git("config", "filter.default-runtime.clean", "false")
+        with self.assertRaisesRegex(
+                bridge.Rejected,
+                "Forbidden repository Git configuration detected: filter.default-runtime.clean"):
+            bridge.snapshot(self.repo, self.bundle)
+        self.assertFalse(self.bundle.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_handoff_preserves_protocol_and_specialist_materials(self):
         manifest_output = self.directory / "handoff.zip"

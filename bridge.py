@@ -453,6 +453,9 @@ def outside(path, root):
 
 
 def snapshot(repo, output, *, notify=None, describe=None, runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return snapshot(repo, output, notify=notify, describe=describe, runtime=owned_runtime)
     repo = directory(repo)
     require_ready(repo, notify)
     output = outside(output, repo)
@@ -581,6 +584,9 @@ def sync_repository(repo, *, notify=None):
 
 def capture_handoff(repo, output, *, notify=None, describe=None, runtime=None):
     """Bundle the unchanged Protocol 3 snapshot with the stable specialist tools."""
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return capture_handoff(repo, output, notify=notify, describe=describe, runtime=owned_runtime)
     output = outside(output, directory(repo))
     operational = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as stage:
@@ -663,6 +669,10 @@ def new_junk(path, base_dirs):
 
 
 def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=(), runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return mission(snapshot_path, work, commit, output, delete=delete,
+                           include=include, skip=skip, runtime=owned_runtime)
     meta, base = load_snapshot(snapshot_path)
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
@@ -984,6 +994,10 @@ def verify_commit_effect(repo, index, expected, updated, before_filters, *, runt
 
 
 def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return apply(repo, mission_path, operational=operational, notify=notify,
+                         describe=describe, runtime=owned_runtime)
     repo = directory(repo)
     operational = Path(operational or Path(__file__).parent).resolve()
     if operational.is_relative_to(repo) or repo.is_relative_to(operational):
