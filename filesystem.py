@@ -352,6 +352,11 @@ def _win_api():
         wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
     ]
     ntdll.NtCreateFile.restype = ctypes.c_long
+    ntdll.NtSetInformationFile.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_IoStatusBlock), wintypes.LPVOID,
+        wintypes.ULONG, wintypes.ULONG,
+    ]
+    ntdll.NtSetInformationFile.restype = ctypes.c_long
     ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_long]
     ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
 
@@ -417,6 +422,46 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
             raise FilesystemConflict(f"Create-only operation found an existing component {name!r}.")
         raise OSError(win_error, f"Handle-relative open/create failed for component {name!r}.")
     return int(handle.value)
+
+
+def _win_rename_no_replace(
+    source_handle: int,
+    target_parent_handle: int,
+    target_name: str,
+    *,
+    operation: str,
+) -> None:
+    """Rename a pinned object relative to a pinned parent, without replacement."""
+    api = _win_api()
+    wt = api["wintypes"]
+    layout = api["RenameInfo"]
+    name_data = target_name.encode("utf-16-le")
+    offset = layout.FileName.offset
+    buffer = ctypes.create_string_buffer(offset + len(name_data))
+    info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
+    info.ReplaceIfExists = 0
+    info.RootDirectory = wt.HANDLE(target_parent_handle)
+    info.FileNameLength = len(name_data)
+    ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
+
+    iosb = api["IoStatusBlock"]()
+    status = int(api["ntdll"].NtSetInformationFile(
+        wt.HANDLE(source_handle), ctypes.byref(iosb), buffer,
+        len(buffer), 10,  # Native FILE_INFORMATION_CLASS: FileRenameInformation.
+    ))
+    if status >= 0:  # NT_SUCCESS(status)
+        return
+
+    unsigned_status = status & 0xFFFFFFFF
+    if unsigned_status == 0xC0000035:  # STATUS_OBJECT_NAME_COLLISION
+        raise FilesystemConflict(f"{operation} found an existing destination.")
+    win_error = int(api["ntdll"].RtlNtStatusToDosError(status))
+    if win_error in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+        raise FilesystemConflict(f"{operation} found an existing destination.")
+    raise OSError(
+        win_error,
+        f"{operation} failed (NtSetInformationFile status 0x{unsigned_status:08X}).",
+    )
 
 
 def _win_identity(handle: int) -> FileIdentity:
@@ -1002,26 +1047,10 @@ class SafeDirectory:
             raise FilesystemIdentityError("Source file is not pinned in this directory.")
         source_identity = source.verify_identity()
         if os.name == "nt":
-            api = _win_api()
-            wt = api["wintypes"]
-            layout = api["RenameInfo"]
-            offset = layout.FileName.offset
-            name_data = target_name.encode("utf-16-le")
-            buffer = ctypes.create_string_buffer(offset + len(name_data))
-            info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
-            info.ReplaceIfExists = 0
-            # This is a same-directory rename. NTFS requires RootDirectory=NULL
-            # for that form; the source handle already pins the existing parent.
-            info.RootDirectory = wt.HANDLE()
-            info.FileNameLength = len(name_data)
-            ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
-            if not api["kernel"].SetFileInformationByHandle(
-                wt.HANDLE(source._handle), 3, buffer, len(buffer)
-            ):
-                code = ctypes.get_last_error()
-                if code in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
-                    raise FilesystemConflict("No-replace publication found an existing destination.")
-                raise OSError(code, "SetFileInformationByHandle(FileRenameInfo) failed.")
+            _win_rename_no_replace(
+                source._handle, self._handle, target_name,
+                operation="No-replace file publication",
+            )
         else:
             libc = ctypes.CDLL(None, use_errno=True)
             renameat2 = getattr(libc, "renameat2", None)
@@ -1094,28 +1123,10 @@ class SafeDirectory:
             with self.open_directory(source.name, for_rename=True) as current:
                 if not current.identity.same_object(source_identity):
                     raise FilesystemIdentityError("Source directory entry was replaced before rename.")
-            api = _win_api()
-            wt = api["wintypes"]
-            layout = api["RenameInfo"]
-            offset = layout.FileName.offset
-            name_data = target_name.encode("utf-16-le")
-            buffer = ctypes.create_string_buffer(offset + len(name_data))
-            info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
-            info.ReplaceIfExists = 0
-            # FileRenameInfo uses NULL for a same-parent rename; otherwise the
-            # pinned destination-parent handle resolves the relative target name.
-            info.RootDirectory = (
-                wt.HANDLE() if target_parent is self else wt.HANDLE(target_parent._handle)
+            _win_rename_no_replace(
+                source._handle, target_parent._handle, target_name,
+                operation="Directory no-replace rename",
             )
-            info.FileNameLength = len(name_data)
-            ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
-            if not api["kernel"].SetFileInformationByHandle(
-                wt.HANDLE(source._handle), 3, buffer, len(buffer)
-            ):
-                code = ctypes.get_last_error()
-                if code in (80, 183):
-                    raise FilesystemConflict("Directory no-replace rename found an existing destination.")
-                raise OSError(code, "SetFileInformationByHandle(directory rename) failed.")
         else:
             libc = ctypes.CDLL(None, use_errno=True)
             renameat2 = getattr(libc, "renameat2", None)
