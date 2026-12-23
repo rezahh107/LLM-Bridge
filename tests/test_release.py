@@ -25,7 +25,7 @@ class ReleasePackage(unittest.TestCase):
         self.directory = Path(temp.name).resolve()
         self.repo = self.directory / "fixture"
         self.repo.mkdir()
-        for name in ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
+        for name in ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
                      ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"):
             data = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT)
             (self.repo / name).write_bytes(data)
