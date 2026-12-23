@@ -31,7 +31,7 @@ from filesystem import (
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_RECORD_BYTES = 1024 * 1024
 ZERO_SHA256 = "0" * 64
 LOCK_CONTENT = b"LLM-BRIDGE-CANDIDATE-REGISTRY-LOCK-v1\n"
@@ -691,7 +691,12 @@ class CandidateRegistry:
         store_identity: FileIdentity,
         directory_identity: FileIdentity,
         lock_identity: FileIdentity,
+        *,
+        lifecycle: str = "mission",
     ):
+        if lifecycle not in {"mission", "patch"}:
+            raise CandidateRegistryError("Unknown Candidate lifecycle namespace.")
+        self.lifecycle = lifecycle
         self.store = store
         self.directory = directory
         self.candidate_id = candidate_id
@@ -732,6 +737,7 @@ class CandidateRegistry:
             registry = cls(
                 store, directory, candidate_id, generation_id,
                 store_identity, directory_identity, lock_identity,
+                lifecycle="mission",
             )
             with registry._writer_guard():
                 registry._append_record(
@@ -788,6 +794,11 @@ class CandidateRegistry:
                 raise RegistryCorrupt("Initial record File ID/generation does not match its journal evidence.")
             if first.get("candidate_id") != candidate_id:
                 raise RegistryCorrupt("Registry directory and Candidate ID disagree.")
+            lifecycle = first.get("lifecycle", "mission")
+            if lifecycle not in {"mission", "patch"}:
+                raise RegistryCorrupt("Initial record contains an unknown Candidate lifecycle namespace.")
+            if first.get("schema_version") == 1 and lifecycle != "mission":
+                raise RegistryCorrupt("Legacy schema can only represent Mission Candidate records.")
             store_identity = store.identity
             directory_identity = directory.identity
             if not _identity_dict_matches(first.get("store_identity"), store_identity):
@@ -802,6 +813,7 @@ class CandidateRegistry:
             registry = cls(
                 store, directory, candidate_id, first["generation_id"],
                 store_identity, directory_identity, lock_identity,
+                lifecycle=lifecycle,
             )
             registry._verify_lock_file()
             records = registry._read_records()
@@ -887,8 +899,8 @@ class CandidateRegistry:
         *,
         sequence: int,
         previous_sha256: str,
-        previous_state: CandidateState | None,
-        target_state: CandidateState,
+        previous_state: CandidateState | PatchCandidateState | None,
+        target_state: CandidateState | PatchCandidateState,
         cleanup_prohibited: bool,
         event: str,
         data: dict[str, object],
@@ -907,6 +919,7 @@ class CandidateRegistry:
         def build(identity: FileIdentity) -> bytes:
             body = {
                 "schema_version": SCHEMA_VERSION,
+                "lifecycle": self.lifecycle,
                 "candidate_id": self.candidate_id,
                 "generation_id": self.generation_id,
                 "sequence": sequence,
@@ -1053,7 +1066,7 @@ class CandidateRegistry:
         *,
         sequence: int,
         previous_sha: str,
-        previous_state: CandidateState | None,
+        previous_state: CandidateState | PatchCandidateState | None,
     ) -> None:
         required = {
             "schema_version", "candidate_id", "generation_id", "sequence",
@@ -1062,9 +1075,16 @@ class CandidateRegistry:
             "store_identity", "registry_directory_identity", "writer_lock_identity",
             "record_identity", "data", "record_sha256",
         }
-        if set(record) != required:
-            raise RegistryCorrupt("Journal record schema keys are missing or unexpected.")
-        if record["schema_version"] != SCHEMA_VERSION:
+        schema_version = record.get("schema_version")
+        if schema_version == 1:
+            if self.lifecycle != "mission" or set(record) != required:
+                raise RegistryCorrupt("Legacy journal schema is valid only for Mission Candidates.")
+        elif schema_version == SCHEMA_VERSION:
+            if set(record) != required | {"lifecycle"}:
+                raise RegistryCorrupt("Journal record schema keys are missing or unexpected.")
+            if record.get("lifecycle") != self.lifecycle:
+                raise RegistryCorrupt("Journal lifecycle namespace changed within the registry.")
+        else:
             raise RegistryCorrupt("Unsupported Candidate registry schema version.")
         if record["candidate_id"] != self.candidate_id or record["generation_id"] != self.generation_id:
             raise RegistryCorrupt("Candidate or generation identity changed within the journal.")
@@ -1096,11 +1116,11 @@ class CandidateRegistry:
                 raise RegistryCorrupt("The first record must be REQUESTED.")
         elif not _transition_allowed(previous_state, state):
             raise RegistryCorrupt("Journal contains an illegal state transition.")
-        if state is CandidateState.CREATION_FAILED:
+        if self.lifecycle == "mission" and state is CandidateState.CREATION_FAILED:
             data = record["data"]
             if not isinstance(data, dict) or data.get("git_mutation_possible") is not False:
                 raise RegistryCorrupt("CREATION_FAILED requires evidence that no Git mutation was possible.")
-        if state is CandidateState.REGISTERING:
+        if self.lifecycle == "mission" and state is CandidateState.REGISTERING:
             if not isinstance(record["data"], dict):
                 raise RegistryCorrupt("REGISTERING evidence must be an object.")
             _validate_registering_data(record["data"], candidate_id=self.candidate_id)
