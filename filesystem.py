@@ -92,12 +92,37 @@ class FileIdentity:
             raise FilesystemIdentityError("Invalid file identity size.")
         if type(value["change_time_ns"]) is not int or value["change_time_ns"] < 0:
             raise FilesystemIdentityError("Invalid file identity change time.")
+        file_id = value["file_id"]
+        generation = value["generation"]
+        # Older Windows records used the full FILE_ID_128 as file_id and
+        # CreationTime as generation. Normalize them to the NTFS file
+        # reference so persisted Candidate identities remain comparable.
+        if value["platform"] == "windows" and len(file_id) == 32:
+            try:
+                raw_file_id = bytes.fromhex(file_id)
+            except ValueError as error:
+                raise FilesystemIdentityError("Invalid legacy Windows NTFS file identifier.") from error
+            file_id, generation = _ntfs_file_identity_parts(raw_file_id)
         return cls(
             platform=value["platform"], volume_id=value["volume_id"],
-            file_id=value["file_id"], generation=value["generation"],
+            file_id=file_id, generation=generation,
             kind=value["kind"], size=value["size"],
             change_time_ns=value["change_time_ns"],
         )
+
+
+def _ntfs_file_identity_parts(raw_file_id: bytes) -> tuple[str, str]:
+    """Return the MFT entry index and full NTFS file-reference token."""
+    if len(raw_file_id) != 16:
+        raise FilesystemIdentityError("NTFS requires a 128-bit file identifier.")
+    file_reference = int.from_bytes(raw_file_id, "little")
+    # MS-FSA defines NTFS FileId128 as a 48-bit MFT index, a 16-bit
+    # sequence number, and 64 reserved high bits that must be zero.
+    if file_reference == 0 or file_reference >> 64:
+        raise FilesystemIdentityError("NTFS returned an invalid 128-bit file reference.")
+    mft_index = file_reference & ((1 << 48) - 1)
+    generation = file_reference & ((1 << 64) - 1)
+    return f"{mft_index:012x}", f"{generation:016x}"
 
 
 def validate_component(name: str) -> str:
@@ -485,7 +510,7 @@ def _win_identity(handle: int) -> FileIdentity:
         wt.HANDLE(handle), 18, ctypes.byref(file_id), ctypes.sizeof(file_id)
     ):
         raise _win_last_error("GetFileInformationByHandleEx(FileIdInfo)")
-    generation = (int(info.creation.high) << 32) | int(info.creation.low)
+    ntfs_file_id, generation = _ntfs_file_identity_parts(bytes(file_id.file_id))
     size = (int(info.size_high) << 32) | int(info.size_low)
     change = (int(info.write.high) << 32) | int(info.write.low)
     kind = "directory" if info.attributes & 0x10 else "file"
@@ -497,7 +522,7 @@ def _win_identity(handle: int) -> FileIdentity:
             raise FilesystemIntegrityError("Named alternate data streams are unsupported.")
     return FileIdentity(
         platform="windows", volume_id=f"{int(file_id.volume_serial):016x}",
-        file_id=bytes(file_id.file_id).hex(), generation=f"{generation:016x}",
+        file_id=ntfs_file_id, generation=generation,
         kind=kind, size=size, change_time_ns=change,
     )
 

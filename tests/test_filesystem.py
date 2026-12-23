@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from filesystem import (
+    FileIdentity,
     FilesystemConflict,
     FilesystemIdentityError,
     FilesystemIntegrityError,
@@ -25,6 +26,44 @@ class FilesystemTests(unittest.TestCase):
 
     def tearDown(self):
         self.root.close()
+
+    def test_windows_legacy_identity_migrates_to_ntfs_file_reference(self):
+        mft_index = 0x123456789ABC
+        sequence = 0xBEEF
+        original_reference = (sequence << 48) | mft_index
+        legacy = {
+            "platform": "windows",
+            "volume_id": "0000000000000001",
+            "file_id": original_reference.to_bytes(16, "little").hex(),
+            "generation": "01b4d6e8f0123456",
+            "kind": "file",
+            "size": 9,
+            "change_time_ns": 0,
+        }
+
+        original = FileIdentity.from_dict(legacy)
+        same_file_different_legacy_timestamp = FileIdentity.from_dict({
+            **legacy, "generation": "01b4d6e8f0654321",
+        })
+        self.assertTrue(original.same_object(same_file_different_legacy_timestamp))
+        self.assertEqual(original.file_id, f"{mft_index:012x}")
+        self.assertEqual(original.generation, f"{original_reference:016x}")
+
+        reused_mft_reference = ((sequence + 1) << 48) | mft_index
+        reused_mft_entry = FileIdentity.from_dict({
+            **legacy,
+            "file_id": reused_mft_reference.to_bytes(16, "little").hex(),
+        })
+        self.assertFalse(original.same_object(reused_mft_entry))
+        self.assertNotEqual(original.generation, reused_mft_entry.generation)
+
+        different_mft_reference = (sequence << 48) | (mft_index + 1)
+        different_mft_entry = FileIdentity.from_dict({
+            **legacy,
+            "file_id": different_mft_reference.to_bytes(16, "little").hex(),
+        })
+        self.assertFalse(original.same_object(different_mft_entry))
+        self.assertNotEqual(original.generation, different_mft_entry.generation)
 
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
