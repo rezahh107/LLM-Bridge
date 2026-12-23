@@ -206,6 +206,301 @@ class CandidateSnapshot:
         )
 
 
+
+
+def _validate_patch_bundle_data(
+    data: dict[str, object],
+    *,
+    verify_bundle: bool = False,
+) -> None:
+    required = {
+        "bundle_path", "bundle_parent_path", "bundle_parent_identity",
+        "bundle_identity", "bundle_sha256", "source_repository_identity",
+        "source_commit_oid", "source_tree_oid", "object_format",
+        "object_closure_verified",
+    }
+    missing = sorted(required - set(data))
+    if missing:
+        raise CandidateRegistryError(
+            "BUNDLE_PERSISTED is missing mandatory evidence: " + ", ".join(missing)
+        )
+    if data["object_closure_verified"] is not True:
+        raise CandidateRegistryError("BUNDLE_PERSISTED requires independently verified object closure.")
+    digest = data["bundle_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise CandidateRegistryError("Bundle SHA-256 must be a full lowercase digest.")
+    source = data["source_repository_identity"]
+    if not isinstance(source, dict):
+        raise CandidateRegistryError("Source Repository Identity must be an object.")
+    for key in ("repository_id", "git_common_dir"):
+        if not isinstance(source.get(key), str) or not source[key]:
+            raise CandidateRegistryError(f"Source Repository Identity requires {key}.")
+    if not os.path.isabs(source["git_common_dir"]):
+        raise CandidateRegistryError("Source Git common directory must be absolute.")
+    object_format = data["object_format"]
+    oid_length = 40 if object_format == "sha1" else 64 if object_format == "sha256" else None
+    if oid_length is None:
+        raise CandidateRegistryError("Unsupported Patch Candidate object format.")
+    for key in ("source_commit_oid", "source_tree_oid"):
+        value = data[key]
+        if not isinstance(value, str) or len(value) != oid_length or not _OID.fullmatch(value):
+            raise CandidateRegistryError(f"{key} does not match the declared object format.")
+    bundle_path = data["bundle_path"]
+    parent_path = data["bundle_parent_path"]
+    if (not isinstance(bundle_path, str) or not os.path.isabs(bundle_path)
+            or os.path.normpath(bundle_path) != bundle_path):
+        raise CandidateRegistryError("Bundle path must be absolute and normalized.")
+    if (not isinstance(parent_path, str) or not os.path.isabs(parent_path)
+            or os.path.normpath(parent_path) != parent_path
+            or os.path.dirname(bundle_path) != parent_path):
+        raise CandidateRegistryError("Bundle must reside directly inside its recorded parent directory.")
+    try:
+        parent_identity = FileIdentity.from_dict(data["bundle_parent_identity"])
+        bundle_identity = FileIdentity.from_dict(data["bundle_identity"])
+    except (FilesystemError, TypeError) as error:
+        raise CandidateRegistryError("Bundle and parent filesystem identities are malformed.") from error
+    if parent_identity.kind != "directory" or bundle_identity.kind != "file":
+        raise CandidateRegistryError("Bundle parent must be a directory and Bundle must be a regular file.")
+    if parent_identity.volume_id != bundle_identity.volume_id:
+        raise CandidateRegistryError("Bundle and its parent must be on the same volume.")
+    if verify_bundle:
+        try:
+            with SafeDirectory.open(parent_path) as parent:
+                if not _identity_dict_matches(data["bundle_parent_identity"], parent.identity):
+                    raise CandidateRegistryError("Bundle parent identity changed before registration.")
+                with parent.open_file(os.path.basename(bundle_path)) as bundle:
+                    if not _identity_dict_matches(data["bundle_identity"], bundle.identity):
+                        raise CandidateRegistryError("Persisted Bundle identity changed.")
+                    if bundle.sha256() != digest:
+                        raise CandidateRegistryError("Persisted Bundle digest does not match its bytes.")
+        except (FilesystemError, OSError) as error:
+            raise CandidateRegistryError(
+                "Persisted Bundle cannot be verified through its recorded parent handle."
+            ) from error
+
+
+def _validate_patch_candidate_directory(
+    data: dict[str, object],
+    *,
+    verify_paths: bool,
+    candidate_id: str,
+) -> None:
+    path = data.get("candidate_path")
+    parent_path = data.get("candidate_parent_path")
+    if (not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path
+            or not isinstance(parent_path, str) or not os.path.isabs(parent_path)
+            or os.path.normpath(parent_path) != parent_path or os.path.dirname(path) != parent_path):
+        raise CandidateRegistryError("Patch Candidate path evidence is missing or non-canonical.")
+    if os.path.basename(path) != candidate_id:
+        raise CandidateRegistryError("Patch Candidate directory name must match Candidate ID.")
+    parent_evidence = data.get("candidate_parent_directory_identity")
+    try:
+        parent_identity = FileIdentity.from_dict(parent_evidence)
+    except (FilesystemError, TypeError) as error:
+        raise CandidateRegistryError("Patch Candidate parent identity is malformed.") from error
+    if parent_identity.kind != "directory":
+        raise CandidateRegistryError("Patch Candidate parent must be a directory.")
+    candidate_evidence = data.get("candidate_directory_identity")
+    if candidate_evidence is None:
+        if verify_paths:
+            try:
+                with SafeDirectory.open(parent_path) as parent:
+                    if not _identity_dict_matches(parent_evidence, parent.identity):
+                        raise CandidateRegistryError("Patch Candidate parent directory identity changed.")
+                    if os.path.basename(path) not in parent.list_names():
+                        raise CandidateRegistryError("Patch Candidate directory was not allocated.")
+            except (FilesystemError, OSError) as error:
+                raise CandidateRegistryError("Patch Candidate parent cannot be verified.") from error
+        return
+    try:
+        candidate_identity = FileIdentity.from_dict(candidate_evidence)
+    except (FilesystemError, TypeError) as error:
+        raise CandidateRegistryError("Patch Candidate directory identity is malformed.") from error
+    if (candidate_identity.kind != "directory"
+            or candidate_identity.volume_id != parent_identity.volume_id):
+        raise CandidateRegistryError("Patch Candidate directory must be on its recorded parent volume.")
+    if verify_paths:
+        try:
+            with SafeDirectory.open(parent_path) as parent:
+                if not _identity_dict_matches(parent_evidence, parent.identity):
+                    raise CandidateRegistryError("Patch Candidate parent directory identity changed.")
+                with parent.open_directory(os.path.basename(path)) as candidate:
+                    if not candidate.identity.same_object(candidate_identity):
+                        raise CandidateRegistryError("Patch Candidate directory identity changed.")
+        except (FilesystemError, OSError) as error:
+            raise CandidateRegistryError("Patch Candidate directory cannot be reopened safely.") from error
+
+
+def _validate_patch_transition(
+    previous,
+    target,
+    event: str,
+    data: dict[str, object],
+    *,
+    candidate_id: str,
+    verify_paths: bool = False,
+) -> None:
+    def require_true(key: str) -> None:
+        if data.get(key) is not True:
+            raise CandidateRegistryError(f"{target.value} requires {key}=true.")
+
+    def require_text(key: str) -> str:
+        value = data.get(key)
+        if not isinstance(value, str) or not value:
+            raise CandidateRegistryError(f"{target.value} requires non-empty {key}.")
+        return value
+
+    def require_digest(key: str) -> str:
+        value = require_text(key)
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise CandidateRegistryError(f"{key} must be a full lowercase SHA-256 digest.")
+        return value
+
+    def require_identity(key: str, kind: str):
+        try:
+            identity = FileIdentity.from_dict(data[key])
+        except (KeyError, FilesystemError, TypeError) as error:
+            raise CandidateRegistryError(f"{target.value} requires valid {key}.") from error
+        if identity.kind != kind:
+            raise CandidateRegistryError(f"{key} must identify a {kind}.")
+        return identity
+
+    if target is PatchCandidateState.BUNDLE_PERSISTED:
+        _validate_patch_bundle_data(data, verify_bundle=verify_paths)
+    elif target is PatchCandidateState.ALLOCATING:
+        require_true("allocation_intent_durable")
+        require_true("candidate_slot_absent")
+        path = require_text("candidate_path")
+        parent_path = require_text("candidate_parent_path")
+        if not os.path.isabs(path) or os.path.normpath(path) != path:
+            raise CandidateRegistryError("Candidate path must be absolute and normalized.")
+        if not os.path.isabs(parent_path) or os.path.normpath(parent_path) != parent_path:
+            raise CandidateRegistryError("Candidate parent path must be absolute and normalized.")
+        if os.path.dirname(path) != parent_path or os.path.basename(path) != candidate_id:
+            raise CandidateRegistryError("Candidate path must be a direct child of its recorded parent and use its ID.")
+        require_identity("candidate_parent_directory_identity", "directory")
+        if verify_paths:
+            try:
+                with SafeDirectory.open(parent_path) as parent:
+                    if not _identity_dict_matches(data["candidate_parent_directory_identity"], parent.identity):
+                        raise CandidateRegistryError("Candidate parent directory identity changed.")
+                    if os.path.basename(path) in parent.list_names():
+                        raise CandidateRegistryError("Candidate allocation slot already exists; preserve and review.")
+            except (FilesystemError, OSError) as error:
+                raise CandidateRegistryError("Candidate parent cannot be verified by its pinned handle.") from error
+    elif target is PatchCandidateState.CLONING:
+        require_true("clone_intent_durable")
+        _validate_patch_candidate_directory(data, verify_paths=verify_paths, candidate_id=candidate_id)
+        require_identity("candidate_directory_identity", "directory")
+    elif target is PatchCandidateState.CLONED_UNVERIFIED:
+        require_true("repository_import_completed")
+        require_true("common_directory_is_independent")
+        require_true("object_database_is_independent")
+        require_true("no_object_alternates")
+        require_true("no_shared_worktree_registration")
+        _validate_patch_candidate_directory(data, verify_paths=verify_paths, candidate_id=candidate_id)
+        require_identity("git_directory_identity", "directory")
+        require_identity("common_directory_identity", "directory")
+        require_identity("object_database_identity", "directory")
+        require_identity("index_identity", "file")
+    elif target is PatchCandidateState.BASELINE_VERIFIED:
+        require_true("baseline_verified")
+        require_true("object_closure_verified")
+        require_true("git_metadata_independence_verified")
+        require_true("alternates_absent")
+        require_true("shared_common_directory_absent")
+        if require_text("baseline_commit_oid") != data.get("source_commit_oid"):
+            raise CandidateRegistryError("Baseline Commit must equal the persisted Source Commit.")
+        if require_text("baseline_tree_oid") != data.get("source_tree_oid"):
+            raise CandidateRegistryError("Baseline Tree must equal the persisted Source Tree.")
+        require_digest("baseline_metadata_sha256")
+        require_digest("baseline_object_closure_sha256")
+    elif target is PatchCandidateState.BRANCH_READY:
+        require_true("branch_created")
+        require_true("tracking_branch_absent")
+        require_true("upstream_absent")
+        if require_text("candidate_branch") != f"bridge/patch-candidate/{candidate_id}":
+            raise CandidateRegistryError("Patch Candidate branch must match its exact Candidate ID.")
+        if require_text("head_oid") != data.get("source_commit_oid"):
+            raise CandidateRegistryError("Patch Candidate HEAD must equal the pinned Source Commit.")
+        remote = data.get("canonical_remote")
+        if remote is not None:
+            from urllib.parse import urlsplit
+            if not isinstance(remote, str):
+                raise CandidateRegistryError("Canonical remote must be a credential-free network URL.")
+            parsed = urlsplit(remote)
+            if (parsed.scheme not in {"https", "ssh"} or not parsed.hostname
+                    or parsed.username or parsed.password or parsed.query or parsed.fragment):
+                raise CandidateRegistryError("Patch Candidate remote contains an unsupported or credential-bearing destination.")
+    elif target is PatchCandidateState.TRANSFORMING:
+        require_true("transform_intent_durable")
+    elif target is PatchCandidateState.TRANSFORMED:
+        require_true("transform_completed")
+        require_text("expected_tree_oid")
+        require_digest("expected_worktree_manifest_sha256")
+        require_digest("patch_manifest_sha256")
+    elif target is PatchCandidateState.VERIFYING:
+        require_true("marker_durable")
+        if require_text("marker_relative_path") != ".git/bridge-meta/patch-candidate/handoff-marker.v1.json":
+            raise CandidateRegistryError("Patch Candidate Handoff Marker path is not canonical.")
+        require_identity("marker_identity", "file")
+        require_digest("marker_sha256")
+    elif target is PatchCandidateState.READY_STAGED:
+        require_true("expected_tree_verified")
+        require_true("working_tree_bytes_verified")
+        require_true("metadata_inventory_verified")
+        require_true("configuration_verified")
+        require_digest("verification_attestation_sha256")
+        require_digest("working_tree_manifest_sha256")
+        require_digest("metadata_inventory_sha256")
+    elif target is PatchCandidateState.HANDOFF_PENDING:
+        require_true("handoff_intent_durable")
+        require_true("same_volume_activation")
+        require_text("handoff_token")
+        if not os.path.isabs(require_text("staging_path")) or not os.path.isabs(require_text("ready_path")):
+            raise CandidateRegistryError("Staging and Ready paths must be absolute.")
+        staging_identity = require_identity("staging_directory_identity", "directory")
+        ready_parent = require_identity("ready_parent_directory_identity", "directory")
+        if staging_identity.volume_id != ready_parent.volume_id:
+            raise CandidateRegistryError("Staging and Ready parent must be on the same volume.")
+    elif target is PatchCandidateState.OWNER_OWNED:
+        require_true("activation_rename_succeeded")
+        if event != "ACTIVATION_RENAME_SUCCEEDED":
+            raise CandidateRegistryError("Patch ownership transfers only on the confirmed successful no-replace rename event.")
+        ready_path = require_text("ready_path")
+        if not os.path.isabs(ready_path) or os.path.normpath(ready_path) != ready_path:
+            raise CandidateRegistryError("Ready path must be absolute and normalized.")
+        ready_identity = require_identity("ready_directory_identity", "directory")
+        staging_identity = require_identity("staging_directory_identity", "directory")
+        if not ready_identity.same_object(staging_identity):
+            raise CandidateRegistryError("Ready Directory Identity must equal the pre-activation Staging Identity.")
+        if verify_paths:
+            try:
+                with SafeDirectory.open(os.path.dirname(ready_path)) as parent:
+                    if not _identity_dict_matches(data["ready_parent_directory_identity"], parent.identity):
+                        raise CandidateRegistryError("Ready parent directory identity changed during activation.")
+                    with parent.open_directory(os.path.basename(ready_path)) as ready_dir:
+                        if not ready_dir.identity.same_object(ready_identity):
+                            raise CandidateRegistryError("Activated Ready directory identity does not match staging.")
+            except (FilesystemError, OSError) as error:
+                raise CandidateRegistryError("Successful Patch Candidate activation cannot be verified by handles.") from error
+    elif target is PatchCandidateState.OWNER_ACTIVE:
+        require_true("positive_owner_activity")
+        if event != "OWNER_ACTIVITY_CONFIRMED":
+            raise CandidateRegistryError("OWNER_ACTIVE requires positive evidence of Owner activity.")
+    elif target is PatchCandidateState.OWNER_REMOVED:
+        require_true("receipt_registered")
+        require_true("managed_ready_path_absent")
+        if event != "OWNER_REMOVED_CONFIRMED":
+            raise CandidateRegistryError("OWNER_REMOVED requires a verified receipt and absent managed path.")
+    elif target is PatchCandidateState.HANDOFF_UNKNOWN:
+        require_text("reason")
+    elif target is PatchCandidateState.QUARANTINED:
+        require_text("reason")
+    if previous is PatchCandidateState.OWNER_OWNED and target is previous:
+        require_true("review_required")
+        require_text("review_reason")
+
 def _reject_duplicate_pairs(pairs):
     result = {}
     for key, value in pairs:
