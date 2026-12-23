@@ -63,6 +63,33 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertIn("PATH", provenance)
 
+    def test_runtime_uses_private_home_xdg_temp_and_executable_only_path(self):
+        source = dict(os.environ, HOME=str(self.root / "host-home"),
+                      USERPROFILE=str(self.root / "host-profile"),
+                      XDG_CONFIG_HOME=str(self.root / "host-xdg"),
+                      PATH=os.environ.get("PATH", "") + os.pathsep + str(self.root / "untrusted-bin"))
+        runtime = self.runtime(source)
+        self.addCleanup(runtime.close)
+        env, _ = runtime._build_environment(PROFILES["read-only"], RepositoryEnvironment())
+        self.assertEqual(Path(env["HOME"]), runtime._runtime_home)
+        self.assertEqual(Path(env["XDG_CONFIG_HOME"]), runtime._runtime_xdg)
+        self.assertEqual(Path(env["TMPDIR"]), runtime._runtime_tmp)
+        self.assertNotIn(str(self.root / "host-home"), env["HOME"])
+        self.assertNotIn(str(self.root / "host-xdg"), env["XDG_CONFIG_HOME"])
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(Path(GIT).resolve().parent))
+        self.assertNotIn(str(self.root / "untrusted-bin"), env["PATH"])
+
+    def test_sync_fetch_environment_keeps_existing_home_path_and_ssh_selection(self):
+        source = dict(os.environ, HOME=str(self.root / "sync-home"),
+                      PATH=os.environ.get("PATH", ""), GIT_SSH_COMMAND="ssh -F /owner/config")
+        runtime = self.runtime(source)
+        self.addCleanup(runtime.close)
+        env, _ = runtime._build_environment(PROFILES["sync-fetch"], RepositoryEnvironment())
+        self.assertEqual(env["HOME"], source["HOME"])
+        self.assertEqual(env["PATH"], source["PATH"])
+        self.assertEqual(env["GIT_SSH_COMMAND"], source["GIT_SSH_COMMAND"])
+        self.assertNotIn("XDG_CONFIG_HOME", env)
+
     def test_environment_policy_cannot_admit_routing_or_config_vars(self):
         with self.assertRaises(ValueError):
             EnvironmentPolicy(base_allowlist=("PATH", "GIT_DIR"))
