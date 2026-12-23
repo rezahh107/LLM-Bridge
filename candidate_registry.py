@@ -1304,44 +1304,57 @@ class CandidateRegistry:
     ) -> CandidateSnapshot:
         self._ensure_open()
         try:
-            target = CandidateState(target_state)
-        except ValueError as error:
-            raise InvalidTransition("Unknown target Candidate state.") from error
+            target = _state_from_value(self.lifecycle, target_state)
+        except (ValueError, RegistryCorrupt, TypeError) as error:
+            raise InvalidTransition("Unknown target state for this Candidate lifecycle.") from error
         payload = {} if data is None else data
+        if not isinstance(payload, dict):
+            raise CandidateRegistryError("Transition data must be a JSON object.")
         with self._writer_guard():
             records = self._read_records()
             latest = records[-1]
             self._verify_live_candidate_path(latest)
             if expected_sequence is not None and latest.sequence != expected_sequence:
                 raise RegistryConflict("Candidate registry sequence changed before transition.")
-            if expected_state is not None and latest.state is not CandidateState(expected_state):
-                raise RegistryConflict("Candidate state changed before transition.")
-            if not _transition_allowed(latest.state, target):
-                raise InvalidTransition(
-                    f"Transition {latest.state.value} -> {target.value} is not permitted."
-                )
-            if target is CandidateState.OWNER_OWNED and event != "OWNER_OPENED_CANDIDATE":
-                raise InvalidTransition(
-                    "OWNER_OWNED must be durably recorded by the explicit Open Candidate action."
-                )
-            cleanup = latest.cleanup_prohibited or target is CandidateState.REGISTERING
-            if latest.cleanup_prohibited and not cleanup:
-                raise RegistryCorrupt("cleanup_prohibited cannot be cleared.")
-            if target is CandidateState.CREATION_FAILED:
-                if not isinstance(payload, dict) or payload.get("git_mutation_possible") is not False:
-                    raise InvalidTransition(
-                        "CREATION_FAILED is permitted only with explicit evidence that Git mutation was impossible."
-                    )
-            if target is CandidateState.REGISTERING:
-                _validate_registering_data(
-                    payload, candidate_id=self.candidate_id, verify_paths=True
-                )
-                cleanup = True
+            if expected_state is not None:
+                try:
+                    expected = _state_from_value(self.lifecycle, expected_state)
+                except (ValueError, RegistryCorrupt, TypeError) as error:
+                    raise RegistryConflict("Expected state belongs to another lifecycle namespace.") from error
+                if latest.state is not expected:
+                    raise RegistryConflict("Candidate state changed before transition.")
             # Preserve all previously established ownership and path evidence.
             # Event payloads may add/update facts, but later state changes must not
             # erase the durable identity anchors required for recovery.
             durable_data = dict(latest.data)
             durable_data.update(payload)
+            if not _transition_allowed(
+                self.lifecycle, latest.state, target, event=event, data=durable_data
+            ):
+                raise InvalidTransition(
+                    f"Transition {latest.state.value} -> {target.value} is not permitted."
+                )
+            if self.lifecycle == "mission":
+                if target is CandidateState.OWNER_OWNED and event != "OWNER_OPENED_CANDIDATE":
+                    raise InvalidTransition(
+                        "Mission OWNER_OWNED must be recorded by the explicit Open Candidate action."
+                    )
+                if target is CandidateState.CREATION_FAILED and durable_data.get("git_mutation_possible") is not False:
+                    raise InvalidTransition(
+                        "CREATION_FAILED is permitted only when Git mutation was impossible."
+                    )
+                if target is CandidateState.REGISTERING:
+                    _validate_registering_data(
+                        durable_data, candidate_id=self.candidate_id, verify_paths=True
+                    )
+            else:
+                _validate_patch_transition(
+                    latest.state, target, event, durable_data,
+                    candidate_id=self.candidate_id, verify_paths=True,
+                )
+            cleanup = latest.cleanup_prohibited or _cleanup_required(self.lifecycle, target)
+            if latest.cleanup_prohibited and not cleanup:
+                raise RegistryCorrupt("cleanup_prohibited cannot be cleared.")
             new_snapshot = self._append_record(
                 sequence=latest.sequence + 1,
                 previous_sha256=latest.record_sha256,
@@ -1364,13 +1377,20 @@ class CandidateRegistry:
             return verified[-1]
 
     def assert_git_mutation_allowed(self) -> CandidateSnapshot:
-        """Return only after a durable REGISTERING boundary has been read back."""
+        """Return only after this lifecycle's durable Git-mutation boundary is verified."""
         snapshot = self.current()
         if not snapshot.git_mutation_permitted:
-            raise InvalidTransition(
-                "Git mutation is forbidden before durable REGISTERING with cleanup_prohibited=true."
-            )
+            if self.lifecycle == "mission":
+                message = "Mission Git mutation is forbidden before durable REGISTERING."
+            else:
+                message = "Patch Candidate Git mutation is forbidden outside its approved active states."
+            raise InvalidTransition(message)
         return snapshot
+
+    def assert_patch_git_mutation_allowed(self) -> CandidateSnapshot:
+        if self.lifecycle != "patch":
+            raise InvalidTransition("This operation requires a Patch Candidate registry.")
+        return self.assert_git_mutation_allowed()
 
     def recover(self) -> CandidateSnapshot:
         """Reconstruct the latest state without modifying or cleaning any artifact."""
