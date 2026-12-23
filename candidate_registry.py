@@ -1,0 +1,766 @@
+"""Durable append-only Mission Candidate state registry.
+
+The registry never deletes or rewrites a record.  It persists the pre-registration
+states separately from the durable REGISTERING boundary and makes cleanup
+prohibition monotonic.  Any incomplete, conflicting, or unprovable journal is
+preserved and reported as recovery-required.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+import hashlib
+import json
+import os
+import re
+import sys
+from typing import Iterator
+from uuid import uuid4
+
+from filesystem import (
+    FileIdentity,
+    FilesystemConflict,
+    FilesystemError,
+    FilesystemIdentityError,
+    FilesystemIntegrityError,
+    SafeDirectory,
+    atomic_write_no_replace,
+    sha256_bytes,
+)
+
+
+SCHEMA_VERSION = 1
+MAX_RECORD_BYTES = 1024 * 1024
+ZERO_SHA256 = "0" * 64
+LOCK_CONTENT = b"LLM-BRIDGE-CANDIDATE-REGISTRY-LOCK-v1\n"
+_CANDIDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_RECORD_NAME = re.compile(r"record-(\d{20})\.json\Z")
+
+
+class CandidateRegistryError(RuntimeError):
+    """Base class for registry failures."""
+
+
+class RegistryConflict(CandidateRegistryError):
+    """The requested state transition or sequence lost a concurrent race."""
+
+
+class InvalidTransition(CandidateRegistryError):
+    """The requested state edge is not in the approved state machine."""
+
+
+class RegistryCorrupt(CandidateRegistryError):
+    """Journal content, identity, sequence, or hash-chain is inconsistent."""
+
+
+class RegistryRecoveryRequired(CandidateRegistryError):
+    """Incomplete or ambiguous artifacts exist; automatic recovery is prohibited."""
+
+
+class RegistryBusy(CandidateRegistryError):
+    """Another registry writer currently holds the cooperative writer lock."""
+
+
+class CandidateState(str, Enum):
+    REQUESTED = "REQUESTED"
+    CREATING = "CREATING"
+    CREATION_FAILED = "CREATION_FAILED"
+    REGISTERING = "REGISTERING"
+    REGISTERED = "REGISTERED"
+    APPLYING = "APPLYING"
+    READY_FOR_OWNER_REVIEW = "READY_FOR_OWNER_REVIEW"
+    OWNER_OWNED = "OWNER_OWNED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    CLEANUP_PENDING = "CLEANUP_PENDING"
+
+
+_TRANSITIONS = {
+    CandidateState.REQUESTED: {
+        CandidateState.CREATING, CandidateState.CREATION_FAILED,
+    },
+    CandidateState.CREATING: {
+        CandidateState.REGISTERING, CandidateState.CREATION_FAILED,
+    },
+    CandidateState.REGISTERING: {
+        CandidateState.REGISTERED, CandidateState.REVIEW_REQUIRED,
+        CandidateState.CLEANUP_PENDING,
+    },
+    CandidateState.REGISTERED: {
+        CandidateState.APPLYING, CandidateState.REVIEW_REQUIRED,
+        CandidateState.CLEANUP_PENDING,
+    },
+    CandidateState.APPLYING: {
+        CandidateState.READY_FOR_OWNER_REVIEW, CandidateState.REVIEW_REQUIRED,
+        CandidateState.CLEANUP_PENDING,
+    },
+    CandidateState.READY_FOR_OWNER_REVIEW: {
+        CandidateState.OWNER_OWNED, CandidateState.REVIEW_REQUIRED,
+        CandidateState.CLEANUP_PENDING,
+    },
+    CandidateState.CREATION_FAILED: set(),
+    CandidateState.OWNER_OWNED: set(),
+    CandidateState.REVIEW_REQUIRED: set(),
+    CandidateState.CLEANUP_PENDING: set(),
+}
+
+_REGISTERING_FIELDS = {
+    "source_repository_identity",
+    "source_commit_oid",
+    "source_tree_oid",
+    "candidate_branch",
+    "candidate_path",
+    "candidate_path_identity",
+    "parent_directory_identity",
+    "expected_worktree_identity",
+    "git_metadata_snapshot",
+    "worktree_registration_snapshot",
+    "expected_postconditions",
+    "branch_reference_absent",
+    "worktree_registration_absent",
+    "candidate_path_available",
+}
+
+
+@dataclass(frozen=True)
+class CandidateSnapshot:
+    candidate_id: str
+    generation_id: str
+    sequence: int
+    state: CandidateState
+    cleanup_prohibited: bool
+    record_sha256: str
+    record_identity: FileIdentity
+    data: dict[str, object]
+    timestamp_utc: str
+
+    @property
+    def git_mutation_permitted(self) -> bool:
+        return self.state in {
+            CandidateState.REGISTERING,
+            CandidateState.REGISTERED,
+            CandidateState.APPLYING,
+            CandidateState.READY_FOR_OWNER_REVIEW,
+        } and self.cleanup_prohibited
+
+
+def _reject_duplicate_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RegistryCorrupt(f"Duplicate JSON key {key!r}.")
+        result[key] = value
+    return result
+
+
+def _canonical_json(value: object) -> bytes:
+    try:
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as error:
+        raise CandidateRegistryError("Registry values must be finite canonical JSON.") from error
+
+
+def _stable_identity(identity: FileIdentity) -> dict[str, str]:
+    return {
+        "platform": identity.platform,
+        "volume_id": identity.volume_id,
+        "file_id": identity.file_id,
+        "generation": identity.generation,
+        "kind": identity.kind,
+    }
+
+
+def _file_identity_matches(value: object, actual: FileIdentity) -> bool:
+    try:
+        expected = FileIdentity.from_dict({
+            **value,
+            "size": actual.size,
+            "change_time_ns": actual.change_time_ns,
+        })
+    except (TypeError, FilesystemError, KeyError) as error:
+        raise RegistryCorrupt("Malformed identity evidence in journal.") from error
+    return expected.same_object(actual)
+
+
+def _validate_candidate_id(candidate_id: str) -> str:
+    if not isinstance(candidate_id, str) or not _CANDIDATE_ID.fullmatch(candidate_id):
+        raise CandidateRegistryError("Candidate ID must be a safe single path component.")
+    return candidate_id
+
+
+def _validate_registering_data(data: dict[str, object]) -> None:
+    missing = sorted(_REGISTERING_FIELDS - set(data))
+    if missing:
+        raise CandidateRegistryError(
+            "REGISTERING intent is missing mandatory evidence: " + ", ".join(missing)
+        )
+    for key in ("branch_reference_absent", "worktree_registration_absent", "candidate_path_available"):
+        if data.get(key) is not True:
+            raise CandidateRegistryError(f"REGISTERING requires {key}=true.")
+    for key in ("source_repository_identity", "git_metadata_snapshot",
+                "worktree_registration_snapshot", "expected_postconditions"):
+        if not isinstance(data.get(key), dict) or not data[key]:
+            raise CandidateRegistryError(f"REGISTERING requires a non-empty {key} object.")
+    for key in ("candidate_path_identity", "parent_directory_identity", "expected_worktree_identity"):
+        value = data.get(key)
+        if not isinstance(value, dict):
+            raise CandidateRegistryError(f"REGISTERING requires {key} identity.")
+        try:
+            identity = FileIdentity.from_dict(value)
+        except FilesystemError as error:
+            raise CandidateRegistryError(f"Invalid {key}.") from error
+        if identity.kind != "directory":
+            raise CandidateRegistryError(f"{key} must identify a directory.")
+    for key in ("source_commit_oid", "source_tree_oid"):
+        if not isinstance(data.get(key), str) or not _OID.fullmatch(data[key]):
+            raise CandidateRegistryError(f"REGISTERING requires a full lowercase {key}.")
+    branch = data.get("candidate_branch")
+    if (not isinstance(branch, str)
+            or not re.fullmatch(r"bridge/mission-candidate/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", branch)):
+        raise CandidateRegistryError("Invalid Mission Candidate branch name.")
+    path = data.get("candidate_path")
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        raise CandidateRegistryError("REGISTERING requires an absolute candidate_path.")
+
+
+def _transition_allowed(previous: CandidateState, target: CandidateState) -> bool:
+    return target in _TRANSITIONS[previous]
+
+
+class CandidateRegistry:
+    """An append-only registry backed by a pinned directory and a cooperative lock."""
+
+    def __init__(
+        self,
+        store: SafeDirectory,
+        directory: SafeDirectory,
+        candidate_id: str,
+        generation_id: str,
+        store_identity: FileIdentity,
+        directory_identity: FileIdentity,
+        lock_identity: FileIdentity,
+    ):
+        self.store = store
+        self.directory = directory
+        self.candidate_id = candidate_id
+        self.generation_id = generation_id
+        self.store_identity = store_identity
+        self.directory_identity = directory_identity
+        self.lock_identity = lock_identity
+        self._closed = False
+
+    @classmethod
+    def create(
+        cls,
+        store_path: str | os.PathLike[str],
+        candidate_id: str,
+        *,
+        request: dict[str, object] | None = None,
+        fault_hook=None,
+    ) -> "CandidateRegistry":
+        candidate_id = _validate_candidate_id(candidate_id)
+        store = SafeDirectory.open(store_path)
+        try:
+            directory = store.create_directory_exclusive(candidate_id)
+        except BaseException:
+            store.close()
+            raise
+        generation_id = uuid4().hex
+        store_identity = store.identity
+        directory_identity = directory.identity
+        registry = None
+        try:
+            # Lock creation is itself create-only. A partially initialized registry
+            # is never removed automatically; subsequent open classifies it for review.
+            with directory.create_file_exclusive("writer.lock") as lock_file:
+                lock_file.write_all(LOCK_CONTENT)
+                lock_file.flush()
+                lock_identity = lock_file.identity
+            directory.flush()
+            registry = cls(
+                store, directory, candidate_id, generation_id,
+                store_identity, directory_identity, lock_identity,
+            )
+            with registry._writer_guard():
+                registry._append_record(
+                    sequence=0,
+                    previous_sha256=ZERO_SHA256,
+                    previous_state=None,
+                    target_state=CandidateState.REQUESTED,
+                    cleanup_prohibited=False,
+                    event="REQUESTED",
+                    data=request or {},
+                    fault_hook=fault_hook,
+                )
+                loaded = registry._read_records()
+                if len(loaded) != 1 or loaded[0].state is not CandidateState.REQUESTED:
+                    raise RegistryCorrupt("Initial REQUESTED record failed durable read-back.")
+            return registry
+        except BaseException:
+            # Do not delete a partial directory, lock, record, or temporary artifact.
+            if registry is None:
+                directory.close()
+                store.close()
+            raise
+
+    @classmethod
+    def open(
+        cls,
+        store_path: str | os.PathLike[str],
+        candidate_id: str,
+    ) -> "CandidateRegistry":
+        candidate_id = _validate_candidate_id(candidate_id)
+        store = SafeDirectory.open(store_path)
+        try:
+            directory = store.open_directory(candidate_id)
+        except BaseException:
+            store.close()
+            raise
+        registry = None
+        try:
+            names = directory.list_names()
+            if any(name.startswith(".pending-") for name in names):
+                raise RegistryRecoveryRequired(
+                    "Incomplete publication artifacts exist; preserve them for manual recovery."
+                )
+            first_name = "record-00000000000000000000.json"
+            if first_name not in names:
+                raise RegistryRecoveryRequired("Registry has no durable initial REQUESTED record.")
+            with directory.open_file(first_name) as first_file:
+                first_bytes = first_file.read_all(MAX_RECORD_BYTES)
+                first_actual_identity = first_file.identity
+            first = _decode_record(first_bytes)
+            if not _file_identity_matches(first.get("record_identity"), first_actual_identity):
+                raise RegistryCorrupt("Initial record File ID/generation does not match its journal evidence.")
+            if first.get("candidate_id") != candidate_id:
+                raise RegistryCorrupt("Registry directory and Candidate ID disagree.")
+            store_identity = store.identity
+            directory_identity = directory.identity
+            if not _identity_dict_matches(first.get("store_identity"), store_identity):
+                raise RegistryCorrupt("Bridge store directory identity changed.")
+            if not _identity_dict_matches(first.get("registry_directory_identity"), directory_identity):
+                raise RegistryCorrupt("Candidate registry directory identity changed.")
+            lock_identity = FileIdentity.from_dict({
+                **first["writer_lock_identity"],
+                "size": 0,
+                "change_time_ns": 0,
+            })
+            registry = cls(
+                store, directory, candidate_id, first["generation_id"],
+                store_identity, directory_identity, lock_identity,
+            )
+            registry._verify_lock_file()
+            registry._read_records()
+            return registry
+        except BaseException:
+            if registry is None:
+                directory.close()
+                store.close()
+            raise
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise CandidateRegistryError("Registry is closed.")
+
+    @contextmanager
+    def _writer_guard(self) -> Iterator[None]:
+        self._ensure_open()
+        lock = self.directory.open_file("writer.lock")
+        acquired = False
+        try:
+            if not lock.identity.same_object(self.lock_identity):
+                raise RegistryCorrupt("Writer lock file identity changed.")
+            if lock.read_all(max_bytes=256) != LOCK_CONTENT:
+                raise RegistryCorrupt("Writer lock file content is invalid.")
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                class _Overlapped(ctypes.Structure):
+                    _fields_ = [
+                        ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                        ("hEvent", wintypes.HANDLE),
+                    ]
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.LockFileEx.argtypes = [
+                    wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                    wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+                ]
+                kernel.LockFileEx.restype = wintypes.BOOL
+                overlapped = _Overlapped()
+                if not kernel.LockFileEx(
+                    wintypes.HANDLE(lock._handle), 0x3, 0, 1, 0, ctypes.byref(overlapped)
+                ):
+                    code = ctypes.get_last_error()
+                    if code in (33, 36):  # lock violation / sharing buffer exceeded
+                        raise RegistryBusy("Another Candidate registry writer holds the lock.")
+                    raise OSError(code, "LockFileEx failed.")
+                acquired = True
+                try:
+                    yield
+                finally:
+                    if acquired:
+                        kernel.UnlockFileEx(
+                            wintypes.HANDLE(lock._handle), 0, 1, 0, ctypes.byref(overlapped)
+                        )
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(lock._handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise RegistryBusy("Another Candidate registry writer holds the lock.") from error
+                acquired = True
+                try:
+                    yield
+                finally:
+                    if acquired:
+                        fcntl.flock(lock._handle, fcntl.LOCK_UN)
+        finally:
+            lock.close()
+
+    def _verify_lock_file(self) -> None:
+        with self.directory.open_file("writer.lock") as lock:
+            if not lock.identity.same_object(self.lock_identity):
+                raise RegistryCorrupt("Writer lock file identity changed.")
+            if lock.read_all(max_bytes=256) != LOCK_CONTENT:
+                raise RegistryCorrupt("Writer lock file content is invalid.")
+
+    def _append_record(
+        self,
+        *,
+        sequence: int,
+        previous_sha256: str,
+        previous_state: CandidateState | None,
+        target_state: CandidateState,
+        cleanup_prohibited: bool,
+        event: str,
+        data: dict[str, object],
+        fault_hook=None,
+    ) -> CandidateSnapshot:
+        self._ensure_open()
+        if not isinstance(data, dict):
+            raise CandidateRegistryError("Registry event data must be a JSON object.")
+        if not isinstance(event, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", event):
+            raise CandidateRegistryError("Registry event names must be uppercase identifiers.")
+        # Validate JSON now so no native filesystem artifact is created for invalid data.
+        _canonical_json(data)
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        file_name = f"record-{sequence:020d}.json"
+
+        def build(identity: FileIdentity) -> bytes:
+            body = {
+                "schema_version": SCHEMA_VERSION,
+                "candidate_id": self.candidate_id,
+                "generation_id": self.generation_id,
+                "sequence": sequence,
+                "previous_record_sha256": previous_sha256,
+                "previous_state": previous_state.value if previous_state else None,
+                "state": target_state.value,
+                "cleanup_prohibited": cleanup_prohibited,
+                "event": event,
+                "timestamp_utc": timestamp,
+                "store_identity": _stable_identity(self.store_identity),
+                "registry_directory_identity": _stable_identity(self.directory_identity),
+                "writer_lock_identity": _stable_identity(self.lock_identity),
+                "record_identity": _stable_identity(identity),
+                "data": data,
+            }
+            digest = sha256_bytes(_canonical_json(body))
+            return _canonical_json({**body, "record_sha256": digest})
+
+        try:
+            identity = atomic_write_no_replace(
+                self.directory, file_name, build, fault_hook=fault_hook
+            )
+        except FilesystemConflict as error:
+            raise RegistryConflict(f"Registry sequence {sequence} already exists.") from error
+        except FilesystemError as error:
+            raise RegistryRecoveryRequired(
+                "Registry publication failed; all partial artifacts are preserved."
+            ) from error
+        # Verify the durable record by reopening it through the pinned directory handle.
+        with self.directory.open_file(file_name) as published:
+            raw = published.read_all(MAX_RECORD_BYTES)
+            if not published.identity.same_object(identity):
+                raise RegistryCorrupt("Published journal file identity changed during read-back.")
+        record = _decode_record(raw)
+        if record.get("record_sha256") != _record_digest(record):
+            raise RegistryCorrupt("Published record hash failed read-back verification.")
+        snapshot = _snapshot_from_record(record, identity)
+        return snapshot
+
+    def _read_records(self) -> list[CandidateSnapshot]:
+        self._ensure_open()
+        self.store.assert_identity()
+        self.directory.assert_identity()
+        self._verify_lock_file()
+        names = self.directory.list_names()
+        pending = [name for name in names if name.startswith(".pending-")]
+        if pending:
+            raise RegistryRecoveryRequired(
+                "Incomplete journal publication exists; no automatic cleanup is permitted."
+            )
+        if "writer.lock" not in names:
+            raise RegistryCorrupt("The durable registry writer lock is missing.")
+        record_names = []
+        unknown = []
+        for name in names:
+            if name == "writer.lock":
+                continue
+            match = _RECORD_NAME.fullmatch(name)
+            if match:
+                record_names.append((int(match.group(1)), name))
+            else:
+                unknown.append(name)
+        if unknown:
+            raise RegistryRecoveryRequired(
+                "Unrecognized registry artifacts exist and will not be deleted: "
+                + ", ".join(sorted(unknown))
+            )
+        record_names.sort()
+        if not record_names or record_names[0][0] != 0:
+            raise RegistryRecoveryRequired("Initial journal record is missing.")
+        snapshots: list[CandidateSnapshot] = []
+        previous_sha = ZERO_SHA256
+        previous_state = None
+        for expected_sequence, (sequence, name) in enumerate(record_names):
+            if sequence != expected_sequence:
+                raise RegistryCorrupt("Journal sequence contains a gap or duplicate.")
+            with self.directory.open_file(name) as file:
+                before = file.identity
+                raw = file.read_all(MAX_RECORD_BYTES)
+                after = file.identity
+            if not before.same_object(after):
+                raise RegistryCorrupt("A journal record changed while being read.")
+            record = _decode_record(raw)
+            if not _file_identity_matches(record.get("record_identity"), after):
+                raise RegistryCorrupt("Journal File ID/generation does not match its record evidence.")
+            self._validate_record(
+                record, sequence=sequence, previous_sha=previous_sha,
+                previous_state=previous_state,
+            )
+            snapshot = _snapshot_from_record(record, after)
+            snapshots.append(snapshot)
+            previous_sha = snapshot.record_sha256
+            previous_state = snapshot.state
+        return snapshots
+
+    def _validate_record(
+        self,
+        record: dict[str, object],
+        *,
+        sequence: int,
+        previous_sha: str,
+        previous_state: CandidateState | None,
+    ) -> None:
+        required = {
+            "schema_version", "candidate_id", "generation_id", "sequence",
+            "previous_record_sha256", "previous_state", "state",
+            "cleanup_prohibited", "event", "timestamp_utc",
+            "store_identity", "registry_directory_identity", "writer_lock_identity",
+            "record_identity", "data", "record_sha256",
+        }
+        if set(record) != required:
+            raise RegistryCorrupt("Journal record schema keys are missing or unexpected.")
+        if record["schema_version"] != SCHEMA_VERSION:
+            raise RegistryCorrupt("Unsupported Candidate registry schema version.")
+        if record["candidate_id"] != self.candidate_id or record["generation_id"] != self.generation_id:
+            raise RegistryCorrupt("Candidate or generation identity changed within the journal.")
+        if type(record["sequence"]) is not int or record["sequence"] != sequence:
+            raise RegistryCorrupt("Journal sequence number mismatch.")
+        if record["previous_record_sha256"] != previous_sha:
+            raise RegistryCorrupt("Journal hash-chain link mismatch.")
+        expected_previous = previous_state.value if previous_state else None
+        if record["previous_state"] != expected_previous:
+            raise RegistryCorrupt("Journal previous-state link mismatch.")
+        try:
+            state = CandidateState(record["state"])
+        except (ValueError, TypeError) as error:
+            raise RegistryCorrupt("Unknown Candidate state.") from error
+        if type(record["cleanup_prohibited"]) is not bool:
+            raise RegistryCorrupt("cleanup_prohibited must be a JSON boolean.")
+        expected_cleanup = (
+            state in {
+                CandidateState.REGISTERING, CandidateState.REGISTERED,
+                CandidateState.APPLYING, CandidateState.READY_FOR_OWNER_REVIEW,
+                CandidateState.OWNER_OWNED, CandidateState.REVIEW_REQUIRED,
+                CandidateState.CLEANUP_PENDING,
+            }
+        )
+        if record["cleanup_prohibited"] != expected_cleanup:
+            raise RegistryCorrupt("cleanup_prohibited does not match the durable state boundary.")
+        if previous_state is None:
+            if state is not CandidateState.REQUESTED or sequence != 0 or previous_sha != ZERO_SHA256:
+                raise RegistryCorrupt("The first record must be REQUESTED.")
+        elif not _transition_allowed(previous_state, state):
+            raise RegistryCorrupt("Journal contains an illegal state transition.")
+        if state is CandidateState.CREATION_FAILED:
+            data = record["data"]
+            if not isinstance(data, dict) or data.get("git_mutation_possible") is not False:
+                raise RegistryCorrupt("CREATION_FAILED requires evidence that no Git mutation was possible.")
+        if state is CandidateState.REGISTERING:
+            if not isinstance(record["data"], dict):
+                raise RegistryCorrupt("REGISTERING evidence must be an object.")
+            _validate_registering_data(record["data"])
+        for key, expected_identity in (
+            ("store_identity", self.store_identity),
+            ("registry_directory_identity", self.directory_identity),
+            ("writer_lock_identity", self.lock_identity),
+        ):
+            if not _identity_dict_matches(record.get(key), expected_identity):
+                raise RegistryCorrupt(f"Journal {key} does not match the pinned directory/lock.")
+        if not isinstance(record["event"], str) or not record["event"]:
+            raise RegistryCorrupt("Journal event is invalid.")
+        if not isinstance(record["timestamp_utc"], str) or not record["timestamp_utc"].endswith("+00:00"):
+            raise RegistryCorrupt("Journal timestamp is not an explicit UTC timestamp.")
+        if not isinstance(record["data"], dict):
+            raise RegistryCorrupt("Journal data must be an object.")
+        if not isinstance(record["record_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["record_sha256"]):
+            raise RegistryCorrupt("Journal record digest is malformed.")
+        if record["record_sha256"] != _record_digest(record):
+            raise RegistryCorrupt("Journal record digest mismatch.")
+
+    def current(self) -> CandidateSnapshot:
+        with self._writer_guard():
+            records = self._read_records()
+            return records[-1]
+
+    def history(self) -> tuple[CandidateSnapshot, ...]:
+        with self._writer_guard():
+            return tuple(self._read_records())
+
+    def transition(
+        self,
+        target_state: CandidateState | str,
+        *,
+        event: str,
+        data: dict[str, object] | None = None,
+        expected_sequence: int | None = None,
+        expected_state: CandidateState | str | None = None,
+        fault_hook=None,
+    ) -> CandidateSnapshot:
+        self._ensure_open()
+        try:
+            target = CandidateState(target_state)
+        except ValueError as error:
+            raise InvalidTransition("Unknown target Candidate state.") from error
+        payload = {} if data is None else data
+        with self._writer_guard():
+            records = self._read_records()
+            latest = records[-1]
+            if expected_sequence is not None and latest.sequence != expected_sequence:
+                raise RegistryConflict("Candidate registry sequence changed before transition.")
+            if expected_state is not None and latest.state is not CandidateState(expected_state):
+                raise RegistryConflict("Candidate state changed before transition.")
+            if not _transition_allowed(latest.state, target):
+                raise InvalidTransition(
+                    f"Transition {latest.state.value} -> {target.value} is not permitted."
+                )
+            cleanup = latest.cleanup_prohibited or target is CandidateState.REGISTERING
+            if latest.cleanup_prohibited and not cleanup:
+                raise RegistryCorrupt("cleanup_prohibited cannot be cleared.")
+            if target is CandidateState.CREATION_FAILED:
+                if not isinstance(payload, dict) or payload.get("git_mutation_possible") is not False:
+                    raise InvalidTransition(
+                        "CREATION_FAILED is permitted only with explicit evidence that Git mutation was impossible."
+                    )
+            if target is CandidateState.REGISTERING:
+                _validate_registering_data(payload)
+                cleanup = True
+            new_snapshot = self._append_record(
+                sequence=latest.sequence + 1,
+                previous_sha256=latest.record_sha256,
+                previous_state=latest.state,
+                target_state=target,
+                cleanup_prohibited=cleanup,
+                event=event,
+                data=payload,
+                fault_hook=fault_hook,
+            )
+            # A second independent scan catches an external edit that raced the append.
+            verified = self._read_records()
+            if (verified[-1].sequence != new_snapshot.sequence
+                    or verified[-1].record_sha256 != new_snapshot.record_sha256
+                    or verified[-1].state is not target):
+                raise RegistryRecoveryRequired(
+                    "Registry changed during durable transition; preserve all records."
+                )
+            return verified[-1]
+
+    def assert_git_mutation_allowed(self) -> CandidateSnapshot:
+        """Return only after a durable REGISTERING boundary has been read back."""
+        snapshot = self.current()
+        if not snapshot.git_mutation_permitted:
+            raise InvalidTransition(
+                "Git mutation is forbidden before durable REGISTERING with cleanup_prohibited=true."
+            )
+        return snapshot
+
+    def recover(self) -> CandidateSnapshot:
+        """Reconstruct the latest state without modifying or cleaning any artifact."""
+        return self.current()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self.directory.close()
+        self.store.close()
+        self._closed = True
+
+    def __enter__(self) -> "CandidateRegistry":
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+
+def _decode_record(raw: bytes) -> dict[str, object]:
+    if not isinstance(raw, bytes) or len(raw) > MAX_RECORD_BYTES:
+        raise RegistryCorrupt("Journal record is not bounded bytes.")
+    try:
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_pairs)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise RegistryRecoveryRequired("Journal record is incomplete or invalid JSON.") from error
+    if not isinstance(record, dict):
+        raise RegistryCorrupt("Journal record must be a JSON object.")
+    if _canonical_json(record) != raw:
+        raise RegistryCorrupt("Journal record is not canonical JSON.")
+    return record
+
+
+def _record_digest(record: dict[str, object]) -> str:
+    body = {key: value for key, value in record.items() if key != "record_sha256"}
+    return sha256_bytes(_canonical_json(body))
+
+
+def _identity_dict_matches(value: object, actual: FileIdentity) -> bool:
+    if not isinstance(value, dict):
+        return False
+    try:
+        expected = FileIdentity.from_dict({
+            **value, "size": actual.size, "change_time_ns": actual.change_time_ns,
+        })
+    except (TypeError, FilesystemError, KeyError):
+        return False
+    return expected.same_object(actual)
+
+
+def _snapshot_from_record(record: dict[str, object], identity: FileIdentity) -> CandidateSnapshot:
+    return CandidateSnapshot(
+        candidate_id=record["candidate_id"],
+        generation_id=record["generation_id"],
+        sequence=record["sequence"],
+        state=CandidateState(record["state"]),
+        cleanup_prohibited=record["cleanup_prohibited"],
+        record_sha256=record["record_sha256"],
+        record_identity=identity,
+        data=dict(record["data"]),
+        timestamp_utc=record["timestamp_utc"],
+    )
