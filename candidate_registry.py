@@ -35,6 +35,9 @@ SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 1024 * 1024
 ZERO_SHA256 = "0" * 64
 LOCK_CONTENT = b"LLM-BRIDGE-CANDIDATE-REGISTRY-LOCK-v1\n"
+# Keep the coordination byte range outside the validated lock-file contents.
+# Windows permits locking beyond EOF without extending the file.
+WINDOWS_WRITER_LOCK_OFFSET = 0x10000
 _CANDIDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _RECORD_NAME = re.compile(r"record-(\d{20})\.json\Z")
@@ -475,6 +478,8 @@ class CandidateRegistry:
                 ]
                 kernel.LockFileEx.restype = wintypes.BOOL
                 overlapped = _Overlapped()
+                overlapped.Offset = WINDOWS_WRITER_LOCK_OFFSET & 0xFFFFFFFF
+                overlapped.OffsetHigh = WINDOWS_WRITER_LOCK_OFFSET >> 32
                 if not kernel.LockFileEx(
                     wintypes.HANDLE(lock._handle), 0x3, 0, 1, 0, ctypes.byref(overlapped)
                 ):

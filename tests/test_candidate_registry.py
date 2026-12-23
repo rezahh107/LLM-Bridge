@@ -10,6 +10,7 @@ import unittest
 from candidate_registry import (
     CandidateRegistry,
     CandidateState,
+    LOCK_CONTENT,
     InvalidTransition,
     RegistryBusy,
     RegistryConflict,
@@ -72,6 +73,27 @@ class CandidateRegistryTests(unittest.TestCase):
             self.parent_identity,
             self.worktree_identity,
         )
+
+    def test_writer_guard_keeps_lock_bytes_readable_on_a_second_handle(self):
+        registry = self.create()
+        with registry.directory.open_file("writer.lock") as before:
+            initial_size = before.identity.size
+            self.assertEqual(before.read_all(max_bytes=256), LOCK_CONTENT)
+        self.assertEqual(initial_size, len(LOCK_CONTENT))
+
+        # The same read path used by _read_records must work while the exclusive
+        # writer lock is held. The coordination range is deliberately beyond EOF.
+        with registry._writer_guard():
+            with registry.directory.open_file("writer.lock") as second_handle:
+                self.assertEqual(second_handle.read_all(max_bytes=256), LOCK_CONTENT)
+                self.assertEqual(second_handle.identity.size, initial_size)
+            records = registry._read_records()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].state, CandidateState.REQUESTED)
+
+        with registry.directory.open_file("writer.lock") as after:
+            self.assertEqual(after.identity.size, initial_size)
+            self.assertEqual(after.read_all(max_bytes=256), LOCK_CONTENT)
 
     def test_initial_request_is_durable_but_git_mutation_is_blocked(self):
         registry = self.create()
