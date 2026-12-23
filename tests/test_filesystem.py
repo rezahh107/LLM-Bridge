@@ -172,6 +172,43 @@ class FilesystemTests(unittest.TestCase):
             self.assertTrue(opened.identity.same_object(expected))
             self.assertEqual(opened.read_all(), b"ntfs")
 
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS junction qualification only.")
+    def test_windows_junction_is_rejected_as_a_reparse_component(self):
+        target = self.path / "junction-target"
+        target.mkdir()
+        junction = self.path / "junction-link"
+        command = f'mklink /J "{junction}" "{target}"'
+        result = subprocess.run(["cmd.exe", "/c", command], capture_output=True, text=True)
+        if result.returncode != 0:
+            self.skipTest("The Windows runner could not create an NTFS junction.")
+        with self.assertRaises(FilesystemIntegrityError):
+            self.root.open_directory("junction-link")
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS junction race qualification only.")
+    def test_windows_parent_junction_swap_keeps_mutation_on_pinned_directory(self):
+        (self.path / "parent").mkdir()
+        outside = self.path / "outside"
+        outside.mkdir()
+        pinned = self.root.open_directory("parent")
+        self.addCleanup(pinned.close)
+        moved = self.path / "moved-parent"
+        os.rename(self.path / "parent", moved)
+
+        junction = self.path / "parent"
+        command = f'mklink /J "{junction}" "{outside}"'
+        result = subprocess.run(["cmd.exe", "/c", command], capture_output=True, text=True)
+        if result.returncode != 0:
+            os.rename(moved, self.path / "parent")
+            self.skipTest("The Windows runner could not create an NTFS junction.")
+        with self.assertRaises(FilesystemIdentityError):
+            pinned.assert_path_binding()
+
+        with pinned.create_file_exclusive("pinned-marker.txt") as marker:
+            marker.write_all(b"pinned-directory")
+            marker.flush()
+        self.assertEqual((moved / "pinned-marker.txt").read_bytes(), b"pinned-directory")
+        self.assertFalse((outside / "pinned-marker.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
