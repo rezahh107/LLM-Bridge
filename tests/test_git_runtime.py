@@ -189,6 +189,43 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(any(x.key == "user.name" and x.value == "Runtime Fixture" and x.scope == "local"
                             for x in result.record.effective_configuration))
 
+    def test_non_sync_config_audit_rejects_include_without_loading_it(self):
+        external = self.root / "included.gitconfig"
+        external.write_text("[demo]\\n loaded = yes\\n", encoding="utf-8")
+        oracle(self.repo, "config", "--add", "include.path", str(external))
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        with self.assertRaisesRegex(GitRuntimeError, "Forbidden repository Git configuration"):
+            runtime.execute(("status",), cwd=self.repo)
+
+    def test_non_sync_config_audit_rejects_external_filters_and_drivers(self):
+        cases = (
+            ("filter.hostile.clean", "touch /tmp/bridge-filter-sentinel"),
+            ("diff.hostile.textconv", "touch /tmp/bridge-diff-sentinel"),
+            ("merge.hostile.driver", "touch /tmp/bridge-merge-sentinel"),
+            ("core.attributesFile", str(self.root / "hostile-attributes")),
+            ("core.worktree", str(self.root / "other-worktree")),
+        )
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        for key, value in cases:
+            with self.subTest(key=key):
+                oracle(self.repo, "config", key, value)
+                with self.assertRaisesRegex(GitRuntimeError, "Forbidden repository Git configuration"):
+                    runtime.execute(("status",), cwd=self.repo)
+                oracle(self.repo, "--unset-all", key)
+
+    def test_non_sync_commands_force_safe_attributes_and_no_pager(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime.execute(("status", "--porcelain=v1"), cwd=self.repo)
+        entries = result.record.effective_configuration
+        self.assertTrue(any(x.key.lower() == "core.attributesfile" and x.value == os.devnull
+                            and x.scope == "command" for x in entries))
+        self.assertTrue(any(x.key.lower() == "core.hookspath" and x.value == str(runtime._runtime_hooks)
+                            and x.scope == "command" for x in entries))
+        self.assertEqual(result.record.arguments[1], "--no-pager")
+
     def test_effective_config_redacts_embedded_url_credentials(self):
         oracle(self.repo, "remote", "add", "origin", "https://user:secret@example.invalid/repo.git")
         entries = self.runtime().inspect_effective_configuration(cwd=self.repo)
