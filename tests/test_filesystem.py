@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from filesystem import (
+    FilesystemConflict,
+    FilesystemIdentityError,
+    FilesystemIntegrityError,
+    SafeDirectory,
+    atomic_write_no_replace,
+)
+
+
+class FilesystemTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name).resolve()
+        self.root = SafeDirectory.open(self.path)
+
+    def tearDown(self):
+        self.root.close()
+
+    def test_directory_identity_is_native_and_reopens_to_same_generation(self):
+        self.assertTrue(self.root.identity.volume_id)
+        self.assertTrue(self.root.identity.file_id)
+        self.assertTrue(self.root.identity.generation)
+        with SafeDirectory.open(self.path) as reopened:
+            self.assertTrue(self.root.identity.same_object(reopened.identity))
+
+    def test_atomic_no_replace_publication_and_readback(self):
+        payload = b'{"sequence":0,"state":"REQUESTED"}'
+        identity = atomic_write_no_replace(self.root, "record-00000000000000000000.json", payload)
+        self.assertEqual(identity.kind, "file")
+        with self.root.open_file("record-00000000000000000000.json") as opened:
+            self.assertTrue(opened.identity.same_object(identity))
+            self.assertEqual(opened.read_all(), payload)
+
+    def test_no_replace_never_overwrites_existing_user_data(self):
+        atomic_write_no_replace(self.root, "receipt.json", b"owner-data")
+        with self.assertRaises(FilesystemConflict):
+            atomic_write_no_replace(self.root, "receipt.json", b"bridge-data")
+        with self.root.open_file("receipt.json") as opened:
+            self.assertEqual(opened.read_all(), b"owner-data")
+        # The failed publication's private staging file is deliberately retained.
+        pending = [name for name in self.root.list_names() if name.startswith(".pending-")]
+        self.assertEqual(len(pending), 1)
+
+    def test_interrupted_write_preserves_pending_artifact_and_does_not_publish(self):
+        def crash(stage):
+            if stage == "after_file_flush":
+                raise RuntimeError("simulated process interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated"):
+            atomic_write_no_replace(self.root, "state.json", b"complete", fault_hook=crash)
+        names = self.root.list_names()
+        self.assertFalse("state.json" in names)
+        pending = [name for name in names if name.startswith(".pending-")]
+        self.assertEqual(len(pending), 1)
+        with self.root.open_file(pending[0]) as opened:
+            self.assertEqual(opened.read_all(), b"complete")
+
+    def test_failure_after_rename_keeps_published_object(self):
+        def crash(stage):
+            if stage == "after_rename":
+                raise RuntimeError("interrupted before final directory flush")
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            atomic_write_no_replace(self.root, "state.json", b"published", fault_hook=crash)
+        with self.root.open_file("state.json") as opened:
+            self.assertEqual(opened.read_all(), b"published")
+
+    def test_fnd10_recreated_file_has_a_distinct_generation(self):
+        atomic_write_no_replace(self.root, "identity.bin", b"same bytes")
+        with self.root.open_file("identity.bin") as first:
+            first_identity = first.identity
+        (self.path / "identity.bin").unlink()
+        atomic_write_no_replace(self.root, "identity.bin", b"same bytes")
+        with self.root.open_file("identity.bin") as replacement:
+            self.assertFalse(first_identity.same_object(replacement.identity))
+            self.assertNotEqual(first_identity.generation, replacement.identity.generation)
+
+    def test_fnd12_parent_symlink_swap_cannot_redirect_pinned_handle(self):
+        (self.path / "parent").mkdir()
+        outside = self.path / "outside"
+        outside.mkdir()
+        parent = self.root.open_directory("parent")
+        self.addCleanup(parent.close)
+
+        moved = self.path / "moved"
+        os.rename(self.path / "parent", moved)
+        try:
+            os.symlink(outside, self.path / "parent", target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+
+        with self.assertRaises(FilesystemIdentityError):
+            parent.assert_path_binding()
+
+        # The operation is relative to the pinned parent object, not the swapped
+        # path component. The symlink target outside the original parent is untouched.
+        with parent.create_file_exclusive("marker.txt") as marker:
+            marker.write_all(b"pinned")
+            marker.flush()
+        self.assertEqual((moved / "marker.txt").read_bytes(), b"pinned")
+        self.assertFalse((outside / "marker.txt").exists())
+
+    def test_open_rejects_symlinked_parent_components(self):
+        outside = self.path / "outside"
+        outside.mkdir()
+        link = self.path / "linked"
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+        with self.assertRaises(FilesystemIntegrityError):
+            SafeDirectory.open(link)
+
+    def test_component_validation_rejects_ads_and_traversal(self):
+        for invalid in ("../escape", "a/b", "a\\b", "file:stream", ".", "..", ""):
+            with self.subTest(name=invalid):
+                with self.assertRaises(FilesystemIntegrityError):
+                    self.root.create_file_exclusive(invalid)
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS qualification only.")
+    def test_windows_uses_ntfs_and_handle_relative_file_identity(self):
+        self.assertEqual(self.root.filesystem_name, "NTFS")
+        with self.root.create_file_exclusive("windows.bin") as created:
+            expected = created.identity
+            created.write_all(b"ntfs")
+            created.flush()
+        with self.root.open_file("windows.bin") as opened:
+            self.assertTrue(opened.identity.same_object(expected))
+            self.assertEqual(opened.read_all(), b"ntfs")
+
+
+if __name__ == "__main__":
+    unittest.main()
