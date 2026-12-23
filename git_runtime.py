@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from types import MappingProxyType
 from typing import Mapping, Sequence
 from uuid import uuid4
@@ -100,8 +101,8 @@ class EnvironmentPolicy:
     name: str = "bridge-git-environment-v1"
     base_allowlist: tuple[str, ...] = (
         "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT",
-        "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "APPDATA",
-        "LOCALAPPDATA", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ",
     )
     ssh_allowlist: tuple[str, ...] = (
         "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_SSH", "GIT_SSH_COMMAND",
@@ -185,7 +186,11 @@ def _lookup(env: Mapping[str, str], key: str) -> str | None:
 
 def build_environment(source: Mapping[str, str], profile: OperationProfile,
                       policy: EnvironmentPolicy = EnvironmentPolicy(),
-                      repository: RepositoryEnvironment = RepositoryEnvironment()):
+                      repository: RepositoryEnvironment = RepositoryEnvironment(), *,
+                      runtime_home: str | Path | None = None,
+                      runtime_xdg: str | Path | None = None,
+                      runtime_tmp: str | Path | None = None,
+                      runtime_path: str | None = None):
     allowed = list(policy.base_allowlist)
     if profile.preserve_ssh_environment:
         allowed.extend(policy.ssh_allowlist)
@@ -195,6 +200,18 @@ def build_environment(source: Mapping[str, str], profile: OperationProfile,
         if value is not None:
             child[key] = value
             evidence[key] = _sha(value.encode("utf-8", "surrogatepass"))
+    if runtime_home is not None:
+        home = str(Path(runtime_home).resolve())
+        child["HOME"] = home
+        if os.name == "nt":
+            child["USERPROFILE"] = home
+    if runtime_xdg is not None:
+        child["XDG_CONFIG_HOME"] = str(Path(runtime_xdg).resolve())
+    if runtime_tmp is not None:
+        temp_path = str(Path(runtime_tmp).resolve())
+        child.update({"TMP": temp_path, "TEMP": temp_path, "TMPDIR": temp_path})
+    if runtime_path is not None:
+        child["PATH"] = runtime_path
     child.update({
         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -330,19 +347,56 @@ class GitRuntime:
         if not Path(selected).is_file():
             raise GitRuntimeError("Selected Git executable does not exist.")
         self.executable = str(Path(selected).resolve())
-        env, _ = build_environment(self.source, PROFILES["version-probe"], self.policy)
+        self._runtime_temp = tempfile.TemporaryDirectory(prefix="llm-bridge-git-")
+        self._runtime_root = Path(self._runtime_temp.name).resolve()
+        self._runtime_home = self._runtime_root / "home"
+        self._runtime_xdg = self._runtime_root / "xdg"
+        self._runtime_tmp = self._runtime_root / "tmp"
+        for directory in (self._runtime_home, self._runtime_xdg, self._runtime_tmp):
+            directory.mkdir()
+        self._runtime_path = self._controlled_path()
         try:
+            env, _ = self._build_environment(PROFILES["version-probe"], RepositoryEnvironment())
             probe = subprocess.run([self.executable, "--version"], env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise GitRuntimeError("Git version probe failed.") from error
-        match = re.search(rb"git version (\d+)\.(\d+)\.(\d+)", probe.stdout)
-        if probe.returncode or not match:
-            raise GitRuntimeError("Git returned an unrecognized version.")
-        version = tuple(map(int, match.groups()))
-        if version < (2, 36, 0):
-            raise GitRuntimeError("Git 2.36.0+ is required by the Bridge Git Runtime contract.")
-        self.git_version = ".".join(map(str, version))
+            match = re.search(rb"git version (\d+)\.(\d+)\.(\d+)", probe.stdout)
+            if probe.returncode or not match:
+                raise GitRuntimeError("Git returned an unrecognized version.")
+            version = tuple(map(int, match.groups()))
+            if version < (2, 36, 0):
+                raise GitRuntimeError("Git 2.36.0+ is required by the Bridge Git Runtime contract.")
+            self.git_version = ".".join(map(str, version))
+        except (OSError, subprocess.TimeoutExpired, GitRuntimeError):
+            self._runtime_temp.cleanup()
+            raise
+
+    def _controlled_path(self) -> str:
+        entries = [str(Path(self.executable).parent)]
+        if os.name == "nt":
+            system_root = _lookup(self.source, "SYSTEMROOT") or _lookup(self.source, "WINDIR")
+            if system_root:
+                entries.append(str(Path(system_root) / "System32"))
+        return os.pathsep.join(entries)
+
+    def _build_environment(self, profile, repository):
+        # Keep the existing Fetch trust inputs intact; this does not migrate Sync.
+        if profile.preserve_ssh_environment:
+            return build_environment(self.source, profile, self.policy, repository)
+        return build_environment(
+            self.source, profile, self.policy, repository,
+            runtime_home=self._runtime_home, runtime_xdg=self._runtime_xdg,
+            runtime_tmp=self._runtime_tmp, runtime_path=self._runtime_path)
+
+    def close(self):
+        """Remove the private Runtime environment after all operations have finished."""
+        self._runtime_temp.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     @staticmethod
     def _profile(value):
@@ -405,7 +459,7 @@ class GitRuntime:
         if not isinstance(repository_environment, RepositoryEnvironment):
             raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
         cwd = Path(cwd).resolve() if cwd is not None else None
-        env, _ = build_environment(self.source, p, self.policy, repository_environment)
+        env, _ = self._build_environment(p, repository_environment)
         argv = self._argv_prefix(cwd, (*p.base_overrides, *tuple(overrides)))
         out, _, code, _, _, _ = self._spawn([*argv, "config", "--null", "--show-origin", "--show-scope", "--list"],
                                              cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
@@ -428,7 +482,7 @@ class GitRuntime:
             raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
         cwd = Path(cwd).resolve() if cwd is not None else None
         all_overrides = (*p.base_overrides, *tuple(overrides))
-        env, env_evidence = build_environment(self.source, p, self.policy, repository_environment)
+        env, env_evidence = self._build_environment(p, repository_environment)
         prefix = self._argv_prefix(cwd, all_overrides)
         audit, _, code, _, _, _ = self._spawn([*prefix, "config", "--null", "--show-origin", "--show-scope", "--list"],
                                                cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
