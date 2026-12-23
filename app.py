@@ -115,7 +115,9 @@ class App:
     def capture_result(repo, output):
         notices, identity = [], {}
         try:
-            bridge.capture_handoff(repo, output, notify=notices.append, describe=identity.update)
+            with bridge.GitRuntime() as runtime:
+                bridge.capture_handoff(repo, output, notify=notices.append,
+                                       describe=identity.update, runtime=runtime)
         except Exception as error:
             report = f"Capture rejected for {repo.name}. {capture_failure(error)}"
             folder = None
@@ -133,7 +135,9 @@ class App:
         notices, identity = [], {}
         commit = ""
         try:
-            applied = bridge.apply(repo, path, notify=notices.append, describe=identity.update)
+            with bridge.GitRuntime() as runtime:
+                applied = bridge.apply(repo, path, notify=notices.append,
+                                       describe=identity.update, runtime=runtime)
         except bridge.ApplyFailed as error:
             result = str(error)
         except bridge.Rejected as error:
