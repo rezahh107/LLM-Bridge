@@ -242,8 +242,8 @@ def build_environment(source: Mapping[str, str], profile: OperationProfile,
     if runtime_home is not None:
         home = str(Path(runtime_home).resolve())
         child["HOME"] = home
+        child["USERPROFILE"] = home
         if os.name == "nt":
-            child["USERPROFILE"] = home
             drive, tail = os.path.splitdrive(home)
             child["HOMEDRIVE"] = drive
             child["HOMEPATH"] = tail
