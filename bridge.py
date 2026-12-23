@@ -1114,12 +1114,19 @@ def main():
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
-        if command in {"handoff", "snapshot", "unpack"}:
-            meta = {"handoff": capture_handoff, "snapshot": snapshot, "unpack": unpack}[command](**options)
+        if command == "unpack":
+            meta = unpack(**options)
+            print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
+                             ensure_ascii=False))
+        elif command in {"handoff", "snapshot"}:
+            with GitRuntime() as runtime:
+                operation = capture_handoff if command == "handoff" else snapshot
+                meta = operation(**options, runtime=runtime)
             print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
                              ensure_ascii=False))
         elif command == "mission":
-            changes, skipped = mission(**options)
+            with GitRuntime() as runtime:
+                changes, skipped = mission(**options, runtime=runtime)
             for change in changes:
                 print(change["op"], change["path"])
             for path in skipped:
@@ -1127,7 +1134,8 @@ def main():
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
         else:
             base_identity = {}
-            result = apply(**options, describe=base_identity.update)
+            with GitRuntime() as runtime:
+                result = apply(**options, describe=base_identity.update, runtime=runtime)
             print("APPLIED: " + result.summary())
             print(json.dumps(base_identity, ensure_ascii=False))
             for change in result.changes:
