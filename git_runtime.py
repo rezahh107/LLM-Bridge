@@ -431,8 +431,13 @@ class GitRuntime:
             raise
 
     def _controlled_path(self) -> str:
-        entries = [str(Path(self.executable).parent)]
+        executable_dir = Path(self.executable).parent
+        entries = [str(executable_dir)]
         if os.name == "nt":
+            # Git for Windows keeps required runtime DLLs alongside mingw64/bin.
+            adjacent_bin = executable_dir.parent / "mingw64" / "bin"
+            if adjacent_bin.is_dir():
+                entries.append(str(adjacent_bin))
             system_root = _lookup(self.source, "SYSTEMROOT") or _lookup(self.source, "WINDIR")
             if system_root:
                 entries.append(str(Path(system_root) / "System32"))
