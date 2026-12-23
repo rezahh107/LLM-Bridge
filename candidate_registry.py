@@ -1095,26 +1095,19 @@ class CandidateRegistry:
         expected_previous = previous_state.value if previous_state else None
         if record["previous_state"] != expected_previous:
             raise RegistryCorrupt("Journal previous-state link mismatch.")
-        try:
-            state = CandidateState(record["state"])
-        except (ValueError, TypeError) as error:
-            raise RegistryCorrupt("Unknown Candidate state.") from error
+        state = _state_from_value(self.lifecycle, record["state"])
         if type(record["cleanup_prohibited"]) is not bool:
             raise RegistryCorrupt("cleanup_prohibited must be a JSON boolean.")
-        expected_cleanup = (
-            state in {
-                CandidateState.REGISTERING, CandidateState.REGISTERED,
-                CandidateState.APPLYING, CandidateState.READY_FOR_OWNER_REVIEW,
-                CandidateState.OWNER_OWNED, CandidateState.REVIEW_REQUIRED,
-                CandidateState.CLEANUP_PENDING,
-            }
-        )
+        expected_cleanup = _cleanup_required(self.lifecycle, state)
         if record["cleanup_prohibited"] != expected_cleanup:
             raise RegistryCorrupt("cleanup_prohibited does not match the durable state boundary.")
         if previous_state is None:
-            if state is not CandidateState.REQUESTED or sequence != 0 or previous_sha != ZERO_SHA256:
-                raise RegistryCorrupt("The first record must be REQUESTED.")
-        elif not _transition_allowed(previous_state, state):
+            if state is not _initial_state(self.lifecycle) or sequence != 0 or previous_sha != ZERO_SHA256:
+                raise RegistryCorrupt(f"The first record must be {_initial_state(self.lifecycle).value}.")
+        elif not _transition_allowed(
+            self.lifecycle, previous_state, state,
+            event=str(record.get("event", "")), data=record.get("data"),
+        ):
             raise RegistryCorrupt("Journal contains an illegal state transition.")
         if self.lifecycle == "mission" and state is CandidateState.CREATION_FAILED:
             data = record["data"]
@@ -1124,6 +1117,13 @@ class CandidateRegistry:
             if not isinstance(record["data"], dict):
                 raise RegistryCorrupt("REGISTERING evidence must be an object.")
             _validate_registering_data(record["data"], candidate_id=self.candidate_id)
+        if self.lifecycle == "patch":
+            if not isinstance(record["data"], dict):
+                raise RegistryCorrupt("Patch Candidate evidence must be an object.")
+            _validate_patch_transition(
+                previous_state, state, str(record["event"]), record["data"],
+                candidate_id=self.candidate_id, verify_paths=False,
+            )
         for key, expected_identity in (
             ("store_identity", self.store_identity),
             ("registry_directory_identity", self.directory_identity),
@@ -1290,7 +1290,8 @@ def _snapshot_from_record(record: dict[str, object], identity: FileIdentity) -> 
         candidate_id=record["candidate_id"],
         generation_id=record["generation_id"],
         sequence=record["sequence"],
-        state=CandidateState(record["state"]),
+        state=_state_from_value(record.get("lifecycle", "mission"), record["state"]),
+        lifecycle=record.get("lifecycle", "mission"),
         cleanup_prohibited=record["cleanup_prohibited"],
         record_sha256=record["record_sha256"],
         record_identity=identity,
