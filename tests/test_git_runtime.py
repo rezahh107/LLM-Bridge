@@ -202,6 +202,26 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(any(x.key == "user.name" and x.value == "Runtime Fixture" and x.scope == "local"
                             for x in result.record.effective_configuration))
 
+    def test_path_hashing_accepts_only_supported_text_attributes(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        (self.repo / ".gitattributes").write_text("*.txt text eol=lf export-subst\n", encoding="utf-8")
+        result = runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo,
+                                 input_data=b"tracked.txt\n")
+        self.assertRegex(result.stdout.decode().strip(), r"^[0-9a-f]+$")
+
+    def test_path_hashing_rejects_external_and_unsupported_attributes(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        cases = ("filter=hostile", "working-tree-encoding=UTF-16", "ident",
+                 "diff=hostile", "merge=hostile", "crlf")
+        for attribute in cases:
+            with self.subTest(attribute=attribute):
+                (self.repo / ".gitattributes").write_text(f"*.txt {attribute}\n", encoding="utf-8")
+                with self.assertRaisesRegex(GitRuntimeError, "Unsupported Git Attributes"):
+                    runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo,
+                                    input_data=b"tracked.txt\n")
+
     def test_temporary_init_profile_requires_empty_target_and_no_template(self):
         runtime = self.runtime()
         self.addCleanup(runtime.close)
@@ -253,62 +273,6 @@ class GitRuntimeTests(unittest.TestCase):
                                             ConfigOverride("core.ignoreCase", "false", "Bridge ignore semantics")),
                                  repository_context=context)
         self.assertEqual(result.stdout, b"blocked.tmp\0")
-        self.assertEqual(result.record.repository_context, context.validated())
-        with self.assertRaisesRegex(GitRuntimeError, "typed Runtime arguments"):
-            runtime.execute(("check-ignore", "--git-dir=" + str(self.repo / ".git"),
-                             "--work-tree=" + str(work), "--stdin"), cwd=self.repo)
-
-    def test_temporary_init_profile_requires_empty_target_and_no_template(self):
-        runtime = self.runtime()
-        self.addCleanup(runtime.close)
-        target = self.root / "temporary-repository"
-        target.mkdir()
-        result = runtime.execute(("init", "--quiet", "--template="), cwd=target,
-                                 profile="temporary-init")
-        self.assertEqual(result.record.profile_id, PROFILES["temporary-init"].policy_id)
-        self.assertTrue((target / ".git" / "HEAD").is_file())
-        occupied = self.root / "occupied"
-        occupied.mkdir()
-        (occupied / "keep.txt").write_text("preserve", encoding="utf-8")
-        with self.assertRaisesRegex(GitRuntimeError, "empty directory"):
-            runtime.execute(("init", "--quiet", "--template="), cwd=occupied,
-                            profile="temporary-init")
-        self.assertEqual((occupied / "keep.txt").read_text(encoding="utf-8"), "preserve")
-        with self.assertRaises(GitRuntimeError):
-            runtime.execute(("init", "--quiet"), cwd=self.root / "another",
-                            profile="temporary-init")
-
-    def test_object_write_profile_writes_only_to_explicit_empty_odb(self):
-        runtime = self.runtime()
-        self.addCleanup(runtime.close)
-        source = self.repo / "new-object.txt"
-        source.write_bytes(b"new object payload\\n")
-        odb = self.root / "temporary-odb"
-        odb.mkdir()
-        expected = oracle(self.repo, "hash-object", str(source))
-        result = runtime.execute(("hash-object", "-w", "--stdin-paths"), cwd=self.repo,
-                                 profile="object-write", input_data=b"new-object.txt\\n",
-                                 repository_environment=RepositoryEnvironment(object_directory=odb))
-        self.assertEqual(result.stdout.decode().strip(), expected)
-        object_path = odb / expected[:2] / expected[2:]
-        self.assertTrue(object_path.is_file())
-        self.assertFalse((self.repo / ".git" / "objects" / expected[:2] / expected[2:]).exists())
-        self.assertEqual(result.record.repository_environment.object_directory, odb)
-
-    def test_typed_git_dir_worktree_context_is_required_and_recorded(self):
-        runtime = self.runtime()
-        self.addCleanup(runtime.close)
-        work = self.root / "separate-worktree"
-        work.mkdir()
-        (work / ".gitignore").write_text("*.tmp\\n", encoding="utf-8")
-        context = GitRepositoryContext(self.repo / ".git", work)
-        result = runtime.execute(("check-ignore", "--no-index", "-z", "--stdin"),
-                                 cwd=self.repo, input_data=b"blocked.tmp\\0",
-                                 allowed_exit_codes=(0, 1),
-                                 overrides=(ConfigOverride("core.excludesFile", os.devnull, "Bridge ignore isolation"),
-                                            ConfigOverride("core.ignoreCase", "false", "Bridge ignore semantics")),
-                                 repository_context=context)
-        self.assertEqual(result.stdout, b"blocked.tmp\\0")
         self.assertEqual(result.record.repository_context, context.validated())
         with self.assertRaisesRegex(GitRuntimeError, "typed Runtime arguments"):
             runtime.execute(("check-ignore", "--git-dir=" + str(self.repo / ".git"),
