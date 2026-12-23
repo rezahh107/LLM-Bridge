@@ -381,7 +381,8 @@ class CandidateRegistryTests(unittest.TestCase):
         with self.assertRaises(RegistryRecoveryRequired):
             registry.recover()
         self.assertTrue(moved.is_dir())
-        self.assertTrue((moved / "record-00000000000000000000.json").is_file())
+        self.assertTrue((self.store / "candidate-001" /
+                         "record-00000000000000000000.json").is_file())
         self.assertEqual(replacement_data.read_bytes(), b"replacement-owner-data")
 
     def test_fnd11_reopen_rejects_parent_directory_replacement_without_cleanup(self):
@@ -396,6 +397,7 @@ class CandidateRegistryTests(unittest.TestCase):
         data = registering_data(
             candidate_path, candidate_identity, parent_identity, candidate_identity,
         )
+        data["candidate_branch"] = "bridge/mission-candidate/parent-swap"
 
         registry = self.create("parent-swap")
         registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")

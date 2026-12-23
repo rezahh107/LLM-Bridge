@@ -785,6 +785,11 @@ class CandidateRegistry:
                     payload, candidate_id=self.candidate_id, verify_paths=True
                 )
                 cleanup = True
+            # Preserve all previously established ownership and path evidence.
+            # Event payloads may add/update facts, but later state changes must not
+            # erase the durable identity anchors required for recovery.
+            durable_data = dict(latest.data)
+            durable_data.update(payload)
             new_snapshot = self._append_record(
                 sequence=latest.sequence + 1,
                 previous_sha256=latest.record_sha256,
@@ -792,7 +797,7 @@ class CandidateRegistry:
                 target_state=target,
                 cleanup_prohibited=cleanup,
                 event=event,
-                data=payload,
+                data=durable_data,
                 fault_hook=fault_hook,
             )
             # A second independent scan catches an external edit that raced the append.
