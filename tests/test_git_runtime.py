@@ -284,7 +284,7 @@ class GitRuntimeTests(unittest.TestCase):
 
     def test_non_sync_config_audit_rejects_include_without_loading_it(self):
         external = self.root / "included.gitconfig"
-        external.write_text("[demo]\\n loaded = yes\\n", encoding="utf-8")
+        external.write_text("[broken\\n", encoding="utf-8")
         oracle(self.repo, "config", "--add", "include.path", str(external))
         runtime = self.runtime()
         self.addCleanup(runtime.close)
