@@ -192,7 +192,12 @@ def _validate_candidate_id(candidate_id: str) -> str:
     return candidate_id
 
 
-def _validate_registering_data(data: dict[str, object]) -> None:
+def _validate_registering_data(
+    data: dict[str, object],
+    *,
+    candidate_id: str | None = None,
+    verify_paths: bool = False,
+) -> None:
     missing = sorted(_REGISTERING_FIELDS - set(data))
     if missing:
         raise CandidateRegistryError(
@@ -215,16 +220,60 @@ def _validate_registering_data(data: dict[str, object]) -> None:
             raise CandidateRegistryError(f"Invalid {key}.") from error
         if identity.kind != "directory":
             raise CandidateRegistryError(f"{key} must identify a directory.")
+    source_identity = data["source_repository_identity"]
+    for field in ("repository_id", "git_common_dir", "object_format"):
+        if not isinstance(source_identity.get(field), str) or not source_identity[field]:
+            raise CandidateRegistryError(f"REGISTERING requires source repository {field}.")
+    if not os.path.isabs(source_identity["git_common_dir"]):
+        raise CandidateRegistryError("Source Git common directory must be an absolute path.")
+
+    identities = {
+        key: FileIdentity.from_dict(data[key])
+        for key in ("candidate_path_identity", "parent_directory_identity", "expected_worktree_identity")
+    }
+    if not identities["candidate_path_identity"].same_object(identities["expected_worktree_identity"]):
+        raise CandidateRegistryError("Candidate path and expected Worktree identities must match.")
+
     for key in ("source_commit_oid", "source_tree_oid"):
-        if not isinstance(data.get(key), str) or not _OID.fullmatch(data[key]):
+        oid = data.get(key)
+        if not isinstance(oid, str) or not _OID.fullmatch(oid):
             raise CandidateRegistryError(f"REGISTERING requires a full lowercase {key}.")
+        expected_length = 40 if source_identity["object_format"] == "sha1" else (
+            64 if source_identity["object_format"] == "sha256" else None
+        )
+        if expected_length is None or len(oid) != expected_length:
+            raise CandidateRegistryError(f"{key} does not match the declared Git object format.")
     branch = data.get("candidate_branch")
     if (not isinstance(branch, str)
             or not re.fullmatch(r"bridge/mission-candidate/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", branch)):
         raise CandidateRegistryError("Invalid Mission Candidate branch name.")
+    if candidate_id is not None and branch != f"bridge/mission-candidate/{candidate_id}":
+        raise CandidateRegistryError("Candidate branch must be derived from the exact Candidate ID.")
     path = data.get("candidate_path")
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise CandidateRegistryError("REGISTERING requires an absolute candidate_path.")
+    if os.path.normpath(path) != path:
+        raise CandidateRegistryError("Candidate path must be normalized before REGISTERING.")
+
+    if verify_paths:
+        parent_path = os.path.dirname(path)
+        try:
+            with SafeDirectory.open(parent_path) as parent:
+                if not parent.identity.same_object(identities["parent_directory_identity"]):
+                    raise CandidateRegistryError("Candidate parent directory identity changed before REGISTERING.")
+                with SafeDirectory.open(path) as candidate:
+                    if not candidate.identity.same_object(identities["candidate_path_identity"]):
+                        raise CandidateRegistryError("Candidate path identity changed before REGISTERING.")
+                    if candidate.identity.volume_id != parent.identity.volume_id:
+                        raise CandidateRegistryError("Candidate path and parent must be on the same volume.")
+                    if candidate.list_names():
+                        raise CandidateRegistryError(
+                            "Candidate path must be an empty Bridge-prepared directory before REGISTERING."
+                        )
+        except (FilesystemIdentityError, FilesystemIntegrityError, OSError) as error:
+            raise CandidateRegistryError(
+                "Candidate path or parent cannot be verified through no-follow filesystem handles."
+            ) from error
 
 
 def _transition_allowed(previous: CandidateState, target: CandidateState) -> bool:
@@ -609,7 +658,7 @@ class CandidateRegistry:
         if state is CandidateState.REGISTERING:
             if not isinstance(record["data"], dict):
                 raise RegistryCorrupt("REGISTERING evidence must be an object.")
-            _validate_registering_data(record["data"])
+            _validate_registering_data(record["data"], candidate_id=self.candidate_id)
         for key, expected_identity in (
             ("store_identity", self.store_identity),
             ("registry_directory_identity", self.directory_identity),
@@ -673,7 +722,9 @@ class CandidateRegistry:
                         "CREATION_FAILED is permitted only with explicit evidence that Git mutation was impossible."
                     )
             if target is CandidateState.REGISTERING:
-                _validate_registering_data(payload)
+                _validate_registering_data(
+                    payload, candidate_id=self.candidate_id, verify_paths=True
+                )
                 cleanup = True
             new_snapshot = self._append_record(
                 sequence=latest.sequence + 1,

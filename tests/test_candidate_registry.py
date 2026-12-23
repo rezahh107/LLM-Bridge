@@ -222,6 +222,48 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertEqual(snapshot.state, CandidateState.REQUESTED)
         self.assertFalse((outside / "record-00000000000000000000.json").exists())
 
+    def test_registering_rejects_nonempty_candidate_path_without_mutating_it(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        original = self.candidate_path / "pre-existing-user-data.txt"
+        original.write_bytes(b"preserve")
+        with self.assertRaisesRegex(Exception, "empty Bridge-prepared directory"):
+            registry.transition(
+                CandidateState.REGISTERING,
+                event="REGISTERING_INTENT_DURABLE",
+                data=self.registering(),
+            )
+        self.assertEqual(registry.current().state, CandidateState.CREATING)
+        self.assertEqual(original.read_bytes(), b"preserve")
+        self.assertFalse(any(path.name.startswith(".pending-") for path in
+                             (self.store / "candidate-001").iterdir()))
+
+    def test_registering_rejects_parent_identity_mismatch(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        data = self.registering()
+        data["parent_directory_identity"] = self.candidate_identity.to_dict()
+        with self.assertRaisesRegex(Exception, "parent directory identity"):
+            registry.transition(
+                CandidateState.REGISTERING,
+                event="REGISTERING_INTENT_DURABLE",
+                data=data,
+            )
+        self.assertEqual(registry.current().state, CandidateState.CREATING)
+
+    def test_registering_requires_branch_name_to_match_candidate_id(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        data = self.registering()
+        data["candidate_branch"] = "bridge/mission-candidate/some-other-id"
+        with self.assertRaisesRegex(Exception, "exact Candidate ID"):
+            registry.transition(
+                CandidateState.REGISTERING,
+                event="REGISTERING_INTENT_DURABLE",
+                data=data,
+            )
+        self.assertEqual(registry.current().state, CandidateState.CREATING)
+
     def test_requested_cannot_skip_creating_to_creation_failed(self):
         registry = self.create()
         with self.assertRaises(InvalidTransition):
