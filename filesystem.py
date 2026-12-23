@@ -689,6 +689,63 @@ class SafeFile:
             raise FilesystemIntegrityError("File size does not match its handle metadata.")
         return data
 
+    def sha256(self) -> str:
+        """Hash a regular file through its pinned handle without loading it into memory."""
+        import hashlib
+
+        before = self.verify_identity()
+        digest = hashlib.sha256()
+        total = 0
+        if os.name == "nt":
+            api = _win_api()
+            wt = api["wintypes"]
+            original_position = ctypes.c_longlong()
+            if not api["kernel"].SetFilePointerEx(
+                wt.HANDLE(self._handle), 0, ctypes.byref(original_position), 1
+            ):
+                raise _win_last_error("SetFilePointerEx(current position)")
+            start = ctypes.c_longlong()
+            if not api["kernel"].SetFilePointerEx(
+                wt.HANDLE(self._handle), 0, ctypes.byref(start), 0
+            ):
+                raise _win_last_error("SetFilePointerEx(start)")
+            try:
+                while True:
+                    buffer = ctypes.create_string_buffer(1024 * 1024)
+                    read = wt.DWORD()
+                    if not api["kernel"].ReadFile(
+                        wt.HANDLE(self._handle), buffer, len(buffer), ctypes.byref(read), None
+                    ):
+                        code = ctypes.get_last_error()
+                        if code == 38:  # ERROR_HANDLE_EOF
+                            break
+                        raise OSError(code, "ReadFile failed during streaming digest.")
+                    if read.value == 0:
+                        break
+                    digest.update(buffer.raw[:read.value])
+                    total += read.value
+            finally:
+                restored = ctypes.c_longlong()
+                if not api["kernel"].SetFilePointerEx(
+                    wt.HANDLE(self._handle), original_position.value,
+                    ctypes.byref(restored), 0
+                ):
+                    raise _win_last_error("SetFilePointerEx(restore position)")
+        else:
+            offset = 0
+            while True:
+                chunk = os.pread(self._handle, 1024 * 1024, offset)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+                offset += len(chunk)
+        after = self.verify_identity()
+        if (not before.same_object(after) or before.size != after.size
+                or before.change_time_ns != after.change_time_ns or total != after.size):
+            raise FilesystemIdentityError("File identity or content changed during streaming digest.")
+        return digest.hexdigest()
+
     def flush(self) -> None:
         if self._closed:
             raise FilesystemError("File handle is closed.")
