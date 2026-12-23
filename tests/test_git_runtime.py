@@ -179,6 +179,19 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(entries[0].scope, "command")
         self.assertEqual(result.record.command_scope_overrides[-1].source, override.source)
 
+    def test_runtime_invariants_override_caller_values(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime.execute(("status",), cwd=self.repo,
+                                 overrides=(ConfigOverride("core.fsmonitor", "true", "untrusted caller"),
+                                            ConfigOverride("core.autocrlf", "true", "untrusted caller"),
+                                            ConfigOverride("core.untrackedCache", "true", "untrusted caller")))
+        values = {(entry.key.lower(), entry.scope): entry.value
+                  for entry in result.record.effective_configuration}
+        self.assertEqual(values[("core.fsmonitor", "command")], "false")
+        self.assertEqual(values[("core.autocrlf", "command")], "false")
+        self.assertEqual(values[("core.untrackedcache", "command")], "false")
+
     def test_real_git_execution_and_effective_configuration_evidence(self):
         result = self.runtime().execute(("status", "--porcelain=v1"), cwd=self.repo,
             expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
