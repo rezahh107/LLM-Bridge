@@ -244,6 +244,9 @@ def build_environment(source: Mapping[str, str], profile: OperationProfile,
         child["HOME"] = home
         if os.name == "nt":
             child["USERPROFILE"] = home
+            drive, tail = os.path.splitdrive(home)
+            child["HOMEDRIVE"] = drive
+            child["HOMEPATH"] = tail
     if runtime_xdg is not None:
         child["XDG_CONFIG_HOME"] = str(Path(runtime_xdg).resolve())
     if runtime_tmp is not None:
@@ -453,7 +456,8 @@ class GitRuntime:
             ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
             *_NON_SYNC_OVERRIDES,
         )
-        return (*profile.base_overrides, *runtime_overrides, *tuple(requested))
+        # Runtime invariants are last so caller-provided values cannot weaken them.
+        return (*tuple(requested), *profile.base_overrides, *runtime_overrides)
 
     @staticmethod
     def _validate_effective_configuration(entries, profile):
