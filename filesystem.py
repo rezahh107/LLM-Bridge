@@ -1134,7 +1134,8 @@ class SafeDirectory:
         source.name = target_name
         source.path_hint = os.path.join(target_parent.path_hint, target_name)
         source.parent_identity = target_parent.identity
-        source.verify_identity(source_identity)
+        if not source.assert_identity().same_object(source_identity):
+            raise FilesystemIdentityError("Renamed directory handle identity changed.")
         self.flush()
         if target_parent is not self:
             target_parent.flush()
