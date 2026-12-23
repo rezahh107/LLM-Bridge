@@ -661,7 +661,10 @@ class GitRuntime:
                 raise GitRuntimeError("object-write requires only an explicit temporary object directory.")
             if cwd is None or not (cwd / ".git").is_dir():
                 raise GitRuntimeError("object-write requires an existing repository working directory.")
-            object_path = Path(object_directory).resolve()
+            raw_object_path = Path(object_directory)
+            if not raw_object_path.is_absolute() or not raw_object_path.is_dir():
+                raise GitRuntimeError("The object-write directory must be an existing absolute directory.")
+            object_path = raw_object_path.resolve()
             if object_path.is_relative_to(cwd) or cwd.is_relative_to(object_path):
                 raise GitRuntimeError("The object-write directory must be separate from the repository.")
             if any(object_path.iterdir()):
