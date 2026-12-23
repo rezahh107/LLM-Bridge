@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -41,6 +42,56 @@ def registering_data(candidate_path: Path, candidate_identity, parent_identity, 
         "worktree_registration_absent": True,
         "candidate_path_available": True,
     }
+
+
+def _hold_writer_lock_in_process(
+    store_path: str,
+    candidate_id: str,
+    acquired_event,
+    release_event,
+    result_queue,
+):
+    registry = None
+    try:
+        registry = CandidateRegistry.open(store_path, candidate_id)
+        with registry._writer_guard():
+            acquired_event.set()
+            if not release_event.wait(timeout=20):
+                raise TimeoutError("Timed out while holding the Candidate registry writer lock.")
+        result_queue.put(("holder", "released"))
+    except BaseException as error:
+        result_queue.put(("holder", "error", f"{type(error).__name__}: {error}"))
+    finally:
+        if registry is not None:
+            registry.close()
+
+
+def _attempt_registry_write_in_process(
+    store_path: str,
+    candidate_id: str,
+    result_queue,
+):
+    registry = None
+    try:
+        registry = CandidateRegistry.open(store_path, candidate_id)
+        try:
+            snapshot = registry.transition(
+                CandidateState.CREATING,
+                event="PROCESS_CONTENTION_PROBE",
+                data={"writer": "independent-process"},
+                expected_sequence=0,
+            )
+        except RegistryBusy:
+            result_queue.put(("contender", "busy"))
+        except BaseException as error:
+            result_queue.put(("contender", "error", f"{type(error).__name__}: {error}"))
+        else:
+            result_queue.put(("contender", "acquired", snapshot.sequence))
+    except BaseException as error:
+        result_queue.put(("contender", "error", f"{type(error).__name__}: {error}"))
+    finally:
+        if registry is not None:
+            registry.close()
 
 
 class CandidateRegistryTests(unittest.TestCase):
@@ -377,6 +428,65 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertEqual(len(completed), 1)
         self.assertEqual(len(errors), 1)
         self.assertEqual(registry.current().sequence, 1)
+
+    def test_writer_guard_excludes_an_independent_process(self):
+        registry = self.create()
+        context = multiprocessing.get_context("spawn")
+        acquired_event = context.Event()
+        release_event = context.Event()
+        results = context.Queue()
+        holder = context.Process(
+            target=_hold_writer_lock_in_process,
+            args=(
+                str(self.store),
+                "candidate-001",
+                acquired_event,
+                release_event,
+                results,
+            ),
+        )
+        contender = context.Process(
+            target=_attempt_registry_write_in_process,
+            args=(str(self.store), "candidate-001", results),
+        )
+        contender_started = False
+        try:
+            holder.start()
+            self.assertTrue(
+                acquired_event.wait(timeout=20),
+                "The independent holder process did not acquire the writer lock.",
+            )
+            contender.start()
+            contender_started = True
+            contender_result = results.get(timeout=20)
+        finally:
+            release_event.set()
+            holder.join(timeout=20)
+            if holder.is_alive():
+                holder.terminate()
+                holder.join(timeout=5)
+            if contender_started:
+                contender.join(timeout=20)
+                if contender.is_alive():
+                    contender.terminate()
+                    contender.join(timeout=5)
+
+        holder_result = results.get(timeout=5) if holder.exitcode == 0 else None
+        results.close()
+        results.join_thread()
+
+        self.assertEqual(holder.exitcode, 0, "The lock-holder process failed.")
+        self.assertEqual(contender.exitcode, 0, "The contender process failed.")
+        self.assertEqual(holder_result, ("holder", "released"))
+        self.assertEqual(contender_result, ("contender", "busy"))
+        self.assertEqual(registry.current().sequence, 0)
+
+        committed = registry.transition(
+            CandidateState.CREATING,
+            event="PROCESS_LOCK_RELEASED",
+            expected_sequence=0,
+        )
+        self.assertEqual(committed.sequence, 1)
 
     def test_unknown_registry_artifact_is_not_deleted(self):
         registry = self.create()
