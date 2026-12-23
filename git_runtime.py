@@ -175,7 +175,7 @@ _FORBIDDEN_NON_SYNC_CONFIG = (
     re.compile(r"^diff\.external$", re.I),
     re.compile(r"^diff\..*\.(?:textconv|command)$", re.I),
     re.compile(r"^merge\..*\.driver$", re.I),
-    re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote\..*\.(?:uploadpack|receivepack)$)", re.I),
+    re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote..*.(?:uploadpack|receivepack|vcs)$)", re.I),
 )
 PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "read-only": OperationProfile(
@@ -472,6 +472,42 @@ class GitRuntime:
             keys = ", ".join(sorted({entry.key for entry in violations}))
             raise GitRuntimeError(f"Forbidden repository Git configuration detected: {keys}")
 
+    def _preflight_attributes(self, paths_data, *, cwd, repository_environment):
+        if not isinstance(paths_data, bytes) or not paths_data.endswith(b"\n") or b"\0" in paths_data:
+            raise GitRuntimeError("hash-object --stdin-paths requires newline-delimited NUL-free paths.")
+        paths = paths_data[:-1].split(b"\n")
+        if not paths or any(not path or b"\r" in path for path in paths):
+            raise GitRuntimeError("Attribute preflight requires non-empty paths without newline characters.")
+        checked = self.execute(
+            ("check-attr", "-z", "--stdin", "filter", "working-tree-encoding",
+             "ident", "crlf", "diff", "merge", "text", "eol", "export-subst"),
+            cwd=cwd, profile="read-only",
+            input_data=b"\0".join(paths) + b"\0",
+            repository_environment=repository_environment,
+        )
+        fields = checked.stdout.split(b"\0")
+        if fields[-1] != b"" or (len(fields) - 1) % 3:
+            raise GitRuntimeError("Git returned malformed attribute preflight output.")
+        allowed = {b"text", b"eol", b"export-subst"}
+        accepted_values = {
+            b"text": {b"set", b"unset", b"auto", b"unspecified"},
+            b"eol": {b"lf", b"crlf", b"unspecified"},
+            b"export-subst": {b"set", b"unset", b"unspecified"},
+        }
+        unsupported = []
+        values = fields[:-1]
+        for index in range(0, len(values), 3):
+            path, attribute, value = values[index:index + 3]
+            if attribute not in allowed and value not in {b"unset", b"unspecified"}:
+                unsupported.append((path.decode("utf-8", "replace"),
+                                    attribute.decode("ascii", "replace")))
+            elif attribute in accepted_values and value not in accepted_values[attribute]:
+                unsupported.append((path.decode("utf-8", "replace"),
+                                    attribute.decode("ascii", "replace")))
+        if unsupported:
+            details = ", ".join(f"{path}:{attribute}" for path, attribute in sorted(set(unsupported)))
+            raise GitRuntimeError(f"Unsupported Git Attributes require review before object hashing: {details}")
+
     def close(self):
         """Remove the private Runtime environment after all operations have finished."""
         self._runtime_temp.cleanup()
@@ -656,6 +692,9 @@ class GitRuntime:
             raise GitRuntimeError(
                 f"Effective configuration policy rejected operation (operation_id={record.operation_id}).",
                 record=record)
+
+        if args[0] == "hash-object" and "--stdin-paths" in args:
+            self._preflight_attributes(input_data, cwd=cwd, repository_environment=repository_environment)
 
         spawn = self._spawn(argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
         results = []
