@@ -1177,7 +1177,7 @@ def main():
     except ApplyFailed as error:
         print(error, file=sys.stderr)
         return 5 if error.restored else 4
-    except (Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+    except (Rejected, GitRuntimeError, OSError, UnicodeError, subprocess.SubprocessError) as error:
         print(f"REJECTED: {failure_detail(error)}", file=sys.stderr)
         return 3
     return 0
