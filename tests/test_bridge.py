@@ -47,6 +47,7 @@ class Exchange(unittest.TestCase):
         self.operational.mkdir()
         self.script = self.operational / "bridge.py"
         shutil.copy2(bridge.__file__, self.script)
+        shutil.copy2(Path(bridge.__file__).with_name("git_runtime.py"), self.operational / "git_runtime.py")
         self.base = {
             ".gitignore": b"build/\n",
             "AGENTS.md": b"Read README.md, then run its verification command.\n",
@@ -814,8 +815,9 @@ class Exchange(unittest.TestCase):
         manifest_output = self.directory / "handoff.zip"
         bridge.capture_handoff(self.repo, manifest_output)
         with zipfile.ZipFile(manifest_output) as archive:
-            self.assertEqual(set(archive.namelist()), {"snapshot.zip", "bridge.py", "SPECIALIST.md"})
+            self.assertEqual(set(archive.namelist()), {"snapshot.zip", "bridge.py", "git_runtime.py", "SPECIALIST.md"})
             self.assertEqual(archive.read("bridge.py"), Path(bridge.__file__).read_bytes())
+            self.assertEqual(archive.read("git_runtime.py"), Path(bridge.__file__).with_name("git_runtime.py").read_bytes())
             self.assertIn(b"AGENTS.md", archive.read("SPECIALIST.md"))
             self.bundle.write_bytes(archive.read("snapshot.zip"))
         meta, files = bridge.load_snapshot(self.bundle)
@@ -939,7 +941,7 @@ class Exchange(unittest.TestCase):
         self.assertIn(self.head, finish())
         self.assertTrue(interface.folder.instate(["!disabled"]))
         with zipfile.ZipFile(self.bundle) as handoff:
-            self.assertEqual(set(handoff.namelist()), {"bridge.py", "SPECIALIST.md", "snapshot.zip"})
+            self.assertEqual(set(handoff.namelist()), {"bridge.py", "git_runtime.py", "SPECIALIST.md", "snapshot.zip"})
             inner = self.directory / "snapshot.zip"
             inner.write_bytes(handoff.read("snapshot.zip"))
         self.bundle = inner
