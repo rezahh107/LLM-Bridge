@@ -374,7 +374,8 @@ def _win_last_error(operation: str) -> OSError:
 
 def _win_nt_create_relative(parent_handle: int, name: str, *,
                             directory: bool, create: bool,
-                            read_write: bool = False) -> int:
+                            read_write: bool = False,
+                            delete: bool = False) -> int:
     api = _win_api()
     wt = api["wintypes"]
     name = validate_component(name)
@@ -390,6 +391,8 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
     desired = 0x0080 | 0x00100000  # FILE_READ_ATTRIBUTES | SYNCHRONIZE
     if directory:
         desired |= 0x0001  # FILE_LIST_DIRECTORY (never GENERIC_WRITE on a directory)
+        if delete:
+            desired |= 0x00010000  # DELETE is valid for a directory rename handle
     elif create:
         desired |= 0x40000000 | 0x00010000  # GENERIC_WRITE | DELETE (flush + rename by handle)
     elif read_write:
@@ -783,10 +786,22 @@ class SafeFile:
 class SafeDirectory:
     """A directory capability. Mutations are performed relative to its handle."""
 
-    def __init__(self, handle: int, path_hint: str, identity: FileIdentity, fs_name: str):
+    def __init__(
+        self,
+        handle: int,
+        path_hint: str,
+        identity: FileIdentity,
+        fs_name: str,
+        *,
+        parent_identity: FileIdentity | None = None,
+        delete_access: bool = False,
+    ):
         self._handle = handle
         self.path_hint = path_hint
+        self.name = os.path.basename(path_hint.rstrip(os.sep))
         self.identity = identity
+        self.parent_identity = parent_identity
+        self.delete_access = delete_access
         self.filesystem_name = fs_name
         self._closed = False
         if identity.kind != "directory":
@@ -834,7 +849,14 @@ class SafeDirectory:
             raise
 
     @classmethod
-    def _from_handle(cls, handle: int, path_hint: str) -> "SafeDirectory":
+    def _from_handle(
+        cls,
+        handle: int,
+        path_hint: str,
+        *,
+        parent_identity: FileIdentity | None = None,
+        delete_access: bool = False,
+    ) -> "SafeDirectory":
         if os.name == "nt":
             identity = _win_identity(handle)
             fs_name = _win_filesystem_name(handle)
@@ -844,7 +866,10 @@ class SafeDirectory:
         else:
             identity = _linux_identity(handle)
             fs_name = _linux_filesystem_name(handle)
-        return cls(handle, path_hint, identity, fs_name)
+        return cls(
+            handle, path_hint, identity, fs_name,
+            parent_identity=parent_identity, delete_access=delete_access,
+        )
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -875,11 +900,15 @@ class SafeDirectory:
                 "Directory path can no longer be resolved to the pinned directory."
             ) from error
 
-    def open_directory(self, name: str) -> "SafeDirectory":
+    def open_directory(self, name: str, *, for_rename: bool = False) -> "SafeDirectory":
         self.assert_identity()
         name = validate_component(name)
+        if type(for_rename) is not bool:
+            raise TypeError("for_rename must be a boolean.")
         if os.name == "nt":
-            handle = _win_nt_create_relative(self._handle, name, directory=True, create=False)
+            handle = _win_nt_create_relative(
+                self._handle, name, directory=True, create=False, delete=for_rename
+            )
         else:
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_CLOEXEC", 0)
@@ -890,7 +919,9 @@ class SafeDirectory:
                     raise FilesystemIntegrityError("Symlink or non-directory component rejected.") from error
                 raise
         child_hint = os.path.join(self.path_hint, name)
-        child = SafeDirectory._from_handle(handle, child_hint)
+        child = SafeDirectory._from_handle(
+            handle, child_hint, parent_identity=self.identity, delete_access=for_rename
+        )
         if os.name != "nt" and child.identity.volume_id != self.identity.volume_id:
             child.close()
             raise FilesystemCapabilityError("Cross-volume directory traversal is unsupported.")
@@ -909,7 +940,9 @@ class SafeDirectory:
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_CLOEXEC", 0)
             handle = os.open(name, flags, dir_fd=self._handle)
-        child = SafeDirectory._from_handle(handle, os.path.join(self.path_hint, name))
+        child = SafeDirectory._from_handle(
+            handle, os.path.join(self.path_hint, name), parent_identity=self.identity
+        )
         if child.identity.volume_id != self.identity.volume_id:
             child.close()
             raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
@@ -1015,6 +1048,97 @@ class SafeDirectory:
         with self.open_file(target_name) as published:
             if not published.identity.same_object(source_identity):
                 raise FilesystemIdentityError("Published path does not identify the staged file handle.")
+            return published.identity
+
+    def rename_directory_no_replace(
+        self,
+        source: "SafeDirectory",
+        target_parent: "SafeDirectory",
+        target_name: str,
+    ) -> FileIdentity:
+        """Atomically rename a pinned child directory across pinned same-volume parents.
+
+        The source must have been opened through this parent. The native rename
+        never replaces an existing destination; both parent and child handles
+        remain authoritative if their display paths are swapped.
+        """
+        self.assert_identity()
+        if not isinstance(target_parent, SafeDirectory):
+            raise TypeError("A pinned target_parent SafeDirectory is required.")
+        target_parent.assert_identity()
+        if not isinstance(source, SafeDirectory) or source._closed:
+            raise FilesystemIdentityError("A live source directory handle is required.")
+        if source.parent_identity is None or not source.parent_identity.same_object(self.identity):
+            raise FilesystemIdentityError("Source directory was not opened through this pinned parent.")
+        source_identity = source.assert_identity()
+        if source_identity.kind != "directory":
+            raise FilesystemIntegrityError("Source handle does not identify a directory.")
+        if (source_identity.volume_id != self.identity.volume_id
+                or source_identity.volume_id != target_parent.identity.volume_id):
+            raise FilesystemCapabilityError("Directory rename must remain on one filesystem volume.")
+        target_name = validate_component(target_name)
+        if os.name == "nt":
+            if not source.delete_access:
+                raise FilesystemCapabilityError(
+                    "Windows directory rename requires a handle opened with DELETE access."
+                )
+            # Confirm the source name still points to the already-pinned object.
+            with self.open_directory(source.name, for_rename=True) as current:
+                if not current.identity.same_object(source_identity):
+                    raise FilesystemIdentityError("Source directory entry was replaced before rename.")
+            api = _win_api()
+            wt = api["wintypes"]
+            layout = api["RenameInfo"]
+            offset = layout.FileName.offset
+            name_data = target_name.encode("utf-16-le")
+            buffer = ctypes.create_string_buffer(offset + len(name_data))
+            info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
+            info.ReplaceIfExists = 0
+            info.RootDirectory = wt.HANDLE(target_parent._handle)
+            info.FileNameLength = len(name_data)
+            ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
+            if not api["kernel"].SetFileInformationByHandle(
+                wt.HANDLE(source._handle), 3, buffer, len(buffer)
+            ):
+                code = ctypes.get_last_error()
+                if code in (80, 183):
+                    raise FilesystemConflict("Directory no-replace rename found an existing destination.")
+                raise OSError(code, "SetFileInformationByHandle(directory rename) failed.")
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            renameat2 = getattr(libc, "renameat2", None)
+            if renameat2 is None:
+                raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is required.")
+            renameat2.argtypes = [
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            ]
+            renameat2.restype = ctypes.c_int
+            with self.open_directory(source.name) as current:
+                if not current.identity.same_object(source_identity):
+                    raise FilesystemIdentityError("Source directory entry was replaced before rename.")
+            rc = renameat2(
+                self._handle, os.fsencode(source.name),
+                target_parent._handle, os.fsencode(target_name), 1,
+            )
+            if rc != 0:
+                code = ctypes.get_errno()
+                if code == errno.EEXIST:
+                    raise FilesystemConflict("Directory no-replace rename found an existing destination.")
+                if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                    raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is unsupported.")
+                raise OSError(code, "renameat2(directory RENAME_NOREPLACE) failed.")
+        source.name = target_name
+        source.path_hint = os.path.join(target_parent.path_hint, target_name)
+        source.parent_identity = target_parent.identity
+        source.verify_identity(source_identity)
+        self.flush()
+        if target_parent is not self:
+            target_parent.flush()
+        with target_parent.open_directory(target_name) as published:
+            if not published.identity.same_object(source_identity):
+                raise FilesystemIdentityError(
+                    "Published path does not identify the staged directory handle."
+                )
             return published.identity
 
     def list_names(self) -> list[str]:

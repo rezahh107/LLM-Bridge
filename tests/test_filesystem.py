@@ -33,6 +33,34 @@ class FilesystemTests(unittest.TestCase):
         with SafeDirectory.open(self.path) as reopened:
             self.assertTrue(self.root.identity.same_object(reopened.identity))
 
+    def test_directory_rename_no_replace_is_atomic_and_preserves_identity(self):
+        with self.root.create_directory_exclusive("source-parent") as source_parent, \
+             self.root.create_directory_exclusive("target-parent") as target_parent:
+            with source_parent.create_directory_exclusive("staging") as staging_created:
+                staging_identity = staging_created.identity
+                with staging_created.create_file_exclusive("marker.txt") as marker:
+                    marker.write_all(b"staged-owner-data")
+                    marker.flush()
+            with target_parent.create_directory_exclusive("occupied") as occupied:
+                occupied_identity = occupied.identity
+            with source_parent.open_directory("staging", for_rename=True) as staging:
+                with self.assertRaises(FilesystemConflict):
+                    source_parent.rename_directory_no_replace(staging, target_parent, "occupied")
+                self.assertTrue(staging.identity.same_object(staging_identity))
+                self.assertTrue(target_parent.open_directory("occupied").identity.same_object(occupied_identity))
+                published_identity = source_parent.rename_directory_no_replace(
+                    staging, target_parent, "ready"
+                )
+                self.assertTrue(published_identity.same_object(staging_identity))
+                self.assertEqual(staging.name, "ready")
+            with target_parent.open_directory("ready") as ready:
+                self.assertTrue(ready.identity.same_object(staging_identity))
+                with ready.open_file("marker.txt") as marker:
+                    self.assertEqual(marker.read_all(), b"staged-owner-data")
+            self.assertNotIn("staging", source_parent.list_names())
+            self.assertIn("occupied", target_parent.list_names())
+            self.assertIn("ready", target_parent.list_names())
+
     def test_atomic_no_replace_publication_and_readback(self):
         payload = b'{"sequence":0,"state":"REQUESTED"}'
         identity = atomic_write_no_replace(self.root, "record-00000000000000000000.json", payload)

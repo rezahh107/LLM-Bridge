@@ -357,16 +357,19 @@ class PatchCandidateRegistryTests(unittest.TestCase):
             event="HANDOFF_INTENT_DURABLE",
             data=handoff_data,
         )
-        os.rename(self.candidate_path, self.ready_path)
-        # Owner activity may happen immediately after the successful rename, before
-        # the journal append. The registry must record ownership without depending
-        # on a second open of the Ready path or a post-activation audit.
+        with SafeDirectory.open(self.candidate_parent) as source_parent, \
+             SafeDirectory.open(self.candidate_parent) as ready_parent, \
+             source_parent.open_directory(self.candidate_id, for_rename=True) as staging:
+            renamed_identity = source_parent.rename_directory_no_replace(
+                staging, ready_parent, "ready-patch-001"
+            )
+        self.assertTrue(renamed_identity.same_object(staging_identity))
         owner = self.registry.transition(
             PatchCandidateState.OWNER_OWNED,
             event="ACTIVATION_RENAME_SUCCEEDED",
             data={
                 "activation_rename_succeeded": True,
-                "ready_directory_identity": staging_identity.to_dict(),
+                "ready_directory_identity": renamed_identity.to_dict(),
             },
         )
         self.assertEqual(owner.state, PatchCandidateState.OWNER_OWNED)
