@@ -360,7 +360,7 @@ class OperationRecord:
     working_directory: str | None
     started_at_utc: str
     finished_at_utc: str
-    process_identity: ProcessIdentity
+    process_identity: ProcessIdentity | None
     environment_keys: tuple[str, ...]
     environment_value_digests: tuple[tuple[str, str], ...]
     repository_environment: RepositoryEnvironment
@@ -401,6 +401,7 @@ class GitRuntime:
                  environment_policy: EnvironmentPolicy = EnvironmentPolicy()):
         self.source = dict(os.environ if environment_source is None else environment_source)
         self.policy = environment_policy
+        self.operation_records = []
         selected = executable or select_git_executable(self.source)
         if not Path(selected).is_file():
             raise GitRuntimeError("Selected Git executable does not exist.")
@@ -596,7 +597,10 @@ class GitRuntime:
         try:
             stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            try:
+                proc.kill()
+            except OSError:
+                pass
             stdout, stderr = proc.communicate()
             return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(), "timeout")
         return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now())
@@ -697,7 +701,8 @@ class GitRuntime:
                             cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
         if audit.failure_kind or audit.exit_code != 0:
             audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
-            record = make_record(audit, (), audit_results, "config-audit")
+            record = make_record(audit, (), audit_results, audit.failure_kind or "config-audit")
+            self.operation_records.append(record)
             raise GitRuntimeError(
                 f"Effective configuration audit failed ({audit.failure_kind or audit.exit_code}, operation_id={record.operation_id}).",
                 record=record)
@@ -707,6 +712,7 @@ class GitRuntime:
         except GitRuntimeError:
             audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
             record = make_record(audit, effective, audit_results, "config-policy")
+            self.operation_records.append(record)
             raise GitRuntimeError(
                 f"Effective configuration policy rejected operation (operation_id={record.operation_id}).",
                 record=record)
@@ -735,6 +741,7 @@ class GitRuntime:
         if failure_kind is None and failed:
             failure_kind = "postcondition"
         record = make_record(spawn, effective, results, failure_kind)
+        self.operation_records.append(record)
         if failure_kind is not None:
             raise GitRuntimeError(
                 f"Git command {args[0]!r} failed ({failure_kind}, operation_id={record.operation_id}).",
