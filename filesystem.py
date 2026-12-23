@@ -670,9 +670,20 @@ class SafeDirectory:
     def assert_path_binding(self) -> None:
         """Fail closed if the display path no longer names the pinned directory."""
         self._ensure_open()
-        with SafeDirectory.open(self.path_hint) as current:
-            if not current.identity.same_object(self.identity):
-                raise FilesystemIdentityError("Directory path no longer resolves to the pinned directory object.")
+        try:
+            with SafeDirectory.open(self.path_hint) as current:
+                if not current.identity.same_object(self.identity):
+                    raise FilesystemIdentityError(
+                        "Directory path no longer resolves to the pinned directory object."
+                    )
+        except FilesystemIntegrityError as error:
+            raise FilesystemIdentityError(
+                "Directory path was replaced by a redirected or non-directory component."
+            ) from error
+        except OSError as error:
+            raise FilesystemIdentityError(
+                "Directory path can no longer be resolved to the pinned directory."
+            ) from error
 
     def open_directory(self, name: str) -> "SafeDirectory":
         self.assert_identity()
