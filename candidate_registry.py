@@ -8,7 +8,7 @@ preserved and reported as recovery-required.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
@@ -135,6 +135,7 @@ class CandidateSnapshot:
     record_identity: FileIdentity
     data: dict[str, object]
     timestamp_utc: str
+    registration_data: dict[str, object] | None = None
 
     @property
     def git_mutation_permitted(self) -> bool:
@@ -566,7 +567,7 @@ class CandidateRegistry:
         """
         if not snapshot.cleanup_prohibited:
             return
-        data = snapshot.data
+        data = snapshot.registration_data if snapshot.registration_data is not None else snapshot.data
         path = data.get("candidate_path")
         parent_evidence = data.get("parent_directory_identity")
         candidate_evidence = data.get("candidate_path_identity")
@@ -631,6 +632,7 @@ class CandidateRegistry:
         snapshots: list[CandidateSnapshot] = []
         previous_sha = ZERO_SHA256
         previous_state = None
+        durable_registration_data: dict[str, object] | None = None
         for expected_sequence, (sequence, name) in enumerate(record_names):
             if sequence != expected_sequence:
                 raise RegistryCorrupt("Journal sequence contains a gap or duplicate.")
@@ -648,6 +650,10 @@ class CandidateRegistry:
                 previous_state=previous_state,
             )
             snapshot = _snapshot_from_record(record, after)
+            if snapshot.state is CandidateState.REGISTERING:
+                durable_registration_data = dict(record["data"])
+            if durable_registration_data is not None:
+                snapshot = replace(snapshot, registration_data=dict(durable_registration_data))
             snapshots.append(snapshot)
             previous_sha = snapshot.record_sha256
             previous_state = snapshot.state
