@@ -213,7 +213,7 @@ class GitRuntimeTests(unittest.TestCase):
                 oracle(self.repo, "config", key, value)
                 with self.assertRaisesRegex(GitRuntimeError, "Forbidden repository Git configuration"):
                     runtime.execute(("status",), cwd=self.repo)
-                oracle(self.repo, "--unset-all", key)
+                oracle(self.repo, "config", "--unset-all", key)
 
     def test_non_sync_commands_force_safe_attributes_and_no_pager(self):
         runtime = self.runtime()
