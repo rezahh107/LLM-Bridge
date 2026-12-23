@@ -163,6 +163,7 @@ class GitRuntimeTests(unittest.TestCase):
             ("remote", "set-url", "origin", "https://example.invalid/repo.git"),
             ("symbolic-ref", "HEAD", "refs/heads/redirected"),
             ("hash-object", "-w", "--stdin"),
+            ("hash-object", "--stdin"),
             ("rev-parse", "--config-env", "x"),
         ):
             with self.subTest(args=args):
