@@ -181,9 +181,7 @@ class PatchCandidateRegistryTests(unittest.TestCase):
         with CandidateRegistry.open_patch(self.store, self.candidate_id) as reopened:
             self.assertEqual(reopened.current().state, PatchCandidateState.BUNDLE_PERSISTED)
         with self.assertRaises(RegistryCorrupt):
-            CandidateRegistry.open(self.store, self.candidate_id).transition(
-                "REQUESTED", event="CROSS_LIFECYCLE"
-            )
+            CandidateRegistry.open_mission(self.store, self.candidate_id)
 
     def test_create_patch_rejects_bundle_digest_mismatch_before_registry_creation(self):
         evidence = self.bundle_evidence()
@@ -251,15 +249,51 @@ class PatchCandidateRegistryTests(unittest.TestCase):
             CandidateRegistry.create(self.store, self.candidate_id)
 
     def test_patch_registry_requires_exact_candidate_branch_and_no_upstream(self):
-        self.qualify_baseline_and_branch()
+        self.import_repository()
+        self.registry.transition(
+            PatchCandidateState.BASELINE_VERIFIED,
+            event="BASELINE_INDEPENDENTLY_VERIFIED",
+            data={
+                "baseline_verified": True,
+                "object_closure_verified": True,
+                "git_metadata_independence_verified": True,
+                "alternates_absent": True,
+                "shared_common_directory_absent": True,
+                "baseline_commit_oid": "a" * 40,
+                "baseline_tree_oid": "b" * 40,
+                "baseline_metadata_sha256": "1" * 64,
+                "baseline_object_closure_sha256": "2" * 64,
+            },
+        )
+        invalid_branch = {
+            "branch_created": True,
+            "tracking_branch_absent": True,
+            "upstream_absent": True,
+            "candidate_branch": "bridge/patch-candidate/other-id",
+            "head_oid": "a" * 40,
+        }
         with self.assertRaisesRegex(CandidateRegistryError, "exact Candidate ID"):
             self.registry.transition(
-                PatchCandidateState.TRANSFORMING,
-                event="TRANSFORM_INTENT",
-                data={"transform_intent_durable": True},
+                PatchCandidateState.BRANCH_READY,
+                event="LOCAL_CANDIDATE_BRANCH_CREATED",
+                data=invalid_branch,
             )
-        # A wrong branch name is rejected before the BRANCH_READY record is published.
-        # The fixture reaches BRANCH_READY with the exact required name above.
+        self.assertEqual(self.registry.current().state, PatchCandidateState.BASELINE_VERIFIED)
+        invalid_remote = {
+            "branch_created": True,
+            "tracking_branch_absent": True,
+            "upstream_absent": True,
+            "candidate_branch": "bridge/patch-candidate/patch-001",
+            "head_oid": "a" * 40,
+            "canonical_remote": "https://user:secret@example.invalid/repo.git",
+        }
+        with self.assertRaisesRegex(CandidateRegistryError, "credential-bearing"):
+            self.registry.transition(
+                PatchCandidateState.BRANCH_READY,
+                event="LOCAL_CANDIDATE_BRANCH_CREATED",
+                data=invalid_remote,
+            )
+        self.assertEqual(self.registry.current().state, PatchCandidateState.BASELINE_VERIFIED)
 
     def test_patch_handoff_rename_itself_transfers_ownership(self):
         self.qualify_baseline_and_branch()

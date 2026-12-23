@@ -858,6 +858,19 @@ class CandidateRegistry:
             raise
 
     @classmethod
+    def open_mission(
+        cls,
+        store_path: str | os.PathLike[str],
+        candidate_id: str,
+    ) -> "CandidateRegistry":
+        """Open only a Mission Candidate registry; reject Patch records explicitly."""
+        registry = cls.open(store_path, candidate_id)
+        if registry.lifecycle != "mission":
+            registry.close()
+            raise RegistryCorrupt("The selected registry is not a Mission Candidate lifecycle.")
+        return registry
+
+    @classmethod
     def open_patch(
         cls,
         store_path: str | os.PathLike[str],
