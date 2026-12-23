@@ -230,12 +230,14 @@ class GitRuntimeTests(unittest.TestCase):
         template = self.root / "hostile-template"
         (template / "hooks").mkdir(parents=True)
         (template / "hooks" / "post-checkout").write_text("sentinel", encoding="utf-8")
+        runtime.source["GIT_TEMPLATE_DIR"] = str(template)
         target = self.root / "temporary-repository"
         target.mkdir()
         result = runtime.execute(("init", "--quiet", "--template="), cwd=target,
                                  profile="temporary-init")
         self.assertEqual(result.record.profile_id, PROFILES["temporary-init"].policy_id)
         self.assertTrue((target / ".git" / "HEAD").is_file())
+        self.assertNotIn("GIT_TEMPLATE_DIR", result.record.environment_keys)
         self.assertFalse((target / ".git" / "hooks" / "post-checkout").exists())
         occupied = self.root / "occupied"
         occupied.mkdir()
