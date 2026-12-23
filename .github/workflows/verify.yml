@@ -35,70 +35,7 @@ jobs:
           $records = @()
           $credentialFiles = @()
           foreach ($key in $keyOutput) {
-            $exactKey = '^' + [regex]::Escape([string]$key) + '
-      - name: Qualify the exact operational ZIP and independently extracted Handoff
-        env:
-          UV_PYTHON_PREFERENCE: only-managed
-        shell: pwsh
-        run: |
-          $head = $env:GITHUB_SHA
-          $version = uv run --locked python -c "import tomllib; print(tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']['version'])"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dist = Join-Path $env:RUNNER_TEMP 'Bridge Distribution'
-          uv run --locked python scripts/release_package.py build "v$version" $head $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $head --operational --repository $env:GITHUB_WORKSPACE
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mode = @()
-          if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }
-          $result = uv run --locked python tests/qualify_operation.py $zip $head @mode 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-          if ($env:RUNNER_OS -eq 'Windows') {
-            $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
-            Expand-Archive -LiteralPath $zip -DestinationPath $destination
-            $stable = Join-Path $destination "LLM-Bridge-v$version"
-            & (Join-Path $stable 'Launch.cmd') --smoke
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
-          }
-          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
-      - name: Exchange using the published GitHub Desktop Git without PATH Git
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
-          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
-          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
-          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-      - if: ${{ !cancelled() }}
-        env:
-          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
-        shell: pwsh
-        run: |
-          $result = uv run --locked python -m unittest discover -s tests -v 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|ValueError:)' |
-              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
-            exit $exit
-          }
-
+            $exactKey = '^' + [regex]::Escape([string]$key) + '$'
             $values = @(& $git -C $root config --local --no-includes --get-all $exactKey)
             if ($LASTEXITCODE -ne 0 -or $values.Count -eq 0) {
               throw 'Unable to read an includeIf value without following included configuration.'
@@ -106,70 +43,7 @@ jobs:
             foreach ($value in $values) {
               $normalized = ([string]$value).Replace('\', '/')
               $name = [IO.Path]::GetFileName($normalized)
-              if ($name -notmatch '^git-credentials-[0-9a-f-]+\.config
-      - name: Qualify the exact operational ZIP and independently extracted Handoff
-        env:
-          UV_PYTHON_PREFERENCE: only-managed
-        shell: pwsh
-        run: |
-          $head = $env:GITHUB_SHA
-          $version = uv run --locked python -c "import tomllib; print(tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']['version'])"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dist = Join-Path $env:RUNNER_TEMP 'Bridge Distribution'
-          uv run --locked python scripts/release_package.py build "v$version" $head $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $head --operational --repository $env:GITHUB_WORKSPACE
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mode = @()
-          if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }
-          $result = uv run --locked python tests/qualify_operation.py $zip $head @mode 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-          if ($env:RUNNER_OS -eq 'Windows') {
-            $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
-            Expand-Archive -LiteralPath $zip -DestinationPath $destination
-            $stable = Join-Path $destination "LLM-Bridge-v$version"
-            & (Join-Path $stable 'Launch.cmd') --smoke
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
-          }
-          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
-      - name: Exchange using the published GitHub Desktop Git without PATH Git
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
-          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
-          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
-          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-      - if: ${{ !cancelled() }}
-        env:
-          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
-        shell: pwsh
-        run: |
-          $result = uv run --locked python -m unittest discover -s tests -v 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|ValueError:)' |
-              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
-            exit $exit
-          }
-) {
+              if ($name -notmatch '^git-credentials-[0-9a-f-]+\.config$') {
                 throw 'An includeIf entry is not a recognized temporary checkout credential route; refusing to remove it.'
               }
               if ($normalized.StartsWith('/github/runner_temp/', [StringComparison]::OrdinalIgnoreCase)) {
@@ -195,6 +69,12 @@ jobs:
             if (Test-Path -LiteralPath $path -PathType Leaf) {
               Remove-Item -LiteralPath $path -Force
             }
+          }
+
+          $remaining = @(& $git -C $root config --local --no-includes --name-only --get-regexp '^includeIf\.gitdir:')
+          $remainingExit = $LASTEXITCODE
+          if ($remainingExit -eq 0 -or $remainingExit -notin @(0, 1)) {
+            throw 'Unrecognized checkout-local includeIf configuration remains; isolated Git must reject it.'
           }
           Write-Output "Removed $($records.Count) verified temporary checkout credential include entries; no other includeIf configuration was changed."
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
