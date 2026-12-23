@@ -132,7 +132,7 @@ class CandidateRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "missing mandatory evidence"):
             registry.transition(CandidateState.REGISTERING, event="REGISTERING", data=data)
         self.assertEqual(registry.current().state, CandidateState.CREATING)
-        self.assertFalse(any(name.startswith(".pending-") for name in
+        self.assertFalse(any(path.name.startswith(".pending-") for path in
                              (self.store / "candidate-001").iterdir()))
 
     def test_registering_requires_absence_checks_and_real_directory_identities(self):
@@ -221,6 +221,35 @@ class CandidateRegistryTests(unittest.TestCase):
         snapshot = registry.current()
         self.assertEqual(snapshot.state, CandidateState.REQUESTED)
         self.assertFalse((outside / "record-00000000000000000000.json").exists())
+
+    def test_requested_cannot_skip_creating_to_creation_failed(self):
+        registry = self.create()
+        with self.assertRaises(InvalidTransition):
+            registry.transition(
+                CandidateState.CREATION_FAILED,
+                event="PREPARATION_FAILED",
+                data={"reason": "preflight", "git_mutation_possible": False},
+            )
+        self.assertEqual(registry.current().state, CandidateState.REQUESTED)
+
+    def test_ready_for_owner_review_blocks_further_bridge_git_mutation(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+        )
+        registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+        registry.transition(CandidateState.APPLYING, event="APPLY_STARTED")
+        ready = registry.transition(
+            CandidateState.READY_FOR_OWNER_REVIEW,
+            event="CANDIDATE_READY",
+        )
+        self.assertTrue(ready.cleanup_prohibited)
+        self.assertFalse(ready.git_mutation_permitted)
+        with self.assertRaises(InvalidTransition):
+            registry.assert_git_mutation_allowed()
 
     def test_owner_owned_is_terminal_for_automatic_registry_transitions(self):
         registry = self.create()

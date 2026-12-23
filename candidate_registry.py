@@ -79,7 +79,7 @@ class CandidateState(str, Enum):
 
 _TRANSITIONS = {
     CandidateState.REQUESTED: {
-        CandidateState.CREATING, CandidateState.CREATION_FAILED,
+        CandidateState.CREATING,
     },
     CandidateState.CREATING: {
         CandidateState.REGISTERING, CandidateState.CREATION_FAILED,
@@ -142,7 +142,6 @@ class CandidateSnapshot:
             CandidateState.REGISTERING,
             CandidateState.REGISTERED,
             CandidateState.APPLYING,
-            CandidateState.READY_FOR_OWNER_REVIEW,
         } and self.cleanup_prohibited
 
 
