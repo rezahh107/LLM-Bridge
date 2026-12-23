@@ -76,6 +76,8 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(Path(env["TMPDIR"]), runtime._runtime_tmp)
         self.assertNotIn(str(self.root / "host-home"), env["HOME"])
         self.assertNotIn(str(self.root / "host-xdg"), env["XDG_CONFIG_HOME"])
+        self.assertEqual(evidence["HOME"], hashlib.sha256(env["HOME"].encode()).hexdigest())
+        self.assertEqual(evidence["PATH"], hashlib.sha256(env["PATH"].encode()).hexdigest())
         self.assertEqual(env["PATH"].split(os.pathsep)[0], str(Path(GIT).resolve().parent))
         self.assertNotIn(str(self.root / "untrusted-bin"), env["PATH"])
 
