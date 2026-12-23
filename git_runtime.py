@@ -531,8 +531,13 @@ class GitRuntime:
             and any(pattern.search(entry.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG)
         ]
         if violations:
-            keys = ", ".join(sorted({entry.key for entry in violations}))
-            raise GitRuntimeError(f"Forbidden repository Git configuration detected: {keys}")
+            details = sorted({
+                f"{entry.scope}:{entry.origin}:{entry.key}"
+                for entry in violations
+            })
+            raise GitRuntimeError(
+                "Forbidden repository Git configuration detected: " + "; ".join(details)
+            )
 
     def preflight_attributes(self, paths, *, cwd, repository_context=None):
         encoded = []

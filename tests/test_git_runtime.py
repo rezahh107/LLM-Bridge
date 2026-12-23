@@ -40,7 +40,7 @@ class GitRuntimeTests(unittest.TestCase):
         oracle(None, "init", "--quiet", str(self.repo))
         oracle(self.repo, "config", "user.name", "Runtime Fixture")
         oracle(self.repo, "config", "user.email", "runtime@example.invalid")
-        (self.repo / "tracked.txt").write_text("fixture\n", encoding="utf-8")
+        (self.repo / "tracked.txt").write_bytes(b"fixture\n")
         oracle(self.repo, "add", "tracked.txt")
         oracle(self.repo, "commit", "--quiet", "-m", "fixture")
 
