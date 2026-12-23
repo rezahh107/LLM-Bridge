@@ -426,7 +426,7 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
 
 def _win_rename_no_replace(
     source_handle: int,
-    target_parent_handle: int,
+    target_parent_handle: int | None,
     target_name: str,
     *,
     operation: str,
@@ -440,7 +440,9 @@ def _win_rename_no_replace(
     buffer = ctypes.create_string_buffer(offset + len(name_data))
     info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
     info.ReplaceIfExists = 0
-    info.RootDirectory = wt.HANDLE(target_parent_handle)
+    info.RootDirectory = (
+        wt.HANDLE() if target_parent_handle is None else wt.HANDLE(target_parent_handle)
+    )
     info.FileNameLength = len(name_data)
     ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
 
@@ -1047,8 +1049,9 @@ class SafeDirectory:
             raise FilesystemIdentityError("Source file is not pinned in this directory.")
         source_identity = source.verify_identity()
         if os.name == "nt":
+            # File publication always stays in the already-pinned source parent.
             _win_rename_no_replace(
-                source._handle, self._handle, target_name,
+                source._handle, None, target_name,
                 operation="No-replace file publication",
             )
         else:
@@ -1076,7 +1079,18 @@ class SafeDirectory:
                     raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is unsupported.")
                 raise OSError(code, "renameat2(RENAME_NOREPLACE) failed.")
         source.name = target_name
-        source.verify_identity(source_identity)
+        post_rename_identity = source._query_identity()
+        if not post_rename_identity.same_object(source_identity):
+            identity_fields = ("platform", "volume_id", "file_id", "generation", "kind")
+            changed_fields = [
+                field for field in identity_fields
+                if getattr(post_rename_identity, field) != getattr(source_identity, field)
+            ]
+            raise FilesystemIdentityError(
+                "The open file handle changed identity fields after rename: "
+                + ", ".join(changed_fields)
+                + "."
+            )
         self.flush()
         with self.open_file(target_name) as published:
             if not published.identity.same_object(source_identity):
@@ -1099,6 +1113,7 @@ class SafeDirectory:
         if not isinstance(target_parent, SafeDirectory):
             raise TypeError("A pinned target_parent SafeDirectory is required.")
         target_parent.assert_identity()
+        same_parent = self.identity.same_object(target_parent.identity)
         # The display paths are part of the handoff contract. Reject a parent
         # swapped to a symlink or another directory before performing the rename.
         self.assert_path_binding()
@@ -1124,7 +1139,9 @@ class SafeDirectory:
                 if not current.identity.same_object(source_identity):
                     raise FilesystemIdentityError("Source directory entry was replaced before rename.")
             _win_rename_no_replace(
-                source._handle, target_parent._handle, target_name,
+                source._handle,
+                None if same_parent else target_parent._handle,
+                target_name,
                 operation="Directory no-replace rename",
             )
         else:
@@ -1156,7 +1173,7 @@ class SafeDirectory:
         if not source.assert_identity().same_object(source_identity):
             raise FilesystemIdentityError("Renamed directory handle identity changed.")
         self.flush()
-        if target_parent is not self:
+        if not same_parent:
             target_parent.flush()
         # If either display path was redirected during the rename, preserve the
         # moved object and fail closed rather than report a usable Ready path.

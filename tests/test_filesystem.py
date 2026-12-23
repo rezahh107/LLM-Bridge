@@ -64,9 +64,12 @@ class FilesystemTests(unittest.TestCase):
                 with created.create_file_exclusive("payload.bin") as payload:
                     payload.write_all(b"preserve")
                     payload.flush()
-            with parent.open_directory("before", for_rename=True) as source:
-                moved = parent.rename_directory_no_replace(source, parent, "after")
-                self.assertTrue(moved.same_object(original_identity))
+            with self.root.open_directory("same-parent") as target_parent_alias:
+                with parent.open_directory("before", for_rename=True) as source:
+                    moved = parent.rename_directory_no_replace(
+                        source, target_parent_alias, "after"
+                    )
+                    self.assertTrue(moved.same_object(original_identity))
             with parent.open_directory("after") as renamed:
                 self.assertTrue(renamed.identity.same_object(original_identity))
                 with renamed.open_file("payload.bin") as payload:
