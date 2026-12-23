@@ -342,7 +342,22 @@ class OperationRecord:
     permitted_metadata_effects: tuple[str, ...]
     expected_postconditions: tuple[ExpectedPostcondition, ...]
     postcondition_results: tuple[PostconditionResult, ...]
-    exit_code: int
+    exit_code: int | None
+    failure_kind: str | None = None
+    spawn_error_type: str | None = None
+    stderr_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class SpawnResult:
+    stdout: bytes
+    stderr: bytes
+    exit_code: int | None
+    process_identity: ProcessIdentity | None
+    started_at_utc: str
+    finished_at_utc: str
+    failure_kind: str | None = None
+    error_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -484,15 +499,15 @@ class GitRuntime:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         except OSError as error:
-            raise GitRuntimeError(f"Git process could not start ({type(error).__name__}).") from error
+            return SpawnResult(b"", b"", None, None, started, _now(), "spawn", type(error).__name__)
         identity = ProcessIdentity(proc.pid, sys.platform, started, *_native_process_identity(proc.pid))
         try:
             stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
-        except subprocess.TimeoutExpired as error:
+        except subprocess.TimeoutExpired:
             proc.kill()
-            proc.communicate()
-            raise GitRuntimeError(f"Git root process timed out after {timeout:g}s (pid={proc.pid}).") from error
-        return stdout, stderr, proc.returncode, identity, started, _now()
+            stdout, stderr = proc.communicate()
+            return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(), "timeout")
+        return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now())
 
     def inspect_effective_configuration(self, *, cwd=None, profile="read-only",
                                         overrides=(), repository_environment=RepositoryEnvironment()):
@@ -505,11 +520,11 @@ class GitRuntime:
         env, _ = self._build_environment(p, repository_environment)
         all_overrides = self._effective_overrides(p, overrides)
         argv = self._argv_prefix(cwd, all_overrides, p)
-        out, _, code, _, _, _ = self._spawn([*argv, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
-                                             cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
-        if code:
-            raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
-        entries = _config_entries(out)
+        audit = self._spawn([*argv, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
+                             cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
+        if audit.failure_kind or audit.exit_code != 0:
+            raise GitRuntimeError(f"Effective configuration audit failed ({audit.failure_kind or audit.exit_code}).")
+        entries = _config_entries(audit.stdout)
         self._validate_effective_configuration(entries, p)
         return entries
 
@@ -530,52 +545,75 @@ class GitRuntime:
         all_overrides = self._effective_overrides(p, overrides)
         env, env_evidence = self._build_environment(p, repository_environment)
         prefix = self._argv_prefix(cwd, all_overrides, p)
-        audit, _, code, _, _, _ = self._spawn([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
-                                               cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
-        if code:
-            raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
-        effective = _config_entries(audit)
-        self._validate_effective_configuration(effective, p)
-        argv = [*prefix, *args]
-        stdout, stderr, code, identity, started, finished = self._spawn(
-            argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
         conditions = tuple(expected_postconditions)
+        argv = [*prefix, *args]
+        override_evidence = tuple(ConfigOverrideEvidence(
+            x.key, f"<redacted sha256:{_sha(x.value.encode())}>" if _SENSITIVE.search(x.key) else x.value,
+            x.source, _sha(x.value.encode()), bool(_SENSITIVE.search(x.key))) for x in all_overrides)
+
+        def make_record(spawn, effective, results, failure_kind=None):
+            safe_argv = []
+            i = 0
+            while i < len(argv):
+                a = argv[i]
+                safe_argv.append(re.sub(r"(?i)(password|token|secret)=([^&]+)", r"\1=<redacted>", re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1<redacted>@", a)))
+                if a == "-c" and i + 1 < len(argv):
+                    spec = argv[i + 1]
+                    key, sep, val = spec.partition("=")
+                    safe_argv.append(f"{key}=<redacted sha256:{_sha(val.encode())}>" if sep and _SENSITIVE.search(key) else spec)
+                    i += 2
+                else:
+                    i += 1
+            return OperationRecord(
+                str(uuid4()), p.policy_id, self.policy.policy_id, self.git_version, self.executable,
+                tuple(safe_argv), _sha(json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode()),
+                str(cwd) if cwd else None, spawn.started_at_utc, spawn.finished_at_utc,
+                spawn.process_identity, tuple(sorted(env)), tuple(sorted(env_evidence.items())),
+                repository_environment, override_evidence, effective, p.metadata_effects,
+                conditions, tuple(results), spawn.exit_code,
+                failure_kind or spawn.failure_kind,
+                spawn.error_type, _sha(spawn.stderr))
+
+        audit = self._spawn([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
+                            cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
+        if audit.failure_kind or audit.exit_code != 0:
+            audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
+            record = make_record(audit, (), audit_results, "config-audit")
+            raise GitRuntimeError(
+                f"Effective configuration audit failed ({audit.failure_kind or audit.exit_code}, operation_id={record.operation_id}).",
+                record=record)
+        effective = _config_entries(audit.stdout)
+        try:
+            self._validate_effective_configuration(effective, p)
+        except GitRuntimeError:
+            audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
+            record = make_record(audit, effective, audit_results, "config-policy")
+            raise GitRuntimeError(
+                f"Effective configuration policy rejected operation (operation_id={record.operation_id}).",
+                record=record)
+
+        spawn = self._spawn(argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
         results = []
         for c in conditions:
             if c.kind == "exit_code":
-                observed = code
+                observed = spawn.exit_code
             elif c.kind == "path_exists":
                 observed = Path(c.target).exists()
             elif c.kind == "file_sha256":
                 try: observed = _sha(Path(c.target).read_bytes())
                 except OSError: observed = None
             else:
-                observed = _sha(stdout)
+                observed = _sha(spawn.stdout)
             results.append(PostconditionResult(c, observed, observed == c.expected))
-        override_evidence = tuple(ConfigOverrideEvidence(
-            x.key, f"<redacted sha256:{_sha(x.value.encode())}>" if _SENSITIVE.search(x.key) else x.value,
-            x.source, _sha(x.value.encode()), bool(_SENSITIVE.search(x.key))) for x in all_overrides)
-        safe_argv = []
-        i = 0
-        while i < len(argv):
-            a = argv[i]
-            safe_argv.append(re.sub(r"(?i)(password|token|secret)=([^&]+)", r"\1=<redacted>", re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1<redacted>@", a)))
-            if a == "-c" and i + 1 < len(argv):
-                spec = argv[i + 1]
-                key, sep, val = spec.partition("=")
-                safe_argv.append(f"{key}=<redacted sha256:{_sha(val.encode())}>" if sep and _SENSITIVE.search(key) else spec)
-                i += 2
-            else:
-                i += 1
-        record = OperationRecord(
-            str(uuid4()), p.policy_id, self.policy.policy_id, self.git_version, self.executable,
-            tuple(safe_argv), _sha(json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode()),
-            str(cwd) if cwd else None, started, finished, identity, tuple(sorted(env)),
-            tuple(sorted(env_evidence.items())), repository_environment, override_evidence, effective,
-            p.metadata_effects, conditions, tuple(results), code)
         failed = [x for x in results if x.condition.required and not x.satisfied]
-        if code not in allowed_exit_codes:
-            raise GitRuntimeError(f"Git command {args[0]!r} failed (exit={code}, operation_id={record.operation_id}).", record=record)
-        if failed:
-            raise GitRuntimeError(f"Required postcondition failed (operation_id={record.operation_id}).", record=record)
-        return ExecutionResult(stdout, stderr, record)
+        failure_kind = spawn.failure_kind
+        if failure_kind is None and spawn.exit_code not in allowed_exit_codes:
+            failure_kind = "nonzero-exit"
+        if failure_kind is None and failed:
+            failure_kind = "postcondition"
+        record = make_record(spawn, effective, results, failure_kind)
+        if failure_kind is not None:
+            raise GitRuntimeError(
+                f"Git command {args[0]!r} failed ({failure_kind}, operation_id={record.operation_id}).",
+                record=record)
+        return ExecutionResult(spawn.stdout, spawn.stderr, record)
