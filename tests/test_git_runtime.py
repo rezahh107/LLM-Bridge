@@ -286,6 +286,34 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(len(result.record.postcondition_results), 3)
         self.assertTrue(all(x.satisfied for x in result.record.postcondition_results))
 
+    def test_spawn_failure_retains_complete_operation_record(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        runtime.executable = str(self.root / "missing-git-executable")
+        with self.assertRaises(GitRuntimeError) as caught:
+            runtime.execute(("status",), cwd=self.repo,
+                            expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
+        record = caught.exception.record
+        self.assertIsNotNone(record)
+        self.assertEqual(record.failure_kind, "config-audit")
+        self.assertEqual(record.spawn_error_type, "FileNotFoundError")
+        self.assertIsNone(record.process_identity)
+        self.assertIsNone(record.exit_code)
+        self.assertEqual(len(record.stderr_sha256), 64)
+        self.assertEqual(len(record.expected_postconditions), 1)
+        self.assertFalse(record.postcondition_results[0].satisfied)
+
+    def test_spawn_timeout_captures_root_process_identity_and_stderr(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime._spawn([sys.executable, "-c", "import time; time.sleep(1)"],
+                                cwd=self.root, env=os.environ, input_data=None, timeout=0.01)
+        self.assertEqual(result.failure_kind, "timeout")
+        self.assertIsNotNone(result.process_identity)
+        self.assertGreater(result.process_identity.pid, 0)
+        self.assertIsNotNone(result.exit_code)
+        self.assertIsInstance(result.stderr, bytes)
+
     def test_failed_command_retains_operation_record(self):
         with self.assertRaises(GitRuntimeError) as caught:
             self.runtime().execute(("rev-parse", "--verify", "refs/heads/not-here"), cwd=self.repo)
