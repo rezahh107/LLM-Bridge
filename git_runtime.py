@@ -503,6 +503,11 @@ class GitRuntime:
         paths = paths_data[:-1].split(b"\n")
         if not paths or any(not path or b"\r" in path for path in paths):
             raise GitRuntimeError("Attribute preflight requires non-empty paths without newline characters.")
+        for path in paths:
+            components = path.split(b"/")
+            if (path.startswith(b"/") or re.match(rb"^[A-Za-z]:", path) or bytes((92,)) in path
+                    or any(part in {b"", b".", b".."} for part in components)):
+                raise GitRuntimeError("Attribute preflight paths must be normalized repository-relative paths.")
         attributes = ("filter", "working-tree-encoding", "ident", "crlf",
                       "diff", "merge", "text", "eol", "export-subst")
         checked = self.execute(
