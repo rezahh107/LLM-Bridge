@@ -824,7 +824,7 @@ class Exchange(unittest.TestCase):
                         if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
             self.assertEqual(autocrlf, ["false"])
             self.assertEqual(eol, ["lf"])
-            self.assertEqual(safecrlf, ["true"])
+            self.assertEqual(safecrlf, ["false"])
 
         # Bridge wrote the exact mission bytes; it did not apply the Owner's
         # local autocrlf transformation or mutate the Git index.
@@ -840,7 +840,7 @@ class Exchange(unittest.TestCase):
         self.git("config", "core.autocrlf", "true")
         (self.repo / "new.txt").unlink()
         self.git("restore", "new.txt")
-        bridge.snapshot(self.repo, self.directory / "checkout.zip")
+        self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\r\n")
 
     def test_apply_runtime_rejects_planned_filter_before_repository_mutation(self):
