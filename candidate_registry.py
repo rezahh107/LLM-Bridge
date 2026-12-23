@@ -106,6 +106,49 @@ _TRANSITIONS = {
     CandidateState.CLEANUP_PENDING: set(),
 }
 
+
+class PatchCandidateState(str, Enum):
+    BUNDLE_PERSISTED = "BUNDLE_PERSISTED"
+    ALLOCATING = "ALLOCATING"
+    CLONING = "CLONING"
+    CLONED_UNVERIFIED = "CLONED_UNVERIFIED"
+    BASELINE_VERIFIED = "BASELINE_VERIFIED"
+    BRANCH_READY = "BRANCH_READY"
+    TRANSFORMING = "TRANSFORMING"
+    TRANSFORMED = "TRANSFORMED"
+    VERIFYING = "VERIFYING"
+    READY_STAGED = "READY_STAGED"
+    HANDOFF_PENDING = "HANDOFF_PENDING"
+    OWNER_OWNED = "OWNER_OWNED"
+    OWNER_ACTIVE = "OWNER_ACTIVE"
+    OWNER_REMOVED = "OWNER_REMOVED"
+    HANDOFF_UNKNOWN = "HANDOFF_UNKNOWN"
+    QUARANTINED = "QUARANTINED"
+
+
+_PATCH_TRANSITIONS = {
+    PatchCandidateState.BUNDLE_PERSISTED: {PatchCandidateState.ALLOCATING, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.ALLOCATING: {PatchCandidateState.CLONING, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.CLONING: {PatchCandidateState.CLONED_UNVERIFIED, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.CLONED_UNVERIFIED: {PatchCandidateState.BASELINE_VERIFIED, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.BASELINE_VERIFIED: {PatchCandidateState.BRANCH_READY, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.BRANCH_READY: {PatchCandidateState.TRANSFORMING, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.TRANSFORMING: {PatchCandidateState.TRANSFORMED, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.TRANSFORMED: {PatchCandidateState.VERIFYING, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.VERIFYING: {PatchCandidateState.READY_STAGED, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.READY_STAGED: {PatchCandidateState.HANDOFF_PENDING, PatchCandidateState.QUARANTINED},
+    PatchCandidateState.HANDOFF_PENDING: {
+        PatchCandidateState.OWNER_OWNED, PatchCandidateState.HANDOFF_UNKNOWN,
+        PatchCandidateState.QUARANTINED,
+    },
+    PatchCandidateState.OWNER_OWNED: {PatchCandidateState.OWNER_ACTIVE, PatchCandidateState.OWNER_REMOVED},
+    PatchCandidateState.OWNER_ACTIVE: {PatchCandidateState.OWNER_REMOVED},
+    PatchCandidateState.OWNER_REMOVED: set(),
+    PatchCandidateState.HANDOFF_UNKNOWN: set(),
+    PatchCandidateState.QUARANTINED: set(),
+}
+
+
 _REGISTERING_FIELDS = {
     "source_repository_identity",
     "source_commit_oid",
@@ -129,7 +172,8 @@ class CandidateSnapshot:
     candidate_id: str
     generation_id: str
     sequence: int
-    state: CandidateState
+    state: CandidateState | PatchCandidateState
+    lifecycle: str
     cleanup_prohibited: bool
     record_sha256: str
     record_identity: FileIdentity
@@ -139,11 +183,27 @@ class CandidateSnapshot:
 
     @property
     def git_mutation_permitted(self) -> bool:
+        if self.lifecycle == "mission":
+            return self.state in {
+                CandidateState.REGISTERING,
+                CandidateState.REGISTERED,
+                CandidateState.APPLYING,
+            } and self.cleanup_prohibited
         return self.state in {
-            CandidateState.REGISTERING,
-            CandidateState.REGISTERED,
-            CandidateState.APPLYING,
+            PatchCandidateState.CLONING,
+            PatchCandidateState.BRANCH_READY,
+            PatchCandidateState.TRANSFORMING,
+            PatchCandidateState.TRANSFORMED,
+            PatchCandidateState.VERIFYING,
         } and self.cleanup_prohibited
+
+    @property
+    def review_required(self) -> bool:
+        return (
+            self.lifecycle == "patch"
+            and self.state is PatchCandidateState.OWNER_OWNED
+            and self.data.get("review_required") is True
+        )
 
 
 def _reject_duplicate_pairs(pairs):
@@ -287,8 +347,41 @@ def _validate_registering_data(
             ) from error
 
 
-def _transition_allowed(previous: CandidateState, target: CandidateState) -> bool:
-    return target in _TRANSITIONS[previous]
+def _initial_state(lifecycle: str):
+    if lifecycle == "mission":
+        return CandidateState.REQUESTED
+    if lifecycle == "patch":
+        return PatchCandidateState.BUNDLE_PERSISTED
+    raise CandidateRegistryError("Unknown Candidate lifecycle namespace.")
+
+
+def _state_from_value(lifecycle: str, value: object):
+    try:
+        if lifecycle == "mission":
+            return CandidateState(value)
+        if lifecycle == "patch":
+            return PatchCandidateState(value)
+    except (TypeError, ValueError) as error:
+        raise RegistryCorrupt("Unknown Candidate state for its lifecycle namespace.") from error
+    raise RegistryCorrupt("Unknown Candidate lifecycle namespace.")
+
+
+def _transition_allowed(lifecycle: str, previous, target, *, event: str = "", data=None) -> bool:
+    transitions = _TRANSITIONS if lifecycle == "mission" else _PATCH_TRANSITIONS
+    if lifecycle == "patch" and previous is PatchCandidateState.OWNER_OWNED and target is previous:
+        return event == "POST_ACTIVATION_REVIEW_REQUIRED" and isinstance(data, dict) and data.get("review_required") is True
+    return target in transitions.get(previous, set())
+
+
+def _cleanup_required(lifecycle: str, state) -> bool:
+    if lifecycle == "mission":
+        return state in {
+            CandidateState.REGISTERING, CandidateState.REGISTERED,
+            CandidateState.APPLYING, CandidateState.READY_FOR_OWNER_REVIEW,
+            CandidateState.OWNER_OWNED, CandidateState.REVIEW_REQUIRED,
+            CandidateState.CLEANUP_PENDING,
+        }
+    return state is not PatchCandidateState.BUNDLE_PERSISTED
 
 
 class CandidateRegistry:
