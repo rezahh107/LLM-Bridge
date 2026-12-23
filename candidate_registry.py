@@ -360,7 +360,6 @@ class CandidateRegistry:
             registry = cls(
                 store, directory, candidate_id, generation_id,
                 store_identity, directory_identity, lock_identity,
-                lifecycle="mission",
             )
             with registry._writer_guard():
                 registry._append_record(
