@@ -1,0 +1,924 @@
+"""Handle-bound filesystem primitives for durable Candidate state.
+
+This module deliberately exposes create-only publication and no automatic
+cleanup primitive.  An ambiguous identity or incomplete publication is kept
+for recovery review rather than being removed by guessing from a pathname.
+"""
+from __future__ import annotations
+
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import unicodedata
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+
+class FilesystemError(RuntimeError):
+    """Base class for fail-closed filesystem errors."""
+
+
+class FilesystemCapabilityError(FilesystemError):
+    """A required native filesystem primitive is unavailable."""
+
+
+class FilesystemIdentityError(FilesystemError):
+    """The open object cannot be tied to the recorded filesystem identity."""
+
+
+class FilesystemConflict(FilesystemError):
+    """A create-only or no-replace operation found an existing object."""
+
+
+class FilesystemIntegrityError(FilesystemError):
+    """A filesystem object is linked, redirected, special, or otherwise invalid."""
+
+
+class IncompletePublication(FilesystemError):
+    """A publication stopped before durable verification; its artifacts are preserved."""
+
+
+@dataclass(frozen=True)
+class FileIdentity:
+    platform: str
+    volume_id: str
+    file_id: str
+    generation: str
+    kind: str
+    size: int
+    change_time_ns: int
+
+    def same_object(self, other: "FileIdentity") -> bool:
+        return (
+            isinstance(other, FileIdentity)
+            and self.platform == other.platform
+            and self.volume_id == other.volume_id
+            and self.file_id == other.file_id
+            and self.generation == other.generation
+            and self.kind == other.kind
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "platform": self.platform,
+            "volume_id": self.volume_id,
+            "file_id": self.file_id,
+            "generation": self.generation,
+            "kind": self.kind,
+            "size": self.size,
+            "change_time_ns": self.change_time_ns,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "FileIdentity":
+        required = {
+            "platform", "volume_id", "file_id", "generation",
+            "kind", "size", "change_time_ns",
+        }
+        if not isinstance(value, dict) or set(value) != required:
+            raise FilesystemIdentityError("Malformed serialized file identity.")
+        if any(not isinstance(value[key], str) or not value[key] for key in
+               ("platform", "volume_id", "file_id", "generation", "kind")):
+            raise FilesystemIdentityError("File identity fields must be non-empty strings.")
+        if type(value["size"]) is not int or value["size"] < 0:
+            raise FilesystemIdentityError("Invalid file identity size.")
+        if type(value["change_time_ns"]) is not int or value["change_time_ns"] < 0:
+            raise FilesystemIdentityError("Invalid file identity change time.")
+        return cls(
+            platform=value["platform"], volume_id=value["volume_id"],
+            file_id=value["file_id"], generation=value["generation"],
+            kind=value["kind"], size=value["size"],
+            change_time_ns=value["change_time_ns"],
+        )
+
+
+def validate_component(name: str) -> str:
+    """Validate one ordinary path component; never accept a path fragment."""
+    if not isinstance(name, str) or not name or name in {".", ".."}:
+        raise FilesystemIntegrityError("A single non-empty path component is required.")
+    if any(ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF for ch in name):
+        raise FilesystemIntegrityError("Control characters and surrogate code points are unsupported.")
+    if "/" in name or "\\" in name or "\x00" in name or ":" in name:
+        raise FilesystemIntegrityError("Path separators, NUL, and alternate data stream syntax are forbidden.")
+    if unicodedata.normalize("NFC", name) != name:
+        raise FilesystemIntegrityError("Non-canonical Unicode path component.")
+    if name.endswith((" ", ".")):
+        raise FilesystemIntegrityError("Trailing spaces and dots are unsupported.")
+    if sys.platform == "win32":
+        stem = name.split(".", 1)[0].upper()
+        reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+        reserved.update(f"COM{i}" for i in range(1, 10))
+        reserved.update(f"LPT{i}" for i in range(1, 10))
+        if stem in reserved:
+            raise FilesystemIntegrityError("Reserved Windows device name.")
+        if len(name.encode("utf-16-le")) > 510:
+            raise FilesystemIntegrityError("Windows path component exceeds the supported length.")
+    return name
+
+
+def _linux_statx(fd: int) -> tuple[str, str, int]:
+    """Return volume identity, file identity and birth-time generation from statx."""
+    if not sys.platform.startswith("linux"):
+        raise FilesystemCapabilityError("This filesystem backend supports Linux and Windows only.")
+
+    class _Timestamp(ctypes.Structure):
+        _fields_ = [
+            ("tv_sec", ctypes.c_int64),
+            ("tv_nsec", ctypes.c_uint32),
+            ("reserved", ctypes.c_int32),
+        ]
+
+    class _Statx(ctypes.Structure):
+        _fields_ = [
+            ("mask", ctypes.c_uint32),
+            ("blksize", ctypes.c_uint32),
+            ("attributes", ctypes.c_uint64),
+            ("nlink", ctypes.c_uint32),
+            ("uid", ctypes.c_uint32),
+            ("gid", ctypes.c_uint32),
+            ("mode", ctypes.c_uint16),
+            ("spare0", ctypes.c_uint16),
+            ("ino", ctypes.c_uint64),
+            ("size", ctypes.c_uint64),
+            ("blocks", ctypes.c_uint64),
+            ("attributes_mask", ctypes.c_uint64),
+            ("atime", _Timestamp),
+            ("btime", _Timestamp),
+            ("ctime", _Timestamp),
+            ("mtime", _Timestamp),
+            ("rdev_major", ctypes.c_uint32),
+            ("rdev_minor", ctypes.c_uint32),
+            ("dev_major", ctypes.c_uint32),
+            ("dev_minor", ctypes.c_uint32),
+            ("mnt_id", ctypes.c_uint64),
+            ("dio_mem_align", ctypes.c_uint32),
+            ("dio_offset_align", ctypes.c_uint32),
+            ("spare3", ctypes.c_uint64 * 12),
+        ]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    statx = getattr(libc, "statx", None)
+    if statx is None:
+        raise FilesystemCapabilityError("Linux statx is required for non-reusable file identity.")
+    statx.argtypes = [
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint,
+        ctypes.POINTER(_Statx),
+    ]
+    statx.restype = ctypes.c_int
+    result = _Statx()
+    # AT_EMPTY_PATH | AT_STATX_SYNC_AS_STAT; request basic fields, btime and mount ID.
+    rc = statx(fd, b"", 0x1000, 0x7FF | 0x800 | 0x1000, ctypes.byref(result))
+    if rc != 0:
+        code = ctypes.get_errno()
+        raise FilesystemCapabilityError(
+            f"statx identity query failed with errno={code}."
+        )
+    required = 0x800 | 0x1000
+    if result.mask & required != required or not result.btime.tv_sec and not result.btime.tv_nsec:
+        raise FilesystemCapabilityError(
+            "The filesystem does not expose birth time and mount identity; durable identity cannot be proven."
+        )
+    volume = f"{result.dev_major}:{result.dev_minor}:{result.mnt_id}"
+    generation_ns = result.btime.tv_sec * 1_000_000_000 + result.btime.tv_nsec
+    return volume, str(result.ino), generation_ns
+
+
+def _linux_identity(fd: int) -> FileIdentity:
+    info = os.fstat(fd)
+    if stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    elif stat.S_ISREG(info.st_mode):
+        if info.st_nlink != 1:
+            raise FilesystemIntegrityError("Hard-linked regular files are unsupported.")
+        kind = "file"
+    else:
+        raise FilesystemIntegrityError("Symlinks and special filesystem objects are unsupported.")
+    volume, file_id, generation_ns = _linux_statx(fd)
+    return FileIdentity(
+        platform="linux", volume_id=volume, file_id=file_id,
+        generation=str(generation_ns), kind=kind, size=info.st_size,
+        change_time_ns=info.st_ctime_ns,
+    )
+
+
+def _win_api():
+    if sys.platform != "win32":
+        raise FilesystemCapabilityError("Windows APIs are unavailable on this platform.")
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+    class _ByHandle(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD),
+            ("creation", _FileTime),
+            ("access", _FileTime),
+            ("write", _FileTime),
+            ("volume_serial", wintypes.DWORD),
+            ("size_high", wintypes.DWORD),
+            ("size_low", wintypes.DWORD),
+            ("links", wintypes.DWORD),
+            ("index_high", wintypes.DWORD),
+            ("index_low", wintypes.DWORD),
+        ]
+
+    class _AttributeTag(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("reparse_tag", wintypes.DWORD)]
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume_serial", ctypes.c_ulonglong), ("file_id", ctypes.c_ubyte * 16)]
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.POINTER(wintypes.WCHAR)),
+        ]
+
+    class _ObjectAttributes(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.ULONG),
+            ("RootDirectory", wintypes.HANDLE),
+            ("ObjectName", ctypes.POINTER(_UnicodeString)),
+            ("Attributes", wintypes.ULONG),
+            ("SecurityDescriptor", wintypes.LPVOID),
+            ("SecurityQualityOfService", wintypes.LPVOID),
+        ]
+
+    class _IoStatusBlock(ctypes.Structure):
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
+    class _RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("ReplaceIfExists", wintypes.BOOLEAN),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
+
+    class _DispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandle)]
+    kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel.FlushFileBuffers.restype = wintypes.BOOL
+    kernel.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel.WriteFile.restype = wintypes.BOOL
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    kernel.SetFilePointerEx.restype = wintypes.BOOL
+    kernel.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+    ]
+    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    kernel.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel.GetVolumeInformationW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    kernel.GetVolumeInformationW.restype = wintypes.BOOL
+    ntdll.NtCreateFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+        ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IoStatusBlock),
+        ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG, wintypes.ULONG,
+        wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+    ]
+    ntdll.NtCreateFile.restype = ctypes.c_long
+    ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_long]
+    ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
+
+    return {
+        "kernel": kernel, "ntdll": ntdll, "ByHandle": _ByHandle,
+        "AttributeTag": _AttributeTag, "FileIdInfo": _FileIdInfo,
+        "UnicodeString": _UnicodeString, "ObjectAttributes": _ObjectAttributes,
+        "IoStatusBlock": _IoStatusBlock, "RenameInfo": _RenameInfo,
+        "DispositionInfo": _DispositionInfo, "wintypes": wintypes,
+    }
+
+
+def _win_last_error(operation: str) -> OSError:
+    code = ctypes.get_last_error()
+    return OSError(code, f"{operation} failed (WinError {code}).")
+
+
+def _win_nt_create_relative(parent_handle: int, name: str, *,
+                            directory: bool, create: bool) -> int:
+    api = _win_api()
+    wt = api["wintypes"]
+    name = validate_component(name)
+    backing = ctypes.create_unicode_buffer(name)
+    unicode_name = api["UnicodeString"](
+        len(name) * 2, len(name) * 2, ctypes.cast(backing, ctypes.POINTER(wt.WCHAR))
+    )
+    attributes = api["ObjectAttributes"](
+        ctypes.sizeof(api["ObjectAttributes"]), wt.HANDLE(parent_handle),
+        ctypes.pointer(unicode_name), 0x40, None, None,  # OBJ_CASE_INSENSITIVE
+    )
+    iosb = api["IoStatusBlock"]()
+    desired = 0x0080 | 0x00100000  # FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    if create:
+        desired |= 0x0002 | 0x00010000  # FILE_WRITE_DATA | DELETE (rename-by-handle)
+    else:
+        desired |= 0x0001 if directory else 0x0001  # list/read data
+    options = 0x00200000 | 0x00000020 | (0x00000001 if directory else 0x00000040)
+    disposition = 2 if create else 1  # FILE_CREATE / FILE_OPEN
+    handle = wt.HANDLE()
+    status = api["ntdll"].NtCreateFile(
+        ctypes.byref(handle), desired, ctypes.byref(attributes), ctypes.byref(iosb),
+        None, 0, 0x7, disposition, options, None, 0,
+    )
+    if status < 0:
+        win_error = api["ntdll"].RtlNtStatusToDosError(status)
+        raise OSError(int(win_error), f"Handle-relative open/create failed for component {name!r}.")
+    return int(handle.value)
+
+
+def _win_identity(handle: int) -> FileIdentity:
+    api = _win_api()
+    kernel = api["kernel"]
+    wt = api["wintypes"]
+    tag = api["AttributeTag"]()
+    if not kernel.GetFileInformationByHandleEx(
+        wt.HANDLE(handle), 9, ctypes.byref(tag), ctypes.sizeof(tag)
+    ):
+        raise _win_last_error("GetFileInformationByHandleEx(FileAttributeTagInfo)")
+    if tag.attributes & 0x400:
+        raise FilesystemIntegrityError("Reparse points and junctions are not accepted.")
+    info = api["ByHandle"]()
+    if not kernel.GetFileInformationByHandle(wt.HANDLE(handle), ctypes.byref(info)):
+        raise _win_last_error("GetFileInformationByHandle")
+    file_id = api["FileIdInfo"]()
+    if not kernel.GetFileInformationByHandleEx(
+        wt.HANDLE(handle), 18, ctypes.byref(file_id), ctypes.sizeof(file_id)
+    ):
+        raise _win_last_error("GetFileInformationByHandleEx(FileIdInfo)")
+    generation = (int(info.creation.high) << 32) | int(info.creation.low)
+    size = (int(info.size_high) << 32) | int(info.size_low)
+    change = (int(info.write.high) << 32) | int(info.write.low)
+    kind = "directory" if info.attributes & 0x10 else "file"
+    if kind == "file" and info.links != 1:
+        raise FilesystemIntegrityError("Hard-linked regular files are unsupported.")
+    return FileIdentity(
+        platform="windows", volume_id=f"{int(file_id.volume_serial):016x}",
+        file_id=bytes(file_id.file_id).hex(), generation=f"{generation:016x}",
+        kind=kind, size=size, change_time_ns=change,
+    )
+
+
+def _win_final_path(handle: int) -> str:
+    api = _win_api()
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = api["kernel"].GetFinalPathNameByHandleW(
+        api["wintypes"].HANDLE(handle), buffer, len(buffer), 0
+    )
+    if length == 0 or length >= len(buffer):
+        raise _win_last_error("GetFinalPathNameByHandleW")
+    return buffer.value
+
+
+def _win_filesystem_name(handle: int) -> str:
+    api = _win_api()
+    kernel = api["kernel"]
+    path = _win_final_path(handle)
+    volume_root = ctypes.create_unicode_buffer(32768)
+    if not kernel.GetVolumePathNameW(path, volume_root, len(volume_root)):
+        raise _win_last_error("GetVolumePathNameW")
+    fs_name = ctypes.create_unicode_buffer(64)
+    serial, max_component, flags = (
+        api["wintypes"].DWORD(), api["wintypes"].DWORD(), api["wintypes"].DWORD()
+    )
+    if not kernel.GetVolumeInformationW(
+        volume_root.value, None, 0, ctypes.byref(serial),
+        ctypes.byref(max_component), ctypes.byref(flags), fs_name, len(fs_name)
+    ):
+        raise _win_last_error("GetVolumeInformationW")
+    return fs_name.value.upper()
+
+
+def _win_root_handle(path: str) -> tuple[int, str]:
+    api = _win_api()
+    kernel = api["kernel"]
+    wt = api["wintypes"]
+    absolute = os.path.abspath(path)
+    drive, tail = os.path.splitdrive(absolute)
+    if not drive or not tail.startswith("\\") or drive.startswith("\\\\"):
+        raise FilesystemCapabilityError("Only local drive-letter NTFS paths are supported on Windows.")
+    root = drive + "\\"
+    handle = kernel.CreateFileW(
+        root, 0x0001 | 0x0080 | 0x00100000, 0x7, None, 3,
+        0x02000000 | 0x00200000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        raise _win_last_error("CreateFileW(volume root)")
+    identity = _win_identity(int(handle))
+    fs_name = _win_filesystem_name(int(handle))
+    if fs_name != "NTFS":
+        kernel.CloseHandle(handle)
+        raise FilesystemCapabilityError(
+            f"Windows Candidate state requires local NTFS; detected {fs_name!r}."
+        )
+    return int(handle), root
+
+
+class SafeFile:
+    """A regular file pinned by an open native handle."""
+
+    def __init__(self, parent: "SafeDirectory", name: str, handle: int):
+        self.parent = parent
+        self.name = validate_component(name)
+        self._handle = handle
+        self._closed = False
+        self.identity = self._query_identity()
+        if self.identity.kind != "file":
+            self.close()
+            raise FilesystemIntegrityError("Expected a regular file.")
+
+    def _query_identity(self) -> FileIdentity:
+        if self._closed:
+            raise FilesystemError("File handle is closed.")
+        if os.name == "nt":
+            return _win_identity(self._handle)
+        return _linux_identity(self._handle)
+
+    def verify_identity(self, expected: FileIdentity | None = None) -> FileIdentity:
+        current = self._query_identity()
+        expected = self.identity if expected is None else expected
+        if not current.same_object(expected):
+            raise FilesystemIdentityError("The open file handle no longer identifies the recorded object.")
+        return current
+
+    def write_all(self, payload: bytes) -> None:
+        if self._closed or not isinstance(payload, bytes):
+            raise FilesystemError("A live file handle and byte payload are required.")
+        if os.name == "nt":
+            api = _win_api()
+            written_total = 0
+            while written_total < len(payload):
+                chunk = payload[written_total:written_total + 1024 * 1024]
+                buffer = ctypes.create_string_buffer(chunk)
+                written = api["wintypes"].DWORD()
+                if not api["kernel"].WriteFile(
+                    api["wintypes"].HANDLE(self._handle), buffer, len(chunk),
+                    ctypes.byref(written), None,
+                ):
+                    raise _win_last_error("WriteFile")
+                if written.value == 0:
+                    raise FilesystemError("WriteFile made no forward progress.")
+                written_total += written.value
+        else:
+            view = memoryview(payload)
+            while view:
+                count = os.write(self._handle, view)
+                if count <= 0:
+                    raise FilesystemError("write() made no forward progress.")
+                view = view[count:]
+
+    def read_all(self, max_bytes: int = 16 * 1024 * 1024) -> bytes:
+        if self._closed or type(max_bytes) is not int or max_bytes < 0:
+            raise FilesystemError("Invalid read request.")
+        before = self.verify_identity()
+        if before.size > max_bytes:
+            raise FilesystemIntegrityError("File exceeds the configured read limit.")
+        chunks: list[bytes] = []
+        if os.name == "nt":
+            api = _win_api()
+            wt = api["wintypes"]
+            position = ctypes.c_longlong()
+            if not api["kernel"].SetFilePointerEx(wt.HANDLE(self._handle), 0, ctypes.byref(position), 0):
+                raise _win_last_error("SetFilePointerEx")
+            remaining = max_bytes + 1
+            while remaining:
+                buffer = ctypes.create_string_buffer(min(1024 * 1024, remaining))
+                read = wt.DWORD()
+                if not api["kernel"].ReadFile(
+                    wt.HANDLE(self._handle), buffer, len(buffer), ctypes.byref(read), None
+                ):
+                    code = ctypes.get_last_error()
+                    if code == 38:  # ERROR_HANDLE_EOF
+                        break
+                    raise OSError(code, "ReadFile failed.")
+                if read.value == 0:
+                    break
+                chunks.append(buffer.raw[:read.value])
+                remaining -= read.value
+                if remaining <= 0:
+                    break
+        else:
+            offset = 0
+            while offset <= max_bytes:
+                chunk = os.pread(self._handle, min(1024 * 1024, max_bytes + 1 - offset), offset)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                offset += len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise FilesystemIntegrityError("File exceeds the configured read limit.")
+        after = self.verify_identity()
+        if before.size != after.size or before.change_time_ns != after.change_time_ns:
+            raise FilesystemIdentityError("File content changed while it was being read.")
+        if len(data) != after.size:
+            raise FilesystemIntegrityError("File size does not match its handle metadata.")
+        return data
+
+    def flush(self) -> None:
+        if self._closed:
+            raise FilesystemError("File handle is closed.")
+        if os.name == "nt":
+            if not _win_api()["kernel"].FlushFileBuffers(_win_api()["wintypes"].HANDLE(self._handle)):
+                raise _win_last_error("FlushFileBuffers(file)")
+        else:
+            os.fsync(self._handle)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if os.name == "nt":
+            _win_api()["kernel"].CloseHandle(_win_api()["wintypes"].HANDLE(self._handle))
+        else:
+            os.close(self._handle)
+        self._closed = True
+
+    def __enter__(self) -> "SafeFile":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+
+class SafeDirectory:
+    """A directory capability. Mutations are performed relative to its handle."""
+
+    def __init__(self, handle: int, path_hint: str, identity: FileIdentity, fs_name: str):
+        self._handle = handle
+        self.path_hint = path_hint
+        self.identity = identity
+        self.filesystem_name = fs_name
+        self._closed = False
+        if identity.kind != "directory":
+            self.close()
+            raise FilesystemIntegrityError("Expected a real directory.")
+
+    @classmethod
+    def open(cls, path: str | os.PathLike[str]) -> "SafeDirectory":
+        if not isinstance(path, (str, os.PathLike)):
+            raise TypeError("Directory path must be path-like.")
+        absolute = os.path.abspath(os.fspath(path))
+        if os.name == "nt":
+            root_handle, root_path = _win_root_handle(absolute)
+            current = cls(
+                root_handle, root_path, _win_identity(root_handle), "NTFS"
+            )
+            try:
+                drive, tail = os.path.splitdrive(absolute)
+                components = [part for part in tail.split("\\") if part]
+                for component in components:
+                    child = current.open_directory(component)
+                    current.close()
+                    current = child
+                current.path_hint = absolute
+                current.assert_path_binding()
+                return current
+            except BaseException:
+                current.close()
+                raise
+        if not sys.platform.startswith("linux"):
+            raise FilesystemCapabilityError("Only Linux and Windows filesystem backends are implemented.")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open("/", flags)
+        current = cls(fd, "/", _linux_identity(fd), _linux_filesystem_name(fd))
+        try:
+            for component in [part for part in absolute.split("/") if part]:
+                validate_component(component)
+                child = current.open_directory(component)
+                current.close()
+                current = child
+            current.path_hint = absolute
+            current.assert_path_binding()
+            return current
+        except BaseException:
+            current.close()
+            raise
+
+    @classmethod
+    def _from_handle(cls, handle: int, path_hint: str) -> "SafeDirectory":
+        if os.name == "nt":
+            identity = _win_identity(handle)
+            fs_name = _win_filesystem_name(handle)
+            if fs_name != "NTFS":
+                _win_api()["kernel"].CloseHandle(_win_api()["wintypes"].HANDLE(handle))
+                raise FilesystemCapabilityError("The directory is not on NTFS.")
+        else:
+            identity = _linux_identity(handle)
+            fs_name = _linux_filesystem_name(handle)
+        return cls(handle, path_hint, identity, fs_name)
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise FilesystemError("Directory handle is closed.")
+
+    def assert_identity(self) -> FileIdentity:
+        self._ensure_open()
+        current = _win_identity(self._handle) if os.name == "nt" else _linux_identity(self._handle)
+        if not current.same_object(self.identity):
+            raise FilesystemIdentityError("The pinned directory handle identity changed.")
+        return current
+
+    def assert_path_binding(self) -> None:
+        """Fail closed if the display path no longer names the pinned directory."""
+        self._ensure_open()
+        with SafeDirectory.open(self.path_hint) as current:
+            if not current.identity.same_object(self.identity):
+                raise FilesystemIdentityError("Directory path no longer resolves to the pinned directory object.")
+
+    def open_directory(self, name: str) -> "SafeDirectory":
+        self.assert_identity()
+        name = validate_component(name)
+        if os.name == "nt":
+            handle = _win_nt_create_relative(self._handle, name, directory=True, create=False)
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            try:
+                handle = os.open(name, flags, dir_fd=self._handle)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise FilesystemIntegrityError("Symlink or non-directory component rejected.") from error
+                raise
+        child_hint = os.path.join(self.path_hint, name)
+        child = SafeDirectory._from_handle(handle, child_hint)
+        if os.name != "nt" and child.identity.volume_id != self.identity.volume_id:
+            child.close()
+            raise FilesystemCapabilityError("Cross-volume directory traversal is unsupported.")
+        return child
+
+    def create_directory_exclusive(self, name: str) -> "SafeDirectory":
+        self.assert_identity()
+        name = validate_component(name)
+        if os.name == "nt":
+            handle = _win_nt_create_relative(self._handle, name, directory=True, create=True)
+        else:
+            os.mkdir(name, mode=0o700, dir_fd=self._handle)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            handle = os.open(name, flags, dir_fd=self._handle)
+        child = SafeDirectory._from_handle(handle, os.path.join(self.path_hint, name))
+        if child.identity.volume_id != self.identity.volume_id:
+            child.close()
+            raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
+        self.flush()
+        return child
+
+    def open_file(self, name: str) -> SafeFile:
+        self.assert_identity()
+        name = validate_component(name)
+        if os.name == "nt":
+            handle = _win_nt_create_relative(self._handle, name, directory=False, create=False)
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            try:
+                handle = os.open(name, flags, dir_fd=self._handle)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.EISDIR):
+                    raise FilesystemIntegrityError("Symlink or non-regular component rejected.") from error
+                raise
+        file = SafeFile(self, name, handle)
+        if file.identity.volume_id != self.identity.volume_id:
+            file.close()
+            raise FilesystemCapabilityError("Cross-volume file access is unsupported.")
+        return file
+
+    def create_file_exclusive(self, name: str) -> SafeFile:
+        self.assert_identity()
+        name = validate_component(name)
+        if os.name == "nt":
+            handle = _win_nt_create_relative(self._handle, name, directory=False, create=True)
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            handle = os.open(name, flags, 0o600, dir_fd=self._handle)
+        file = SafeFile(self, name, handle)
+        if file.identity.volume_id != self.identity.volume_id:
+            file.close()
+            raise FilesystemCapabilityError("Cross-volume file creation is unsupported.")
+        return file
+
+    def rename_no_replace(self, source: SafeFile, target_name: str) -> FileIdentity:
+        """Atomically publish an already flushed file without replacing a destination."""
+        self.assert_identity()
+        target_name = validate_component(target_name)
+        if not isinstance(source, SafeFile) or source.parent.identity.same_object(self.identity) is False:
+            raise FilesystemIdentityError("Source file is not pinned in this directory.")
+        source_identity = source.verify_identity()
+        if os.name == "nt":
+            api = _win_api()
+            wt = api["wintypes"]
+            layout = api["RenameInfo"]
+            offset = layout.FileName.offset
+            name_data = target_name.encode("utf-16-le")
+            buffer = ctypes.create_string_buffer(offset + len(name_data))
+            info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
+            info.ReplaceIfExists = 0
+            info.RootDirectory = wt.HANDLE(self._handle)
+            info.FileNameLength = len(name_data)
+            ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
+            if not api["kernel"].SetFileInformationByHandle(
+                wt.HANDLE(source._handle), 3, buffer, len(buffer)
+            ):
+                code = ctypes.get_last_error()
+                if code in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                    raise FilesystemConflict("No-replace publication found an existing destination.")
+                raise OSError(code, "SetFileInformationByHandle(FileRenameInfo) failed.")
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            renameat2 = getattr(libc, "renameat2", None)
+            if renameat2 is None:
+                raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is required.")
+            renameat2.argtypes = [
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+            ]
+            renameat2.restype = ctypes.c_int
+            # Verify the source name still denotes the pinned object immediately before rename.
+            with self.open_file(source.name) as current:
+                if not current.identity.same_object(source_identity):
+                    raise FilesystemIdentityError("Staging file path was replaced before publication.")
+            rc = renameat2(
+                self._handle, os.fsencode(source.name), self._handle,
+                os.fsencode(target_name), 1,  # RENAME_NOREPLACE
+            )
+            if rc != 0:
+                code = ctypes.get_errno()
+                if code == errno.EEXIST:
+                    raise FilesystemConflict("No-replace publication found an existing destination.")
+                if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                    raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is unsupported.")
+                raise OSError(code, "renameat2(RENAME_NOREPLACE) failed.")
+        source.name = target_name
+        source.verify_identity(source_identity)
+        self.flush()
+        with self.open_file(target_name) as published:
+            if not published.identity.same_object(source_identity):
+                raise FilesystemIdentityError("Published path does not identify the staged file handle.")
+            return published.identity
+
+    def list_names(self) -> list[str]:
+        self.assert_identity()
+        if os.name == "nt":
+            # Enumeration is read-only. Reopen and compare the directory identity
+            # before and after path enumeration; all subsequent opens are handle-relative.
+            self.assert_path_binding()
+            names = os.listdir(self.path_hint)
+            self.assert_path_binding()
+        else:
+            names = os.listdir(self._handle)
+        for name in names:
+            validate_component(name)
+        return sorted(names)
+
+    def flush(self) -> None:
+        self.assert_identity()
+        if os.name == "nt":
+            if not _win_api()["kernel"].FlushFileBuffers(_win_api()["wintypes"].HANDLE(self._handle)):
+                raise _win_last_error("FlushFileBuffers(directory)")
+        else:
+            os.fsync(self._handle)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if os.name == "nt":
+            _win_api()["kernel"].CloseHandle(_win_api()["wintypes"].HANDLE(self._handle))
+        else:
+            os.close(self._handle)
+        self._closed = True
+
+    def __enter__(self) -> "SafeDirectory":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+
+def _linux_filesystem_name(fd: int) -> str:
+    """Return a conservative local filesystem label from fstatfs."""
+    class _Fsid(ctypes.Structure):
+        _fields_ = [("val", ctypes.c_int * 2)]
+
+    class _Statfs(ctypes.Structure):
+        _fields_ = [
+            ("f_type", ctypes.c_long), ("f_bsize", ctypes.c_long),
+            ("f_blocks", ctypes.c_ulong), ("f_bfree", ctypes.c_ulong),
+            ("f_bavail", ctypes.c_ulong), ("f_files", ctypes.c_ulong),
+            ("f_ffree", ctypes.c_ulong), ("f_fsid", _Fsid),
+            ("f_namelen", ctypes.c_long), ("f_frsize", ctypes.c_long),
+            ("f_flags", ctypes.c_long), ("f_spare", ctypes.c_long * 4),
+        ]
+    libc = ctypes.CDLL(None, use_errno=True)
+    fstatfs = getattr(libc, "fstatfs", None)
+    if fstatfs is None:
+        raise FilesystemCapabilityError("fstatfs is required to classify the filesystem.")
+    result = _Statfs()
+    if fstatfs(fd, ctypes.byref(result)) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, "fstatfs failed.")
+    types = {
+        0xEF53: "ext4", 0x58465342: "xfs", 0x9123683E: "btrfs",
+        0x01021994: "tmpfs", 0x794C7630: "overlayfs",
+    }
+    name = types.get(result.f_type)
+    if name is None:
+        raise FilesystemCapabilityError(
+            f"Filesystem type 0x{result.f_type:x} is not qualified for Candidate state."
+        )
+    return name
+
+
+def atomic_write_no_replace(
+    directory: SafeDirectory,
+    name: str,
+    payload: bytes | Callable[[FileIdentity], bytes],
+    *,
+    fault_hook: Callable[[str], None] | None = None,
+) -> FileIdentity:
+    """Publish bytes through a flushed same-directory temp and native no-replace rename.
+
+    A failure never removes the staging file or destination. Recovery must inspect
+    the exact remaining names and identities before taking any further action.
+    """
+    if not isinstance(directory, SafeDirectory):
+        raise TypeError("A pinned SafeDirectory is required.")
+    name = validate_component(name)
+    temp_name = f".pending-{uuid.uuid4().hex}.tmp"
+    def checkpoint(stage: str) -> None:
+        if fault_hook is not None:
+            fault_hook(stage)
+    with directory.create_file_exclusive(temp_name) as staged:
+        checkpoint("after_temp_create")
+        identity = staged.verify_identity()
+        data = payload(identity) if callable(payload) else payload
+        if not isinstance(data, bytes):
+            raise TypeError("Publication payload must be bytes.")
+        staged.write_all(data)
+        checkpoint("after_write")
+        staged.flush()
+        checkpoint("after_file_flush")
+        directory.rename_no_replace(staged, name)
+        checkpoint("after_rename")
+        directory.flush()
+        checkpoint("after_directory_flush")
+        with directory.open_file(name) as final:
+            if not final.identity.same_object(identity):
+                raise FilesystemIdentityError("Final publication identity differs from the staged file.")
+            actual = final.read_all(max_bytes=max(len(data), 1))
+            if actual != data:
+                raise FilesystemIntegrityError("Final publication bytes failed read-back verification.")
+            return final.identity
+
+
+def sha256_bytes(payload: bytes) -> str:
+    if not isinstance(payload, bytes):
+        raise TypeError("SHA-256 input must be bytes.")
+    return hashlib.sha256(payload).hexdigest()
