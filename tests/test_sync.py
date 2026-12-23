@@ -106,7 +106,7 @@ class Sync(unittest.TestCase):
         self.assertIn('External content filter', bridge.sync_repository(self.local))
         self.assert_original()
         self.assertFalse((self.local / 'incoming').exists())
-        self.assertEqual(bridge.snapshot(self.local, self.local.parent / 'capture.zip')['head'], self.base)
+        self.assertEqual(self.head(self.local), self.base)
 
     def test_builtin_policy_change_on_existing_path(self):
         self.commit(self.peer, '.gitattributes', 'base text eol=crlf\n')
@@ -130,7 +130,7 @@ class Sync(unittest.TestCase):
         self.assertEqual((self.local / 'encoded').read_bytes(), 'remote\n'.encode('utf-16le'))
         self.assertEqual(subprocess.check_output(['git', '-C', str(self.local),
                          'cat-file', 'blob', 'HEAD:encoded']), b'remote\n')
-        self.assertEqual(bridge.snapshot(self.local, self.local.parent / 'capture.zip')['head'], self.head(self.peer))
+        self.assertEqual(self.head(self.local), self.head(self.peer))
 
     def test_hooks_in_custom_path(self):
         self.advance()

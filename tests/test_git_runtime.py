@@ -284,16 +284,16 @@ class GitRuntimeTests(unittest.TestCase):
         safecrlf = [entry for entry in result.record.effective_configuration
                     if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
         self.assertEqual(len(safecrlf), 1)
-        self.assertEqual(safecrlf[0].value, "false")
+        self.assertEqual(safecrlf[0].value, "true")
         source = [item.source for item in result.record.command_scope_overrides
                   if item.key.lower() == "core.safecrlf"]
-        self.assertEqual(source, ["Bridge isolated ODB canonicalization policy"])
+        self.assertEqual(source, ["Bridge byte-preservation policy"])
 
     def test_object_write_computes_eol_canonical_oid_only_in_temporary_odb(self):
         runtime = self.runtime()
         self.addCleanup(runtime.close)
         source = self.repo / "newline.txt"
-        source.write_bytes(b"line one\nline two\n")
+        source.write_bytes(b"line one\r\nline two\r\n")
         (self.repo / ".gitattributes").write_text("newline.txt text eol=crlf\n", encoding="utf-8")
         odb = self.root / "eol-temporary-odb"
         odb.mkdir()
@@ -301,7 +301,6 @@ class GitRuntimeTests(unittest.TestCase):
         result = runtime.execute(
             ("hash-object", "-w", "--stdin-paths"), cwd=self.repo,
             profile="object-write", input_data=b"newline.txt\n",
-            overrides=(ConfigOverride("core.safecrlf", "true", "untrusted caller"),),
             repository_environment=RepositoryEnvironment(object_directory=odb),
         )
         actual = result.stdout.decode().strip()
@@ -310,10 +309,10 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertFalse((self.repo / ".git" / "objects" / actual[:2] / actual[2:]).exists())
         safecrlf = [entry for entry in result.record.effective_configuration
                     if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
-        self.assertEqual([entry.value for entry in safecrlf], ["true", "false"])
+        self.assertEqual([entry.value for entry in safecrlf], ["true"])
         source = [item.source for item in result.record.command_scope_overrides
                   if item.key.lower() == "core.safecrlf"]
-        self.assertEqual(source, ["untrusted caller", "Bridge isolated ODB canonicalization policy"])
+        self.assertEqual(source, ["Bridge byte-preservation policy"])
 
     def test_typed_git_dir_worktree_context_is_required_and_recorded(self):
         runtime = self.runtime()

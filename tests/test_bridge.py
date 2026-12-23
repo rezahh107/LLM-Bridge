@@ -784,20 +784,39 @@ class Exchange(unittest.TestCase):
         self.make()
         self.git("config", "core.autocrlf", "true")
         self.git("config", "core.safecrlf", "true")
-        # Make pre-existing CRLF blobs explicitly binary under the new config.
+        # Make pre-existing CRLF blobs explicitly binary under the Owner's config.
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
         attributes.write_text("a.txt -text\nbin -text\n", encoding="utf-8")
-        with self.assertRaisesRegex(bridge.ApplyFailed, "line-ending policy") as outcome:
-            self.apply()
-        self.assertTrue(outcome.exception.restored)
-        self.assertEqual(tree(self.repo), self.base)
+
+        with bridge.GitRuntime() as runtime:
+            bridge.apply(self.repo, self.output, operational=self.operational, runtime=runtime)
+            object_records = [record for record in runtime.operation_records
+                              if record.profile_id == "git-operation-object-write-v1"]
+            self.assertTrue(object_records)
+            record = object_records[-1]
+            autocrlf = [entry.value for entry in record.effective_configuration
+                        if entry.key.lower() == "core.autocrlf" and entry.scope == "command"]
+            eol = [entry.value for entry in record.effective_configuration
+                   if entry.key.lower() == "core.eol" and entry.scope == "command"]
+            safecrlf = [entry.value for entry in record.effective_configuration
+                        if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+            self.assertEqual(autocrlf, ["false"])
+            self.assertEqual(eol, ["lf"])
+            self.assertEqual(safecrlf, ["true"])
+
+        # Bridge wrote the exact mission bytes; it did not apply the Owner's
+        # local autocrlf transformation or mutate the Git index.
+        self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\n")
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
+        # Owner Git remains free to use its own checkout policy after Apply.
+        self.git("config", "core.autocrlf", "false")
         self.git("config", "core.safecrlf", "false")
-        self.apply()
         self.git("add", "--", "new.txt")
         self.git("commit", "-qm", "Accept new text")
         self.assertEqual(self.git("show", "HEAD:new.txt"), "new line\n")
+        self.git("config", "core.autocrlf", "true")
         (self.repo / "new.txt").unlink()
         self.git("restore", "new.txt")
         bridge.snapshot(self.repo, self.directory / "checkout.zip")
