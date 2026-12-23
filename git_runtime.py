@@ -725,8 +725,9 @@ class GitRuntime:
                 raise GitRuntimeError("The object-write directory must be empty before use.")
             if repository_context is not None:
                 raise GitRuntimeError("object-write does not accept alternate repository context.")
-        elif repository_context is not None and args[0] not in {"check-ignore", "check-attr"}:
-            raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore and check-attr.")
+        elif (repository_context is not None and args[0] not in {"check-ignore", "check-attr"}
+              and p.name != "release-read"):
+            raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore/check-attr and the constrained release-read profile.")
         all_overrides = self._effective_overrides(p, overrides)
         try:
             env, env_evidence = self._build_environment(p, repository_environment)

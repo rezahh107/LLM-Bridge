@@ -1,7 +1,7 @@
 name: Verify
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v0.4.5-hybrid-candidate-lifecycle]
   pull_request:
 
 permissions:
