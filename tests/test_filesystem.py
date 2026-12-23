@@ -33,6 +33,30 @@ class FilesystemTests(unittest.TestCase):
         with SafeDirectory.open(self.path) as reopened:
             self.assertTrue(self.root.identity.same_object(reopened.identity))
 
+    def test_fnd12_directory_rename_rejects_swapped_target_parent_without_redirecting(self):
+        with self.root.create_directory_exclusive("source-parent") as source_parent, \
+             self.root.create_directory_exclusive("target-parent") as target_parent, \
+             self.root.create_directory_exclusive("outside") as outside:
+            with source_parent.create_directory_exclusive("staging") as staging_created:
+                identity = staging_created.identity
+                with staging_created.create_file_exclusive("marker.txt") as marker:
+                    marker.write_all(b"pinned-source")
+                    marker.flush()
+            moved_target = self.path / "target-parent-moved"
+            os.rename(self.path / "target-parent", moved_target)
+            link = self.path / "target-parent"
+            try:
+                os.symlink(outside.path_hint, link, target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                os.rename(moved_target, link)
+                self.skipTest(f"Directory symlinks are unavailable: {error}")
+            with source_parent.open_directory("staging", for_rename=True) as staging:
+                with self.assertRaises(FilesystemIdentityError):
+                    source_parent.rename_directory_no_replace(staging, target_parent, "ready")
+                self.assertTrue(staging.identity.same_object(identity))
+            self.assertTrue((moved_target / "staging" / "marker.txt").is_file())
+            self.assertFalse((outside.path_hint / "ready").exists())
+
     def test_directory_rename_no_replace_is_atomic_and_preserves_identity(self):
         with self.root.create_directory_exclusive("source-parent") as source_parent, \
              self.root.create_directory_exclusive("target-parent") as target_parent:

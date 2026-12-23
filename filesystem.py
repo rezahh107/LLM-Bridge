@@ -1066,6 +1066,10 @@ class SafeDirectory:
         if not isinstance(target_parent, SafeDirectory):
             raise TypeError("A pinned target_parent SafeDirectory is required.")
         target_parent.assert_identity()
+        # The display paths are part of the handoff contract. Reject a parent
+        # swapped to a symlink or another directory before performing the rename.
+        self.assert_path_binding()
+        target_parent.assert_path_binding()
         if not isinstance(source, SafeDirectory) or source._closed:
             raise FilesystemIdentityError("A live source directory handle is required.")
         if source.parent_identity is None or not source.parent_identity.same_object(self.identity):
@@ -1134,6 +1138,10 @@ class SafeDirectory:
         self.flush()
         if target_parent is not self:
             target_parent.flush()
+        # If either display path was redirected during the rename, preserve the
+        # moved object and fail closed rather than report a usable Ready path.
+        self.assert_path_binding()
+        target_parent.assert_path_binding()
         with target_parent.open_directory(target_name) as published:
             if not published.identity.same_object(source_identity):
                 raise FilesystemIdentityError(
