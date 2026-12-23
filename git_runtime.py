@@ -175,7 +175,7 @@ _FORBIDDEN_NON_SYNC_CONFIG = (
     re.compile(r"^diff\.external$", re.I),
     re.compile(r"^diff\..*\.(?:textconv|command)$", re.I),
     re.compile(r"^merge\..*\.driver$", re.I),
-    re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote..*.(?:uploadpack|receivepack|vcs)$)", re.I),
+    re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote\..*\.(?:uploadpack|receivepack|vcs)$)", re.I),
 )
 PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "read-only": OperationProfile(
@@ -262,7 +262,7 @@ def build_environment(source: Mapping[str, str], profile: OperationProfile,
     controlled = repository.variables()
     child.update(controlled)
     for key, value in child.items():
-        evidence.setdefault(key, _sha(value.encode("utf-8", "surrogatepass")))
+        evidence[key] = _sha(value.encode("utf-8", "surrogatepass"))
     return child, evidence
 
 
