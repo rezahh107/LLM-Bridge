@@ -515,7 +515,7 @@ class GitRuntime:
         allowed = {b"text", b"eol", b"export-subst"}
         accepted_values = {
             b"text": {b"set", b"unset", b"auto", b"unspecified"},
-            b"eol": {b"lf", b"crlf", b"unspecified"},
+            b"eol": {b"lf", b"crlf", b"unset", b"unspecified"},
             b"export-subst": {b"set", b"unset", b"unspecified"},
         }
         unsupported = []
@@ -669,9 +669,12 @@ class GitRuntime:
             if repository_context is not None:
                 raise GitRuntimeError("object-write does not accept alternate repository context.")
         elif repository_context is not None and args[0] not in {"check-ignore", "check-attr"}:
-            raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore.")
+            raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore and check-attr.")
         all_overrides = self._effective_overrides(p, overrides)
-        env, env_evidence = self._build_environment(p, repository_environment)
+        try:
+            env, env_evidence = self._build_environment(p, repository_environment)
+        except (OSError, ValueError) as error:
+            raise GitRuntimeError("Invalid controlled Git process environment.") from error
         prefix = self._argv_prefix(cwd, all_overrides, p, repository_context)
         conditions = tuple(expected_postconditions)
         argv = [*prefix, *args]
