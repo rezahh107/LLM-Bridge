@@ -364,6 +364,61 @@ class CandidateRegistryTests(unittest.TestCase):
             registry.recover()
         self.assertEqual(evidence.read_bytes(), b"preserve")
 
+    def test_fnd11_recovery_rejects_candidate_path_replacement_without_cleanup(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+        )
+        moved = self.base / "candidate-moved"
+        os.rename(self.candidate_path, moved)
+        self.candidate_path.mkdir()
+        replacement_data = self.candidate_path / "owner-data.txt"
+        replacement_data.write_bytes(b"replacement-owner-data")
+
+        with self.assertRaises(RegistryRecoveryRequired):
+            registry.recover()
+        self.assertTrue(moved.is_dir())
+        self.assertTrue((moved / "record-00000000000000000000.json").is_file())
+        self.assertEqual(replacement_data.read_bytes(), b"replacement-owner-data")
+
+    def test_fnd11_reopen_rejects_parent_directory_replacement_without_cleanup(self):
+        parent_path = self.base / "owner-parent"
+        parent_path.mkdir()
+        candidate_path = parent_path / "candidate-worktree"
+        candidate_path.mkdir()
+        with SafeDirectory.open(parent_path) as parent:
+            parent_identity = parent.identity
+        with SafeDirectory.open(candidate_path) as candidate:
+            candidate_identity = candidate.identity
+        data = registering_data(
+            candidate_path, candidate_identity, parent_identity, candidate_identity,
+        )
+
+        registry = self.create("parent-swap")
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=data,
+        )
+        registry.close()
+
+        moved_parent = self.base / "owner-parent-moved"
+        os.rename(parent_path, moved_parent)
+        parent_path.mkdir()
+        replacement_candidate = parent_path / "candidate-worktree"
+        replacement_candidate.mkdir()
+        sentinel = replacement_candidate / "owner-data.txt"
+        sentinel.write_bytes(b"do-not-delete")
+
+        with self.assertRaises(RegistryRecoveryRequired):
+            CandidateRegistry.open(self.store, "parent-swap")
+        self.assertTrue((moved_parent / "candidate-worktree").is_dir())
+        self.assertEqual(sentinel.read_bytes(), b"do-not-delete")
+
 
 if __name__ == "__main__":
     unittest.main()

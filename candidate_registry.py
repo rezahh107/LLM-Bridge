@@ -415,7 +415,8 @@ class CandidateRegistry:
                 store_identity, directory_identity, lock_identity,
             )
             registry._verify_lock_file()
-            registry._read_records()
+            records = registry._read_records()
+            registry._verify_live_candidate_path(records[-1])
             return registry
         except BaseException:
             if registry is not None:
@@ -556,6 +557,46 @@ class CandidateRegistry:
         snapshot = _snapshot_from_record(record, identity)
         return snapshot
 
+    def _verify_live_candidate_path(self, snapshot: CandidateSnapshot) -> None:
+        """Revalidate the recorded parent and Candidate object before recovery or Git mutation.
+
+        This check is read-only and uses no-follow, handle-relative directory opens.
+        Any missing, replaced, redirected, or cross-volume object is preserved and
+        reported as recovery-required; no path is recreated or cleaned automatically.
+        """
+        if not snapshot.cleanup_prohibited:
+            return
+        data = snapshot.data
+        path = data.get("candidate_path")
+        parent_evidence = data.get("parent_directory_identity")
+        candidate_evidence = data.get("candidate_path_identity")
+        if not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path:
+            raise RegistryRecoveryRequired("Registered Candidate path evidence is invalid.")
+        parent_path, candidate_name = os.path.dirname(path), os.path.basename(path)
+        if not parent_path or not candidate_name:
+            raise RegistryRecoveryRequired("Registered Candidate path has no verified parent/name boundary.")
+        try:
+            with SafeDirectory.open(parent_path) as parent:
+                if not _identity_dict_matches(parent_evidence, parent.identity):
+                    raise RegistryRecoveryRequired(
+                        "Candidate parent directory identity changed; preserve the Candidate and review."
+                    )
+                with parent.open_directory(candidate_name) as candidate:
+                    if not _identity_dict_matches(candidate_evidence, candidate.identity):
+                        raise RegistryRecoveryRequired(
+                            "Candidate directory identity changed; preserve all Candidate data."
+                        )
+                    if candidate.identity.volume_id != parent.identity.volume_id:
+                        raise RegistryRecoveryRequired(
+                            "Candidate moved across volumes; automatic recovery is prohibited."
+                        )
+        except RegistryRecoveryRequired:
+            raise
+        except (FilesystemError, OSError, ValueError) as error:
+            raise RegistryRecoveryRequired(
+                "Candidate parent/path cannot be reopened without following redirects; preserve all evidence."
+            ) from error
+
     def _read_records(self) -> list[CandidateSnapshot]:
         self._ensure_open()
         self.store.assert_identity()
@@ -690,11 +731,14 @@ class CandidateRegistry:
     def current(self) -> CandidateSnapshot:
         with self._writer_guard():
             records = self._read_records()
+            self._verify_live_candidate_path(records[-1])
             return records[-1]
 
     def history(self) -> tuple[CandidateSnapshot, ...]:
         with self._writer_guard():
-            return tuple(self._read_records())
+            records = self._read_records()
+            self._verify_live_candidate_path(records[-1])
+            return tuple(records)
 
     def transition(
         self,
@@ -715,6 +759,7 @@ class CandidateRegistry:
         with self._writer_guard():
             records = self._read_records()
             latest = records[-1]
+            self._verify_live_candidate_path(latest)
             if expected_sequence is not None and latest.sequence != expected_sequence:
                 raise RegistryConflict("Candidate registry sequence changed before transition.")
             if expected_state is not None and latest.state is not CandidateState(expected_state):
@@ -752,6 +797,7 @@ class CandidateRegistry:
             )
             # A second independent scan catches an external edit that raced the append.
             verified = self._read_records()
+            self._verify_live_candidate_path(verified[-1])
             if (verified[-1].sequence != new_snapshot.sequence
                     or verified[-1].record_sha256 != new_snapshot.record_sha256
                     or verified[-1].state is not target):
