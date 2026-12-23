@@ -343,6 +343,19 @@ class Exchange(unittest.TestCase):
             self.assertTrue(marker.is_dir())
             marker.rmdir()
 
+    def test_non_sync_git_helper_refuses_legacy_fallback_without_runtime(self):
+        with patch.object(bridge.subprocess, "run") as child:
+            with self.assertRaisesRegex(bridge.Rejected, "requires an explicitly injected GitRuntime"):
+                bridge.git(self.repo, "status", profile="read-only")
+        child.assert_not_called()
+
+    def test_sync_git_helper_keeps_legacy_route_without_runtime(self):
+        expected = subprocess.CompletedProcess(["git"], 0, b"sync-fetch-ok", b"")
+        with patch.object(bridge.subprocess, "run", return_value=expected) as child:
+            value = bridge.git(self.repo, "fetch", profile="sync-fetch")
+        self.assertEqual(value, b"sync-fetch-ok")
+        child.assert_called_once()
+
     def test_main_protection_and_self_apply(self):
         self.prepare()
         self.changes()

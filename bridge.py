@@ -215,7 +215,12 @@ def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, nonin
             raise Rejected(f"Git {args[0]} failed under the controlled Runtime: {error}") from error
         return result.stdout
 
-    # Legacy route remains for untouched Sync callers and independent test fixtures.
+    if not str(profile).startswith("sync-"):
+        raise Rejected(
+            f"Non-Sync Git operation {args[0]!r} requires an explicitly injected GitRuntime."
+        )
+
+    # Legacy route is reserved for the explicitly deferred Sync trust boundary.
     # Git must use the selected checkout even when launched from another Git process.
     blocked_environment = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
