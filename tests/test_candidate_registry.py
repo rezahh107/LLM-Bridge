@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from candidate_registry import (
+    CandidateRegistry,
+    CandidateState,
+    InvalidTransition,
+    RegistryBusy,
+    RegistryConflict,
+    RegistryCorrupt,
+    RegistryRecoveryRequired,
+)
+from filesystem import SafeDirectory
+
+
+def registering_data(candidate_path: Path, candidate_identity, parent_identity, worktree_identity):
+    return {
+        "source_repository_identity": {
+            "git_common_dir": "/source/.git",
+            "repository_id": "source-fixture",
+            "object_format": "sha1",
+        },
+        "source_commit_oid": "a" * 40,
+        "source_tree_oid": "b" * 40,
+        "candidate_branch": "bridge/mission-candidate/candidate-001",
+        "candidate_path": str(candidate_path),
+        "candidate_path_identity": candidate_identity.to_dict(),
+        "parent_directory_identity": parent_identity.to_dict(),
+        "expected_worktree_identity": worktree_identity.to_dict(),
+        "git_metadata_snapshot": {"head": "a" * 40, "branch_reference_absent": True},
+        "worktree_registration_snapshot": {"registration_absent": True},
+        "expected_postconditions": {"head": "a" * 40, "worktree": "registered"},
+        "branch_reference_absent": True,
+        "worktree_registration_absent": True,
+        "candidate_path_available": True,
+    }
+
+
+class CandidateRegistryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.store = self.base / "bridge-state"
+        self.store.mkdir()
+        self.candidate_path = self.base / "candidate-worktree"
+        self.candidate_path.mkdir()
+        with SafeDirectory.open(self.base) as parent:
+            self.parent_identity = parent.identity
+        with SafeDirectory.open(self.candidate_path) as candidate:
+            self.candidate_identity = candidate.identity
+        self.worktree_identity = self.candidate_identity
+
+    def create(self, candidate_id="candidate-001"):
+        registry = CandidateRegistry.create(
+            self.store, candidate_id,
+            request={"mission_id": "mission-fixture", "source_branch": "main"},
+        )
+        self.addCleanup(registry.close)
+        return registry
+
+    def registering(self):
+        return registering_data(
+            self.candidate_path,
+            self.candidate_identity,
+            self.parent_identity,
+            self.worktree_identity,
+        )
+
+    def test_initial_request_is_durable_but_git_mutation_is_blocked(self):
+        registry = self.create()
+        snapshot = registry.current()
+        self.assertEqual(snapshot.state, CandidateState.REQUESTED)
+        self.assertFalse(snapshot.cleanup_prohibited)
+        self.assertEqual(snapshot.sequence, 0)
+        with self.assertRaises(InvalidTransition):
+            registry.assert_git_mutation_allowed()
+
+    def test_pre_registration_state_flow_and_failure_outcome(self):
+        registry = self.create()
+        creating = registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        self.assertEqual(creating.state, CandidateState.CREATING)
+        self.assertFalse(creating.cleanup_prohibited)
+        failed = registry.transition(
+            CandidateState.CREATION_FAILED,
+            event="PREPARATION_FAILED",
+            data={"reason": "filesystem preflight failed", "git_mutation_possible": False},
+        )
+        self.assertEqual(failed.state, CandidateState.CREATION_FAILED)
+        self.assertFalse(failed.cleanup_prohibited)
+        with self.assertRaises(InvalidTransition):
+            registry.transition(CandidateState.CREATING, event="RETRY")
+
+    def test_creation_failed_requires_explicit_no_git_mutation_evidence(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        with self.assertRaises(InvalidTransition):
+            registry.transition(
+                CandidateState.CREATION_FAILED,
+                event="PREPARATION_FAILED",
+                data={"reason": "unknown"},
+            )
+        self.assertEqual(registry.current().state, CandidateState.CREATING)
+
+    def test_registering_is_durable_boundary_and_cleanup_is_monotonic(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registering = registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+            expected_sequence=1,
+            expected_state=CandidateState.CREATING,
+        )
+        self.assertTrue(registering.cleanup_prohibited)
+        self.assertTrue(registry.assert_git_mutation_allowed().git_mutation_permitted)
+        registered = registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+        self.assertTrue(registered.cleanup_prohibited)
+        self.assertTrue(registry.assert_git_mutation_allowed().cleanup_prohibited)
+
+    def test_registering_missing_required_evidence_is_rejected_before_publication(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        data = self.registering()
+        del data["parent_directory_identity"]
+        with self.assertRaisesRegex(Exception, "missing mandatory evidence"):
+            registry.transition(CandidateState.REGISTERING, event="REGISTERING", data=data)
+        self.assertEqual(registry.current().state, CandidateState.CREATING)
+        self.assertFalse(any(name.startswith(".pending-") for name in
+                             (self.store / "candidate-001").iterdir()))
+
+    def test_registering_requires_absence_checks_and_real_directory_identities(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        data = self.registering()
+        data["branch_reference_absent"] = False
+        with self.assertRaisesRegex(Exception, "branch_reference_absent"):
+            registry.transition(CandidateState.REGISTERING, event="REGISTERING", data=data)
+
+    def test_crash_during_record_publication_is_preserved_for_recovery(self):
+        registry = self.create()
+        def crash(stage):
+            if stage == "after_file_flush":
+                raise RuntimeError("simulated crash")
+        with self.assertRaises(RuntimeError):
+            registry.transition(
+                CandidateState.CREATING, event="PREPARATION_STARTED",
+                fault_hook=crash,
+            )
+        with self.assertRaises(RegistryRecoveryRequired):
+            registry.recover()
+        pending = [name for name in (self.store / "candidate-001").iterdir()
+                   if name.name.startswith(".pending-")]
+        self.assertEqual(len(pending), 1)
+        self.assertTrue(pending[0].is_file())
+
+    def test_restart_reconstructs_registering_without_cleanup(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+        )
+        registry.close()
+        with CandidateRegistry.open(self.store, "candidate-001") as reopened:
+            snapshot = reopened.recover()
+            self.assertEqual(snapshot.state, CandidateState.REGISTERING)
+            self.assertTrue(snapshot.cleanup_prohibited)
+            self.assertTrue(reopened.assert_git_mutation_allowed().git_mutation_permitted)
+            self.assertEqual(len(reopened.history()), 3)
+
+    def test_hash_chain_detects_external_record_edit_and_preserves_it(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        path = self.store / "candidate-001" / "record-00000000000000000001.json"
+        content = json.loads(path.read_text(encoding="utf-8"))
+        content["data"] = {"externally_edited": True}
+        path.write_text(json.dumps(content, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        with self.assertRaises(RegistryCorrupt):
+            registry.recover()
+        self.assertTrue(path.exists())
+
+    def test_fnd10_record_replacement_with_same_bytes_is_not_same_generation(self):
+        registry = self.create()
+        path = self.store / "candidate-001" / "record-00000000000000000000.json"
+        original = path.read_bytes()
+        with SafeDirectory.open(path.parent) as directory:
+            with directory.open_file(path.name) as record:
+                original_identity = record.identity
+        path.unlink()
+        path.write_bytes(original)
+        with SafeDirectory.open(path.parent) as directory:
+            with directory.open_file(path.name) as replacement:
+                self.assertFalse(original_identity.same_object(replacement.identity))
+        with self.assertRaises(RegistryCorrupt):
+            registry.recover()
+
+    def test_fnd12_registry_directory_path_swap_does_not_redirect_pinned_handle(self):
+        registry = self.create()
+        original = self.store / "candidate-001"
+        moved = self.store / "moved-candidate"
+        outside = self.base / "outside"
+        outside.mkdir()
+        os.rename(original, moved)
+        try:
+            os.symlink(outside, original, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            os.rename(moved, original)
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+        # The registry uses its already-open directory capability and does not
+        # follow the replacement symlink. Reopening by path must fail closed.
+        with self.assertRaises(FilesystemIdentityError):
+            CandidateRegistry.open(self.store, "candidate-001")
+        snapshot = registry.current()
+        self.assertEqual(snapshot.state, CandidateState.REQUESTED)
+        self.assertFalse((outside / "record-00000000000000000000.json").exists())
+
+    def test_owner_owned_is_terminal_for_automatic_registry_transitions(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(CandidateState.REGISTERING, event="REGISTERING", data=self.registering())
+        registry.transition(CandidateState.REGISTERED, event="REGISTERED")
+        registry.transition(CandidateState.APPLYING, event="APPLYING")
+        registry.transition(CandidateState.READY_FOR_OWNER_REVIEW, event="READY")
+        owner = registry.transition(CandidateState.OWNER_OWNED, event="OWNER_OPENED_CANDIDATE")
+        self.assertTrue(owner.cleanup_prohibited)
+        with self.assertRaises(InvalidTransition):
+            registry.transition(CandidateState.REVIEW_REQUIRED, event="AUTOMATIC_REVIEW")
+        with self.assertRaises(InvalidTransition):
+            registry.transition(CandidateState.CLEANUP_PENDING, event="AUTOMATIC_CLEANUP")
+
+    def test_two_writers_cannot_commit_the_same_expected_sequence(self):
+        registry = self.create()
+        errors = []
+        completed = []
+        barrier = threading.Barrier(2)
+
+        def writer(label):
+            barrier.wait()
+            try:
+                completed.append(registry.transition(
+                    CandidateState.CREATING,
+                    event="PREPARATION_STARTED",
+                    data={"writer": label},
+                    expected_sequence=0,
+                ).sequence)
+            except (RegistryBusy, RegistryConflict) as error:
+                errors.append(type(error).__name__)
+
+        first = threading.Thread(target=writer, args=("one",))
+        second = threading.Thread(target=writer, args=("two",))
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(registry.current().sequence, 1)
+
+    def test_unknown_registry_artifact_is_not_deleted(self):
+        registry = self.create()
+        evidence = self.store / "candidate-001" / "unknown.bin"
+        evidence.write_bytes(b"preserve")
+        with self.assertRaises(RegistryRecoveryRequired):
+            registry.recover()
+        self.assertEqual(evidence.read_bytes(), b"preserve")
+
+
+if __name__ == "__main__":
+    unittest.main()
