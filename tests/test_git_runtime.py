@@ -428,6 +428,29 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(len(record.expected_postconditions), 1)
         self.assertFalse(record.postcondition_results[0].satisfied)
 
+    def test_timeout_failure_is_attached_to_operation_record(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        original = GitRuntime._spawn
+
+        def delayed(argv, *, cwd, env, input_data, timeout):
+            if argv[-1] == "status":
+                return original([sys.executable, "-c", "import time; time.sleep(1)"],
+                                cwd=cwd, env=env, input_data=input_data, timeout=0.01)
+            return original(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+        with patch.object(GitRuntime, "_spawn", side_effect=delayed):
+            with self.assertRaises(GitRuntimeError) as caught:
+                runtime.execute(("status",), cwd=self.repo,
+                                expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
+        record = caught.exception.record
+        self.assertIsNotNone(record)
+        self.assertEqual(record.failure_kind, "timeout")
+        self.assertIsNotNone(record.process_identity)
+        self.assertIsNotNone(record.exit_code)
+        self.assertEqual(len(record.stderr_sha256), 64)
+        self.assertFalse(record.postcondition_results[0].satisfied)
+
     def test_spawn_timeout_captures_root_process_identity_and_stderr(self):
         runtime = self.runtime()
         self.addCleanup(runtime.close)
