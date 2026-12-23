@@ -11,7 +11,7 @@ import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
+CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
             ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
 
 
