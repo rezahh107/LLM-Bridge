@@ -795,12 +795,12 @@ class Exchange(unittest.TestCase):
         self.assertFalse((self.repo / ".gitattributes").exists())
 
     def test_external_filter_blocks_unrecordable_payload(self):
+        self.prepare()
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
-        attributes.write_text("new.txt filter=bridge-test\n", encoding="utf-8")
+        attributes.write_text("new.txt filter=bridge-test\\n", encoding="utf-8")
         self.git("config", "filter.bridge-test.clean", "false")
         self.git("config", "filter.bridge-test.required", "true")
-        self.prepare()
         put(self.work, "new.txt", b"content")
         self.make()
         with self.assertRaisesRegex(
