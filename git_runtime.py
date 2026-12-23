@@ -625,8 +625,7 @@ class GitRuntime:
                     pass
                 drain_complete = False
             return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
-                               "timeout", "RootProcessDrainIncomplete" if not drain_complete else None,
-                               proc.poll() is not None, drain_complete)
+                               "timeout", None, proc.poll() is not None, drain_complete)
         return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
                            None, None, proc.poll() is not None, True)
 
