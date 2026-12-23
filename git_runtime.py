@@ -374,6 +374,8 @@ class OperationRecord:
     failure_kind: str | None = None
     spawn_error_type: str | None = None
     stderr_sha256: str = ""
+    root_process_reaped: bool | None = None
+    pipe_drain_complete: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +388,8 @@ class SpawnResult:
     finished_at_utc: str
     failure_kind: str | None = None
     error_type: str | None = None
+    root_process_reaped: bool | None = None
+    pipe_drain_complete: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -606,9 +610,25 @@ class GitRuntime:
                 proc.kill()
             except OSError:
                 pass
-            stdout, stderr = proc.communicate()
-            return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(), "timeout")
-        return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now())
+            try:
+                stdout, stderr = proc.communicate(timeout=1)
+                drain_complete = True
+            except subprocess.TimeoutExpired as drain_error:
+                stdout = drain_error.output or b""
+                stderr = drain_error.stderr or b""
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                drain_complete = False
+            return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
+                               "timeout", "RootProcessDrainIncomplete" if not drain_complete else None,
+                               proc.poll() is not None, drain_complete)
+        return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
+                           None, None, proc.poll() is not None, True)
 
     def inspect_effective_configuration(self, *, cwd=None, profile="read-only",
                                         overrides=(), repository_environment=RepositoryEnvironment()):
@@ -706,7 +726,8 @@ class GitRuntime:
                 repository_environment, repository_context, override_evidence, effective, p.metadata_effects,
                 conditions, tuple(results), spawn.exit_code,
                 failure_kind or spawn.failure_kind,
-                spawn.error_type, _sha(spawn.stderr))
+                spawn.error_type, _sha(spawn.stderr),
+                spawn.root_process_reaped, spawn.pipe_drain_complete)
 
         audit = self._spawn([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
                             cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
