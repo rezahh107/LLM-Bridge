@@ -34,7 +34,7 @@ jobs:
           uv run --locked python scripts/release_package.py build "v$version" $head $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $head --operational
+          uv run --locked python tests/qualify_delivery.py $zip $head --operational --repository $env:GITHUB_WORKSPACE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mode = @()
           if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }

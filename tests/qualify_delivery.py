@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import stat
 import subprocess
 import zipfile
@@ -52,10 +53,33 @@ def archived_files(path):
     return files
 
 
-def verify_release(path, commit, *, operational=False):
+def git_executable():
+    """Resolve an independent Git executable for the byte oracle."""
+    executable = shutil.which("git")
+    if executable:
+        return executable
+    if __import__("os").name == "nt":
+        candidates = (
+            Path(__import__("os").environ.get("ProgramFiles", "C:/Program Files")) / "Git/cmd/git.exe",
+            Path(__import__("os").environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/git.exe",
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    raise FileNotFoundError("An independent Git executable is required for release-byte qualification.")
+
+
+def git(repository, *args):
+    return subprocess.check_output([git_executable(), "-C", str(repository), *args])
+
+
+def verify_release(path, commit, *, operational=False, repository=None):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Require exact 40-character commit")
-    raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", commit])
+    repository = Path(repository or Path.cwd()).resolve()
+    if not (repository / ".git").exists():
+        raise ValueError("The independent qualification repository must contain a .git marker.")
+    raw = git(repository, "ls-tree", "-r", "-z", commit)
     expected = {}
     for entry in raw.split(b"\0")[:-1]:
         fields, name = entry.split(b"\t", 1)
@@ -65,7 +89,7 @@ def verify_release(path, commit, *, operational=False):
             continue
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise ValueError(f"Unsupported source entry: {name!r}")
-        committed = subprocess.check_output(["git", "cat-file", "blob", oid.decode()])
+        committed = git(repository, "cat-file", "blob", oid.decode())
         if name == "SOURCE.txt":
             if committed != b"$Format:%H$\n":
                 raise ValueError("Unexpected SOURCE.txt template.")
@@ -93,8 +117,10 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("commit")
     parser.add_argument("--operational", action="store_true")
+    parser.add_argument("--repository", type=Path, default=Path.cwd())
     args = parser.parse_args()
     try:
-        verify_release(args.archive, args.commit, operational=args.operational)
+        verify_release(args.archive, args.commit, operational=args.operational,
+                       repository=args.repository)
     except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         raise SystemExit(str(error)) from error
