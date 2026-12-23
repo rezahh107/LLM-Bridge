@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -208,6 +209,7 @@ def _linux_identity(fd: int) -> FileIdentity:
     )
 
 
+@functools.lru_cache(maxsize=1)
 def _win_api():
     if sys.platform != "win32":
         raise FilesystemCapabilityError("Windows APIs are unavailable on this platform.")
@@ -366,8 +368,10 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
         None, 0, 0x7, disposition, options, None, 0,
     )
     if status < 0:
-        win_error = api["ntdll"].RtlNtStatusToDosError(status)
-        raise OSError(int(win_error), f"Handle-relative open/create failed for component {name!r}.")
+        win_error = int(api["ntdll"].RtlNtStatusToDosError(status))
+        if create and win_error in (80, 183):
+            raise FilesystemConflict(f"Create-only operation found an existing component {name!r}.")
+        raise OSError(win_error, f"Handle-relative open/create failed for component {name!r}.")
     return int(handle.value)
 
 
@@ -617,7 +621,6 @@ class SafeDirectory:
                     current.close()
                     current = child
                 current.path_hint = absolute
-                current.assert_path_binding()
                 return current
             except BaseException:
                 current.close()
@@ -635,7 +638,6 @@ class SafeDirectory:
                 current.close()
                 current = child
             current.path_hint = absolute
-            current.assert_path_binding()
             return current
         except BaseException:
             current.close()
@@ -699,7 +701,10 @@ class SafeDirectory:
         if os.name == "nt":
             handle = _win_nt_create_relative(self._handle, name, directory=True, create=True)
         else:
-            os.mkdir(name, mode=0o700, dir_fd=self._handle)
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=self._handle)
+            except FileExistsError as error:
+                raise FilesystemConflict(f"Create-only directory already exists: {name!r}.") from error
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_CLOEXEC", 0)
             handle = os.open(name, flags, dir_fd=self._handle)
@@ -738,7 +743,10 @@ class SafeDirectory:
         else:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_CLOEXEC", 0)
-            handle = os.open(name, flags, 0o600, dir_fd=self._handle)
+            try:
+                handle = os.open(name, flags, 0o600, dir_fd=self._handle)
+            except FileExistsError as error:
+                raise FilesystemConflict(f"Create-only file already exists: {name!r}.") from error
         file = SafeFile(self, name, handle)
         if file.identity.volume_id != self.identity.volume_id:
             file.close()
