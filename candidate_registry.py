@@ -764,6 +764,79 @@ class CandidateRegistry:
             raise
 
     @classmethod
+    def create_patch(
+        cls,
+        store_path: str | os.PathLike[str],
+        candidate_id: str,
+        bundle_evidence: dict[str, object],
+        *,
+        fault_hook=None,
+    ) -> "CandidateRegistry":
+        """Create the independent Patch Candidate journal at BUNDLE_PERSISTED."""
+        candidate_id = _validate_candidate_id(candidate_id)
+        if not isinstance(bundle_evidence, dict):
+            raise CandidateRegistryError("Patch Candidate requires Source Bundle evidence.")
+        _validate_patch_bundle_data(bundle_evidence, verify_bundle=True)
+        store = SafeDirectory.open(store_path)
+        try:
+            directory = store.create_directory_exclusive(candidate_id)
+        except BaseException:
+            store.close()
+            raise
+        generation_id = uuid4().hex
+        store_identity = store.identity
+        directory_identity = directory.identity
+        registry = None
+        try:
+            with directory.create_file_exclusive("writer.lock") as lock_file:
+                lock_file.write_all(LOCK_CONTENT)
+                lock_file.flush()
+                lock_identity = lock_file.identity
+            directory.flush()
+            registry = cls(
+                store, directory, candidate_id, generation_id,
+                store_identity, directory_identity, lock_identity,
+                lifecycle="patch",
+            )
+            with registry._writer_guard():
+                registry._append_record(
+                    sequence=0,
+                    previous_sha256=ZERO_SHA256,
+                    previous_state=None,
+                    target_state=PatchCandidateState.BUNDLE_PERSISTED,
+                    cleanup_prohibited=False,
+                    event="BUNDLE_PERSISTED",
+                    data=dict(bundle_evidence),
+                    fault_hook=fault_hook,
+                )
+                loaded = registry._read_records()
+                if (len(loaded) != 1
+                        or loaded[0].state is not PatchCandidateState.BUNDLE_PERSISTED
+                        or loaded[0].lifecycle != "patch"):
+                    raise RegistryCorrupt("Initial BUNDLE_PERSISTED record failed durable read-back.")
+                registry._verify_live_candidate_path(loaded[0])
+            return registry
+        except BaseException:
+            if registry is not None:
+                registry.close()
+            else:
+                directory.close()
+                store.close()
+            raise
+
+    @classmethod
+    def open_patch(
+        cls,
+        store_path: str | os.PathLike[str],
+        candidate_id: str,
+    ) -> "CandidateRegistry":
+        registry = cls.open(store_path, candidate_id)
+        if registry.lifecycle != "patch":
+            registry.close()
+            raise RegistryCorrupt("The selected registry is not a Patch Candidate lifecycle.")
+        return registry
+
+    @classmethod
     def open(
         cls,
         store_path: str | os.PathLike[str],
@@ -966,6 +1039,9 @@ class CandidateRegistry:
         Any missing, replaced, redirected, or cross-volume object is preserved and
         reported as recovery-required; no path is recreated or cleaned automatically.
         """
+        if self.lifecycle == "patch":
+            self._verify_live_patch_candidate(snapshot)
+            return
         if not snapshot.cleanup_prohibited:
             return
         data = snapshot.registration_data if snapshot.registration_data is not None else snapshot.data
@@ -997,6 +1073,68 @@ class CandidateRegistry:
         except (FilesystemError, OSError, ValueError) as error:
             raise RegistryRecoveryRequired(
                 "Candidate parent/path cannot be reopened without following redirects; preserve all evidence."
+            ) from error
+
+    def _verify_live_patch_candidate(self, snapshot: CandidateSnapshot) -> None:
+        """Revalidate the persisted bundle and pre-handoff Candidate path without mutation."""
+        data = snapshot.data
+        try:
+            _validate_patch_bundle_data(data, verify_bundle=True)
+        except CandidateRegistryError as error:
+            raise RegistryRecoveryRequired(
+                "Persisted Source Bundle evidence changed; preserve the registry and Candidate."
+            ) from error
+        if snapshot.state in {
+            PatchCandidateState.BUNDLE_PERSISTED,
+            PatchCandidateState.OWNER_OWNED,
+            PatchCandidateState.OWNER_ACTIVE,
+            PatchCandidateState.OWNER_REMOVED,
+            PatchCandidateState.HANDOFF_UNKNOWN,
+            PatchCandidateState.QUARANTINED,
+        }:
+            # After ownership transfer, Bridge performs no Candidate mutation or
+            # content repair. Unknown/quarantined data is preserved for Owner review.
+            return
+        path = data.get("candidate_path")
+        parent_path = data.get("candidate_parent_path")
+        parent_evidence = data.get("candidate_parent_directory_identity")
+        if (not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path
+                or not isinstance(parent_path, str) or not os.path.isabs(parent_path)
+                or os.path.normpath(parent_path) != parent_path or os.path.dirname(path) != parent_path):
+            raise RegistryRecoveryRequired("Patch Candidate path evidence is incomplete or non-canonical.")
+        try:
+            with SafeDirectory.open(parent_path) as parent:
+                if not _identity_dict_matches(parent_evidence, parent.identity):
+                    raise RegistryRecoveryRequired(
+                        "Patch Candidate parent identity changed; preserve the Candidate for review."
+                    )
+                candidate_name = os.path.basename(path)
+                if snapshot.state is PatchCandidateState.ALLOCATING:
+                    if candidate_name in parent.list_names():
+                        raise RegistryRecoveryRequired(
+                            "A path appeared in the reserved Patch Candidate slot before its identity was recorded."
+                        )
+                    return
+                candidate_evidence = data.get("candidate_directory_identity")
+                if candidate_evidence is None:
+                    raise RegistryRecoveryRequired(
+                        "Patch Candidate directory identity is missing after allocation."
+                    )
+                expected = FileIdentity.from_dict(candidate_evidence)
+                with parent.open_directory(candidate_name) as candidate:
+                    if not candidate.identity.same_object(expected):
+                        raise RegistryRecoveryRequired(
+                            "Patch Candidate directory identity changed; preserve all data."
+                        )
+                    if candidate.identity.volume_id != parent.identity.volume_id:
+                        raise RegistryRecoveryRequired(
+                            "Patch Candidate moved across volumes; automatic recovery is prohibited."
+                        )
+        except RegistryRecoveryRequired:
+            raise
+        except (FilesystemError, OSError, ValueError) as error:
+            raise RegistryRecoveryRequired(
+                "Patch Candidate path cannot be reopened without following redirects."
             ) from error
 
     def _read_records(self) -> list[CandidateSnapshot]:
