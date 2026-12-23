@@ -272,6 +272,25 @@ def _win_api():
     class _DispositionInfo(ctypes.Structure):
         _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
 
+    class _FileIdBothDirectoryInfo(ctypes.Structure):
+        _fields_ = [
+            ("NextEntryOffset", wintypes.DWORD),
+            ("FileIndex", wintypes.DWORD),
+            ("CreationTime", ctypes.c_longlong),
+            ("LastAccessTime", ctypes.c_longlong),
+            ("LastWriteTime", ctypes.c_longlong),
+            ("ChangeTime", ctypes.c_longlong),
+            ("EndOfFile", ctypes.c_longlong),
+            ("AllocationSize", ctypes.c_longlong),
+            ("FileAttributes", wintypes.DWORD),
+            ("FileNameLength", wintypes.DWORD),
+            ("EaSize", wintypes.DWORD),
+            ("ShortNameLength", ctypes.c_byte),
+            ("ShortName", wintypes.WCHAR * 12),
+            ("FileId", ctypes.c_longlong),
+            ("FileName", wintypes.WCHAR * 1),
+        ]
+
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
@@ -332,7 +351,9 @@ def _win_api():
         "AttributeTag": _AttributeTag, "FileIdInfo": _FileIdInfo,
         "UnicodeString": _UnicodeString, "ObjectAttributes": _ObjectAttributes,
         "IoStatusBlock": _IoStatusBlock, "RenameInfo": _RenameInfo,
-        "DispositionInfo": _DispositionInfo, "wintypes": wintypes,
+        "DispositionInfo": _DispositionInfo,
+        "FileIdBothDirectoryInfo": _FileIdBothDirectoryInfo,
+        "wintypes": wintypes,
     }
 
 
@@ -461,6 +482,56 @@ def _win_root_handle(path: str) -> tuple[int, str]:
             f"Windows Candidate state requires local NTFS; detected {fs_name!r}."
         )
     return int(handle), root
+
+
+def _win_directory_names(handle: int) -> list[str]:
+    """Enumerate one directory by its already-open native handle."""
+    api = _win_api()
+    kernel = api["kernel"]
+    wt = api["wintypes"]
+    layout = api["FileIdBothDirectoryInfo"]
+    buffer_size = 1024 * 1024
+    buffer = ctypes.create_string_buffer(buffer_size)
+    names: list[str] = []
+    first = True
+    while True:
+        ctypes.memset(buffer, 0, buffer_size)
+        information_class = 11 if first else 10  # RestartInfo, then continuation Info
+        ok = kernel.GetFileInformationByHandleEx(
+            wt.HANDLE(handle), information_class, buffer, buffer_size
+        )
+        if not ok:
+            code = ctypes.get_last_error()
+            if code == 18:  # ERROR_NO_MORE_FILES
+                break
+            if code in (87, 50, 120):
+                raise FilesystemCapabilityError(
+                    "Handle-relative Windows directory enumeration is unsupported."
+                )
+            raise OSError(code, "GetFileInformationByHandleEx(directory enumeration) failed.")
+        offset = 0
+        while True:
+            if offset + layout.FileName.offset > buffer_size:
+                raise FilesystemIntegrityError("Malformed Windows directory enumeration buffer.")
+            next_offset = ctypes.c_uint32.from_buffer(buffer, offset).value
+            name_length = ctypes.c_uint32.from_buffer(buffer, offset + 60).value
+            name_start = offset + layout.FileName.offset
+            if name_length % 2 or name_start + name_length > buffer_size:
+                raise FilesystemIntegrityError("Malformed UTF-16 name in Windows directory enumeration.")
+            raw_name = ctypes.string_at(ctypes.addressof(buffer) + name_start, name_length)
+            try:
+                name = raw_name.decode("utf-16-le", errors="strict")
+            except UnicodeError as error:
+                raise FilesystemIntegrityError("Invalid UTF-16 filename in Windows directory.") from error
+            if name not in {".", ".."}:
+                names.append(name)
+            if next_offset == 0:
+                break
+            if next_offset < layout.FileName.offset or offset + next_offset >= buffer_size:
+                raise FilesystemIntegrityError("Invalid NextEntryOffset in Windows directory enumeration.")
+            offset += next_offset
+        first = False
+    return names
 
 
 class SafeFile:
@@ -823,17 +894,24 @@ class SafeDirectory:
             return published.identity
 
     def list_names(self) -> list[str]:
-        self.assert_identity()
+        before = self.assert_identity()
         if os.name == "nt":
-            # Enumeration is read-only. Reopen and compare the directory identity
-            # before and after path enumeration; all subsequent opens are handle-relative.
-            self.assert_path_binding()
-            names = os.listdir(self.path_hint)
-            self.assert_path_binding()
+            names = _win_directory_names(self._handle)
         else:
             names = os.listdir(self._handle)
+        after = self.assert_identity()
+        if not before.same_object(after):
+            raise FilesystemIdentityError("Pinned directory identity changed during enumeration.")
+        folded: dict[str, str] = {}
         for name in names:
             validate_component(name)
+            key = unicodedata.normalize("NFC", name).casefold()
+            previous = folded.get(key)
+            if previous is not None and previous != name:
+                raise FilesystemIntegrityError(
+                    f"Case-insensitive directory name collision: {previous!r} and {name!r}."
+                )
+            folded[key] = name
         return sorted(names)
 
     def flush(self) -> None:

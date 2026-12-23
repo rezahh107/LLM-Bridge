@@ -127,6 +127,27 @@ class FilesystemTests(unittest.TestCase):
                 with self.assertRaises(FilesystemIntegrityError):
                     self.root.create_file_exclusive(invalid)
 
+    @unittest.skipUnless(os.name == "nt", "Windows handle-relative enumeration only.")
+    def test_windows_list_names_remains_bound_to_pinned_directory_after_path_swap(self):
+        (self.path / "parent").mkdir()
+        outside = self.path / "outside"
+        outside.mkdir()
+        pinned = self.root.open_directory("parent")
+        self.addCleanup(pinned.close)
+        moved = self.path / "moved-parent"
+        os.rename(self.path / "parent", moved)
+        try:
+            os.symlink(outside, self.path / "parent", target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            os.rename(moved, self.path / "parent")
+            self.skipTest(f"Directory symlinks are unavailable: {error}")
+        with pinned.create_file_exclusive("pinned.txt") as created:
+            created.write_all(b"pinned")
+            created.flush()
+        self.assertIn("pinned.txt", pinned.list_names())
+        self.assertFalse((outside / "pinned.txt").exists())
+        self.assertEqual((moved / "pinned.txt").read_bytes(), b"pinned")
+
     @unittest.skipUnless(os.name == "nt", "Windows NTFS qualification only.")
     def test_windows_uses_ntfs_and_handle_relative_file_identity(self):
         self.assertEqual(self.root.filesystem_name, "NTFS")
