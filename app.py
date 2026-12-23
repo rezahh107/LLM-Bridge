@@ -123,7 +123,7 @@ class App:
             report = (f"Specialist ZIP saved to {output}\n\n"
                       "Review the tracked contents before sharing. Send this ZIP and describe "
                       "the change you want, any decisions it must preserve, and how you will "
-                      "recognize success. The ZIP includes the snapshot, tool, and instructions.")
+                      "recognize success. The ZIP includes the snapshot, tool, Runtime, and instructions.")
             folder = output.parent
         context = operation_context("Capture", repo, output, identity)
         return with_notices(report + "\n\n" + context, notices), "", folder
