@@ -824,11 +824,9 @@ class Exchange(unittest.TestCase):
         self.git("config", "filter.bridge-test.required", "true")
         put(self.work, "new.txt", b"content")
         self.make()
-        with self.assertRaisesRegex(
-                bridge.Rejected,
-                "Forbidden repository Git configuration detected: filter.bridge-test.clean") as outcome:
+        with self.assertRaisesRegex(bridge.ApplyFailed, "external Git content filter") as outcome:
             self.apply()
-        self.assertIn("filter.bridge-test.required", str(outcome.exception))
+        self.assertTrue(outcome.exception.restored)
         self.assertEqual(tree(self.repo), self.base)
         self.assertFalse((self.repo / ".git" / "llm-bridge-recovery").exists())
 

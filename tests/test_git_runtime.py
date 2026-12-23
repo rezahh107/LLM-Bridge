@@ -310,11 +310,10 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertFalse((self.repo / ".git" / "objects" / actual[:2] / actual[2:]).exists())
         safecrlf = [entry for entry in result.record.effective_configuration
                     if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
-        self.assertEqual(len(safecrlf), 1)
-        self.assertEqual(safecrlf[0].value, "false")
+        self.assertEqual([entry.value for entry in safecrlf], ["true", "false"])
         source = [item.source for item in result.record.command_scope_overrides
                   if item.key.lower() == "core.safecrlf"]
-        self.assertEqual(source, ["Bridge isolated ODB canonicalization policy"])
+        self.assertEqual(source, ["untrusted caller", "Bridge isolated ODB canonicalization policy"])
 
     def test_typed_git_dir_worktree_context_is_required_and_recorded(self):
         runtime = self.runtime()
