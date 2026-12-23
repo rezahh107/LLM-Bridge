@@ -146,6 +146,21 @@ class RepositoryEnvironment:
 _FS = ConfigOverride("core.fsmonitor", "false", "Bridge runtime invariant")
 _EDITOR = ConfigOverride("core.editor", ":", "Bridge noninteractive policy")
 _SEQ_EDITOR = ConfigOverride("sequence.editor", ":", "Bridge noninteractive policy")
+_NON_SYNC_OVERRIDES = (
+    ConfigOverride("core.attributesFile", os.devnull, "Bridge attributes isolation"),
+    ConfigOverride("core.autocrlf", "false", "Bridge byte-preservation policy"),
+    ConfigOverride("core.eol", "lf", "Bridge byte-preservation policy"),
+    ConfigOverride("core.safecrlf", "true", "Bridge byte-preservation policy"),
+    ConfigOverride("core.untrackedCache", "false", "Bridge deterministic status policy"),
+)
+_FORBIDDEN_NON_SYNC_CONFIG = (
+    re.compile(r"^include(?:if\..*)?\.path$", re.I),
+    re.compile(r"^filter\.", re.I),
+    re.compile(r"^diff\.external$", re.I),
+    re.compile(r"^diff\..*\.(?:textconv|command)$", re.I),
+    re.compile(r"^merge\..*\.driver$", re.I),
+    re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote\..*\.(?:uploadpack|receivepack)$)", re.I),
+)
 PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "read-only": OperationProfile(
         "read-only", frozenset({"--version", "version", "rev-parse", "remote", "symbolic-ref",
@@ -352,7 +367,8 @@ class GitRuntime:
         self._runtime_home = self._runtime_root / "home"
         self._runtime_xdg = self._runtime_root / "xdg"
         self._runtime_tmp = self._runtime_root / "tmp"
-        for directory in (self._runtime_home, self._runtime_xdg, self._runtime_tmp):
+        self._runtime_hooks = self._runtime_root / "empty-hooks"
+        for directory in (self._runtime_home, self._runtime_xdg, self._runtime_tmp, self._runtime_hooks):
             directory.mkdir()
         self._runtime_path = self._controlled_path()
         try:
@@ -386,6 +402,27 @@ class GitRuntime:
             self.source, profile, self.policy, repository,
             runtime_home=self._runtime_home, runtime_xdg=self._runtime_xdg,
             runtime_tmp=self._runtime_tmp, runtime_path=self._runtime_path)
+
+    def _effective_overrides(self, profile, requested):
+        if profile.name.startswith("sync-"):
+            return (*profile.base_overrides, *tuple(requested))
+        runtime_overrides = (
+            ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
+            *_NON_SYNC_OVERRIDES,
+        )
+        return (*profile.base_overrides, *runtime_overrides, *tuple(requested))
+
+    @staticmethod
+    def _validate_effective_configuration(entries, profile):
+        if profile.name.startswith("sync-"):
+            return
+        violations = [
+            entry for entry in entries
+            if any(pattern.search(entry.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG)
+        ]
+        if violations:
+            keys = ", ".join(sorted({entry.key for entry in violations}))
+            raise GitRuntimeError(f"Forbidden repository Git configuration detected: {keys}")
 
     def close(self):
         """Remove the private Runtime environment after all operations have finished."""
@@ -424,8 +461,10 @@ class GitRuntime:
         if args[0] == "merge" and "--ff-only" not in args:
             raise GitRuntimeError("The Sync merge profile requires --ff-only.");
 
-    def _argv_prefix(self, cwd, overrides):
+    def _argv_prefix(self, cwd, overrides, profile):
         argv = [self.executable]
+        if not profile.name.startswith("sync-"):
+            argv.append("--no-pager")
         for item in overrides:
             argv.extend(("-c", f"{item.key}={item.value}"))
         if cwd is not None:
@@ -460,12 +499,15 @@ class GitRuntime:
             raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
         cwd = Path(cwd).resolve() if cwd is not None else None
         env, _ = self._build_environment(p, repository_environment)
-        argv = self._argv_prefix(cwd, (*p.base_overrides, *tuple(overrides)))
-        out, _, code, _, _, _ = self._spawn([*argv, "config", "--null", "--show-origin", "--show-scope", "--list"],
+        all_overrides = self._effective_overrides(p, overrides)
+        argv = self._argv_prefix(cwd, all_overrides, p)
+        out, _, code, _, _, _ = self._spawn([*argv, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
                                              cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
         if code:
             raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
-        return _config_entries(out)
+        entries = _config_entries(out)
+        self._validate_effective_configuration(entries, p)
+        return entries
 
     def execute(self, args: Sequence[str], *, cwd=None, profile="read-only", input_data=None,
                 allowed_exit_codes=(0,), overrides=(), expected_postconditions=(),
@@ -481,14 +523,15 @@ class GitRuntime:
         if not isinstance(repository_environment, RepositoryEnvironment):
             raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
         cwd = Path(cwd).resolve() if cwd is not None else None
-        all_overrides = (*p.base_overrides, *tuple(overrides))
+        all_overrides = self._effective_overrides(p, overrides)
         env, env_evidence = self._build_environment(p, repository_environment)
-        prefix = self._argv_prefix(cwd, all_overrides)
-        audit, _, code, _, _, _ = self._spawn([*prefix, "config", "--null", "--show-origin", "--show-scope", "--list"],
+        prefix = self._argv_prefix(cwd, all_overrides, p)
+        audit, _, code, _, _, _ = self._spawn([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
                                                cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
         if code:
             raise GitRuntimeError(f"Effective configuration audit failed (exit={code}).")
         effective = _config_entries(audit)
+        self._validate_effective_configuration(effective, p)
         argv = [*prefix, *args]
         stdout, stderr, code, identity, started, finished = self._spawn(
             argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
