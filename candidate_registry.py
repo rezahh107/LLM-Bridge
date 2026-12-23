@@ -189,6 +189,16 @@ def _file_identity_matches(value: object, actual: FileIdentity) -> bool:
 def _validate_candidate_id(candidate_id: str) -> str:
     if not isinstance(candidate_id, str) or not _CANDIDATE_ID.fullmatch(candidate_id):
         raise CandidateRegistryError("Candidate ID must be a safe single path component.")
+    if (candidate_id.lower() != candidate_id or ".." in candidate_id
+            or candidate_id.endswith(".") or candidate_id.lower().endswith(".lock")
+            or "@{" in candidate_id):
+        raise CandidateRegistryError("Candidate ID is not portable as a Git reference and filesystem component.")
+    stem = candidate_id.split(".", 1)[0].upper()
+    reserved = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    reserved.update(f"COM{i}" for i in range(1, 10))
+    reserved.update(f"LPT{i}" for i in range(1, 10))
+    if stem in reserved:
+        raise CandidateRegistryError("Candidate ID conflicts with a reserved Windows device name.")
     return candidate_id
 
 
@@ -712,6 +722,10 @@ class CandidateRegistry:
             if not _transition_allowed(latest.state, target):
                 raise InvalidTransition(
                     f"Transition {latest.state.value} -> {target.value} is not permitted."
+                )
+            if target is CandidateState.OWNER_OWNED and event != "OWNER_OPENED_CANDIDATE":
+                raise InvalidTransition(
+                    "OWNER_OWNED must be durably recorded by the explicit Open Candidate action."
                 )
             cleanup = latest.cleanup_prohibited or target is CandidateState.REGISTERING
             if latest.cleanup_prohibited and not cleanup:

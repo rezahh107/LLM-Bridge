@@ -293,6 +293,27 @@ class CandidateRegistryTests(unittest.TestCase):
         with self.assertRaises(InvalidTransition):
             registry.assert_git_mutation_allowed()
 
+    def test_owner_owned_requires_the_explicit_open_candidate_event(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+        )
+        registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+        registry.transition(CandidateState.APPLYING, event="APPLY_STARTED")
+        registry.transition(CandidateState.READY_FOR_OWNER_REVIEW, event="CANDIDATE_READY")
+        with self.assertRaisesRegex(InvalidTransition, "explicit Open Candidate action"):
+            registry.transition(CandidateState.OWNER_OWNED, event="AUTOMATIC_HANDOFF")
+        self.assertEqual(registry.current().state, CandidateState.READY_FOR_OWNER_REVIEW)
+
+    def test_candidate_id_is_portable_for_git_and_windows_filesystems(self):
+        for invalid in ("UPPERCASE", "a..b", "candidate.lock", "CON", "bad@{id"):
+            with self.subTest(candidate_id=invalid):
+                with self.assertRaises(Exception):
+                    CandidateRegistry.create(self.store, invalid)
+
     def test_owner_owned_is_terminal_for_automatic_registry_transitions(self):
         registry = self.create()
         registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
