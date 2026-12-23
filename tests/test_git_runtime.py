@@ -297,7 +297,7 @@ class GitRuntimeTests(unittest.TestCase):
             ("diff.hostile.textconv", "touch /tmp/bridge-diff-sentinel"),
             ("merge.hostile.driver", "touch /tmp/bridge-merge-sentinel"),
             ("core.attributesFile", str(self.root / "hostile-attributes")),
-            ("core.worktree", str(self.root / "other-worktree")),
+            ("core.worktree", str(self.repo)),
             ("core.hooksPath", str(self.root / "hostile-hooks")),
             ("core.sshCommand", "ssh -F /tmp/hostile-ssh-config"),
             ("credential.helper", "store"),
