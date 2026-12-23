@@ -664,8 +664,6 @@ def new_junk(path, base_dirs):
 
 def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=(), runtime=None):
     meta, base = load_snapshot(snapshot_path)
-    if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Capture on a mission branch instead of main or master.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)

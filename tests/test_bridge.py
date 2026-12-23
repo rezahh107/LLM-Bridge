@@ -301,6 +301,27 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("secret", result.stderr)
         self.assertFalse(self.bundle.exists())
 
+    def assert_mission_generation_from_branch(self, branch):
+        self.git("branch", "-m", branch)
+        self.prepare()
+        original_tree = tree(self.repo)
+        self.changes()
+        self.make()
+        manifest, payload = self.load_mission()
+        self.assertEqual(manifest["branch"], branch)
+        self.assertEqual(manifest["head"], self.head.decode() if isinstance(self.head, bytes) else self.head)
+        self.assertEqual(manifest["repo"], self.repo.name)
+        self.assertIn("files/a.txt", payload)
+        self.assertEqual(tree(self.repo), original_tree)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_mission_generation_accepts_main_snapshot(self):
+        self.assert_mission_generation_from_branch("main")
+
+    def test_mission_generation_accepts_master_snapshot(self):
+        self.assert_mission_generation_from_branch("master")
+
     def test_main_protection_and_self_apply(self):
         self.prepare()
         self.changes()
