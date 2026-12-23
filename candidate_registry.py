@@ -191,6 +191,7 @@ class CandidateSnapshot:
             } and self.cleanup_prohibited
         return self.state in {
             PatchCandidateState.CLONING,
+            PatchCandidateState.BASELINE_VERIFIED,
             PatchCandidateState.BRANCH_READY,
             PatchCandidateState.TRANSFORMING,
             PatchCandidateState.TRANSFORMED,
@@ -457,33 +458,52 @@ def _validate_patch_transition(
         require_true("handoff_intent_durable")
         require_true("same_volume_activation")
         require_text("handoff_token")
-        if not os.path.isabs(require_text("staging_path")) or not os.path.isabs(require_text("ready_path")):
-            raise CandidateRegistryError("Staging and Ready paths must be absolute.")
-        staging_identity = require_identity("staging_directory_identity", "directory")
-        ready_parent = require_identity("ready_parent_directory_identity", "directory")
-        if staging_identity.volume_id != ready_parent.volume_id:
-            raise CandidateRegistryError("Staging and Ready parent must be on the same volume.")
-    elif target is PatchCandidateState.OWNER_OWNED:
-        require_true("activation_rename_succeeded")
-        if event != "ACTIVATION_RENAME_SUCCEEDED":
-            raise CandidateRegistryError("Patch ownership transfers only on the confirmed successful no-replace rename event.")
+        staging_path = require_text("staging_path")
         ready_path = require_text("ready_path")
-        if not os.path.isabs(ready_path) or os.path.normpath(ready_path) != ready_path:
-            raise CandidateRegistryError("Ready path must be absolute and normalized.")
-        ready_identity = require_identity("ready_directory_identity", "directory")
+        if (not os.path.isabs(staging_path) or os.path.normpath(staging_path) != staging_path
+                or not os.path.isabs(ready_path) or os.path.normpath(ready_path) != ready_path):
+            raise CandidateRegistryError("Staging and Ready paths must be absolute and normalized.")
         staging_identity = require_identity("staging_directory_identity", "directory")
-        if not ready_identity.same_object(staging_identity):
-            raise CandidateRegistryError("Ready Directory Identity must equal the pre-activation Staging Identity.")
+        staging_parent = require_identity("staging_parent_directory_identity", "directory")
+        ready_parent = require_identity("ready_parent_directory_identity", "directory")
+        if staging_identity.volume_id != ready_parent.volume_id or staging_parent.volume_id != ready_parent.volume_id:
+            raise CandidateRegistryError("Staging and Ready parent must be on the same volume.")
         if verify_paths:
             try:
-                with SafeDirectory.open(os.path.dirname(ready_path)) as parent:
-                    if not _identity_dict_matches(data["ready_parent_directory_identity"], parent.identity):
-                        raise CandidateRegistryError("Ready parent directory identity changed during activation.")
-                    with parent.open_directory(os.path.basename(ready_path)) as ready_dir:
-                        if not ready_dir.identity.same_object(ready_identity):
-                            raise CandidateRegistryError("Activated Ready directory identity does not match staging.")
+                with SafeDirectory.open(os.path.dirname(staging_path)) as source_parent:
+                    if not source_parent.identity.same_object(staging_parent):
+                        raise CandidateRegistryError("Staging parent identity changed before activation.")
+                    with source_parent.open_directory(os.path.basename(staging_path)) as staging:
+                        if not staging.identity.same_object(staging_identity):
+                            raise CandidateRegistryError("Staging directory identity changed before activation.")
+                with SafeDirectory.open(os.path.dirname(ready_path)) as target_parent:
+                    if not target_parent.identity.same_object(ready_parent):
+                        raise CandidateRegistryError("Ready parent identity changed before activation.")
+                    if os.path.basename(ready_path) in target_parent.list_names():
+                        raise CandidateRegistryError("Ready activation slot already exists; no-replace activation forbidden.")
             except (FilesystemError, OSError) as error:
-                raise CandidateRegistryError("Successful Patch Candidate activation cannot be verified by handles.") from error
+                raise CandidateRegistryError("Handoff paths cannot be verified through pinned directory handles.") from error
+    elif target is PatchCandidateState.OWNER_OWNED:
+        if previous is PatchCandidateState.OWNER_OWNED:
+            require_true("review_required")
+            require_text("review_reason")
+        else:
+            require_true("activation_rename_succeeded")
+            if event != "ACTIVATION_RENAME_SUCCEEDED":
+                raise CandidateRegistryError(
+                    "Patch ownership transfers only on the confirmed successful no-replace rename event."
+                )
+            ready_path = require_text("ready_path")
+            if not os.path.isabs(ready_path) or os.path.normpath(ready_path) != ready_path:
+                raise CandidateRegistryError("Ready path must be absolute and normalized.")
+            ready_identity = require_identity("ready_directory_identity", "directory")
+            staging_identity = require_identity("staging_directory_identity", "directory")
+            if not ready_identity.same_object(staging_identity):
+                raise CandidateRegistryError("Ready Directory Identity must equal the pre-activation Staging Identity.")
+            # Rename success is the ownership boundary. Do not re-open or post-validate
+            # the Ready path before recording OWNER_OWNED: the Owner may already be
+            # using or changing it. Post-activation failures are recorded afterward
+            # as a same-state review-required event and never reverse ownership.
     elif target is PatchCandidateState.OWNER_ACTIVE:
         require_true("positive_owner_activity")
         if event != "OWNER_ACTIVITY_CONFIRMED":
@@ -1078,22 +1098,23 @@ class CandidateRegistry:
     def _verify_live_patch_candidate(self, snapshot: CandidateSnapshot) -> None:
         """Revalidate the persisted bundle and pre-handoff Candidate path without mutation."""
         data = snapshot.data
-        try:
-            _validate_patch_bundle_data(data, verify_bundle=True)
-        except CandidateRegistryError as error:
-            raise RegistryRecoveryRequired(
-                "Persisted Source Bundle evidence changed; preserve the registry and Candidate."
-            ) from error
         if snapshot.state in {
-            PatchCandidateState.BUNDLE_PERSISTED,
             PatchCandidateState.OWNER_OWNED,
             PatchCandidateState.OWNER_ACTIVE,
             PatchCandidateState.OWNER_REMOVED,
             PatchCandidateState.HANDOFF_UNKNOWN,
             PatchCandidateState.QUARANTINED,
         }:
-            # After ownership transfer, Bridge performs no Candidate mutation or
-            # content repair. Unknown/quarantined data is preserved for Owner review.
+            # After ownership transfer, or under an ambiguous terminal state, do not
+            # inspect the Owner's live repository or require the original Bundle.
+            return
+        try:
+            _validate_patch_bundle_data(data, verify_bundle=True)
+        except CandidateRegistryError as error:
+            raise RegistryRecoveryRequired(
+                "Persisted Source Bundle evidence changed; preserve the registry and Candidate."
+            ) from error
+        if snapshot.state is PatchCandidateState.BUNDLE_PERSISTED:
             return
         path = data.get("candidate_path")
         parent_path = data.get("candidate_parent_path")
@@ -1313,7 +1334,16 @@ class CandidateRegistry:
         with self._writer_guard():
             records = self._read_records()
             latest = records[-1]
-            self._verify_live_candidate_path(latest)
+            # A successful native no-replace rename consumes the Staging path.
+            # Do not re-open that old path before recording the ownership event.
+            rename_ownership_event = (
+                self.lifecycle == "patch"
+                and latest.state is PatchCandidateState.HANDOFF_PENDING
+                and target is PatchCandidateState.OWNER_OWNED
+                and event == "ACTIVATION_RENAME_SUCCEEDED"
+            )
+            if not rename_ownership_event:
+                self._verify_live_candidate_path(latest)
             if expected_sequence is not None and latest.sequence != expected_sequence:
                 raise RegistryConflict("Candidate registry sequence changed before transition.")
             if expected_state is not None:
