@@ -1,28 +1,59 @@
-# Qualification Matrix
+# v0.4.5 Qualification Matrix
 
-**Current stage:** Documentation workspace only. No application implementation or runtime qualification was performed by this transfer.
+**Qualification status: NOT QUALIFIED.** Source implementation and test authoring are not substitutes for executed tests or target-platform evidence.
 
-| Gate / evidence | Requirement | Current evidence | Status |
-|---|---|---|---|
-| Exact Git baseline | Commit and root tree match approved values | GitHub Connector readback of commit, tree, pyproject version, Protocol 3 source guidance | VERIFIED REMOTELY |
-| Implementation Complete | All modules/lifecycles/recovery implemented; regression suite passes | No v0.4.5 application code changed in this commit | NOT STARTED |
-| Python 3.12 | Run project suite on supported Python 3.12 | Not executed in this transfer | NOT RUN |
-| Linux qualification | Real filesystem descriptor-relative/no-replace operations and process drain | Not executed in this transfer | NOT RUN |
-| Windows runtime | Native Windows APIs, Job Object, process tree, recovery | No Windows runtime available/used in this transfer | NOT RUN |
-| NTFS | Positive runtime identification and real NTFS/reparse/ADS tests | Not executed | NOT RUN |
-| GitHub Desktop | Real installed app/CLI handoff, open repository, local commit, no push | Not executed | NOT RUN |
-| Protocol 3 | Existing valid snapshots/missions and round-trip regressions | No runtime tests in this transfer | NOT RUN |
-| FND-10 | File identity reuse regression | Audit reproduction exists; no v0.4.5 fix/test evidence | OPEN |
-| FND-11 | Recovery race and user-edit preservation | Audit reproduction exists; no v0.4.5 fix/test evidence | OPEN |
-| FND-12 | Parent path swap containment | Audit reproduction exists; no v0.4.5 fix/test evidence | OPEN |
-| FND-13 | Final attestation/false success | Audit reproduction exists; no v0.4.5 fix/test evidence | OPEN |
-| FND-14 | External Git switch race | Audit reproduction exists; no v0.4.5 fix/test evidence | OPEN |
-| Release Ready | Implementation + qualification + version mirrors + reproducible package/checksum/CI | Not attempted | NOT READY |
+## Source snapshot
 
-## Three independent completion gates
+- Repository: `rezahh107/LLM-Bridge`
+- Branch: `feat/v0.4.5-hybrid-candidate-lifecycle`
+- Source snapshot HEAD: `3493e8bfe92ae678eb341fecc687aa1f2e5d41ac`
+- Baseline: `78cf41866b11bb9d18804b8e66c988fcbd6241a5`
+- Comparison at source snapshot: **72 ahead / 0 behind**.
 
-1. **IMPLEMENTATION COMPLETE** — authorized modules/state machines/recovery exist; existing tests preserved; new regression suite passes on available development environment; no critical defect hidden by skipped tests.
-2. **QUALIFICATION COMPLETE** — Python 3.12, Linux, Windows/NTFS, Job Objects/process tree, real GitHub Desktop, local commit, exact-baseline end-to-end Mission Apply, Protocol 3, and all mandatory acceptance evidence complete; FND-10–FND-14 individually dispositioned.
-3. **RELEASE READY** — prior two gates plus correct v0.4.5 version mirrors, reproducible operational package build, archive/source/checksum verification, CI evidence and Owner-facing workflow review.
+## Gate matrix
 
-Release Ready is not Release Published. Manual publication remains the only release boundary.
+| Gate | Source implementation | Test coverage authored | Execution evidence | Status |
+|---|---|---|---|---|
+| A-1 Runtime Conformance | Git 2.36 minimum; controlled non-Sync environment; config/Include restrictions; Attribute preflight; OperationRecord failure/timeout/process evidence. | `tests/test_git_runtime.py` | NOT RUN | PARTIAL |
+| Runtime Profiles and Context | `temporary-init`, `object-write`, typed Git-dir/Worktree context and expected init postcondition. | Runtime profile/context tests | NOT RUN | SOURCE COMPLETE / NOT QUALIFIED |
+| A-2 Non-Sync Integration | Snapshot, Mission, Apply and their shared helpers receive explicit Runtime injection from CLI/GUI paths. | Bridge CLI, Apply preflight, and helper tests | NOT RUN | PARTIAL (NS-09 remains) |
+| Regression | Focused Runtime, Bridge, Release, Sync, and full suite. | Tests authored/updated | NOT RUN | NOT RUN |
+| A-4 Packaging / Handoff | `git_runtime.py` included in Handoff and operational release manifests; fixtures and delivery qualification expect it. | `tests/test_bridge.py`, `tests/test_release.py`, `tests/qualify_delivery.py` | NOT RUN | SOURCE COMPLETE / NOT QUALIFIED |
+| Final Qualification | Exact-head Python 3.12, Linux, Windows/Git-for-Windows, delivery archive and consumer checks. | Qualification commands documented | No current-head CI or local qualification | NOT QUALIFIED |
+
+## Runtime and integration test commands
+
+```bash
+uv run --locked python -m unittest discover -s tests -p 'test_git_runtime.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_bridge.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_release.py' -v
+uv run --locked python -m unittest discover -s tests -p 'test_sync.py' -v
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python tests/qualify_delivery.py
+```
+
+All commands above are **NOT RUN** against the source snapshot recorded here.
+
+## Environment and blockers
+
+Observed execution environment:
+
+- Python 3.13.5 only; required Python 3.12.x is not installed.
+- Git 2.47.3 and uv 0.10.0 are available.
+- No local repository checkout or project lockfile is mounted.
+- Authorized checkout retrieval failed with DNS resolution failure for `github.com`.
+- No Actions workflow was triggered; the existing verification workflow is not manually dispatched by this work.
+- No tests are claimed as passing at this HEAD.
+
+The missing checkout/Python 3.12 blocks execution and qualification, but did not block the source-level implementation recorded in A-1/A-2.
+
+## Explicit non-claims and preserved boundaries
+
+- Process-tree containment is not implemented. Timeout handling records root-process identity/reaping and pipe-drain state; it does not claim descendant termination.
+- NS-09 release-package Git reads still use the existing direct Git path; no `release-read` profile is implemented.
+- Sync Fetch/Merge, SSH/credential-helper acquisition, and the approved Sync trust boundary remain unchanged.
+- Protocol 3 and approved Hybrid lifecycle semantics remain unchanged.
+- No changes to `main`, no PR, no Merge, no Push workflow, no Release, and no publication were performed.
+- Source/package inclusion does not establish that a real archive was generated or qualified.
+
+Overall result: **source implementation advanced; qualification remains NOT QUALIFIED.**
