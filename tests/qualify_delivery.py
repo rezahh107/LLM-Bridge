@@ -9,7 +9,7 @@ import zipfile
 
 # An explicit expectation: removal from the committed tree is a failure, even
 # if a builder happens to omit the same file.
-OPERATIONAL = {"Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
+OPERATIONAL = {"Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
                ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"}
 
 
