@@ -782,6 +782,18 @@ class Exchange(unittest.TestCase):
         bridge.snapshot(self.repo, self.directory / "checkout.zip")
         self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\r\n")
 
+    def test_apply_runtime_rejects_planned_filter_before_repository_mutation(self):
+        self.prepare()
+        self.changes()
+        put(self.work, ".gitattributes", b"*.txt filter=blocked\\n")
+        self.make()
+        before = tree(self.repo)
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaisesRegex(bridge.Rejected, "Planned Git Attributes"):
+                bridge.apply(self.repo, self.output, operational=self.operational, runtime=runtime)
+        self.assertEqual(tree(self.repo), before)
+        self.assertFalse((self.repo / ".gitattributes").exists())
+
     def test_external_filter_blocks_unrecordable_payload(self):
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
