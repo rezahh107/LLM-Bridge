@@ -321,6 +321,11 @@ def git_state(repo, *, clean, runtime=None):
     if clean:
         for path in paths:
             target(repo, path)
+        if runtime is not None:
+            try:
+                runtime.preflight_attributes(paths, cwd=repo)
+            except GitRuntimeError as error:
+                raise Rejected(f"Tracked Git Attributes are not supported: {error}") from error
         if run("status", "--porcelain=v1", "-z", "--untracked-files=all",
                "--ignore-submodules=none"):
             raise Rejected("Repository has uncommitted changes. Preserve them in GitHub Desktop first.")
@@ -914,6 +919,26 @@ def git_attributes(repo, paths, name, *, runtime=None):
     return dict(zip(values[::3], values[2::3], strict=True))
 
 
+def preflight_expected_attributes(repo, expected, runtime):
+    if runtime is None or not expected:
+        return
+    with tempfile.TemporaryDirectory() as temporary_worktree:
+        worktree = Path(temporary_worktree)
+        for path, data in expected.items():
+            if path.rsplit("/", 1)[-1] != ".gitattributes":
+                continue
+            target_path = worktree / Path(path)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(data)
+        try:
+            runtime.preflight_attributes(
+                expected.keys(), cwd=repo,
+                repository_context=GitRepositoryContext(repo / ".git", worktree),
+            )
+        except GitRuntimeError as error:
+            raise Rejected(f"Planned Git Attributes are not supported: {error}") from error
+
+
 def git_blob(data, algorithm):
     return hashlib.new(algorithm, f"blob {len(data)}\0".encode() + data).hexdigest()
 
@@ -986,6 +1011,13 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
             raise Rejected(f"Target already exists or changed: {change.path!r}.")
         modes[change.path] = mode
 
+    expected = dict(base)
+    for change in plan:
+        if change.new is None:
+            expected.pop(change.path, None)
+        else:
+            expected[change.path] = change.new
+    preflight_expected_attributes(repo, expected, runtime)
     before_filters = git_attributes(repo, paths, "filter", runtime=runtime)
     recovery = recovery_path(repo)
     try:
@@ -1030,14 +1062,9 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
                           before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
                           on_publish=record_publication)
 
-        expected = dict(base)
         for change in plan:
-            if change.new is None:
-                del expected[change.path]
-                if file_info(target(repo, change.path)) is not None:
-                    raise Rejected(f"Deletion verification failed: {change.path!r}.")
-            else:
-                expected[change.path] = change.new
+            if change.new is None and file_info(target(repo, change.path)) is not None:
+                raise Rejected(f"Deletion verification failed: {change.path!r}.")
         normalized = verify_commit_effect(repo, index, expected, {c.path for c in plan}, before_filters, runtime=runtime)
         if (git_state(repo, clean=False, runtime=runtime) != (meta, index, paths)
                 or read_tree(repo, expected) != expected
