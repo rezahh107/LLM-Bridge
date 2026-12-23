@@ -298,7 +298,7 @@ def identity(document):
 
 def git_state(repo, *, clean, runtime=None):
     def run(*args, **kwargs):
-        return run(*args, runtime=runtime, **kwargs)
+        return git(repo, *args, runtime=runtime, **kwargs)
 
     directory(repo / ".git")
     top = Path(os.fsdecode(run("rev-parse", "--show-toplevel").rstrip(b"\r\n")))
@@ -346,7 +346,7 @@ def read_tree(repo, paths):
 
 def verify_index_bytes(repo, index, *, runtime=None):
     def run(*args, **kwargs):
-        return run(*args, runtime=runtime, **kwargs)
+        return git(repo, *args, runtime=runtime, **kwargs)
 
     # hash-object applies the same clean filters as Git, for CRLF checkouts and
     # tracked .gitattributes. Status alone can miss edits with the same stat data.
