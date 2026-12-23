@@ -143,6 +143,22 @@ class RepositoryEnvironment:
         return out
 
 
+@dataclass(frozen=True)
+class GitRepositoryContext:
+    git_dir: str | Path
+    work_tree: str | Path
+
+    def validated(self):
+        git_dir = Path(self.git_dir)
+        work_tree = Path(self.work_tree)
+        if not git_dir.is_absolute() or not work_tree.is_absolute():
+            raise ValueError("Git-dir and work-tree context paths must be absolute.")
+        git_dir, work_tree = git_dir.resolve(), work_tree.resolve()
+        if not git_dir.is_dir() or not work_tree.is_dir():
+            raise ValueError("Git-dir and work-tree context paths must be existing directories.")
+        return GitRepositoryContext(git_dir, work_tree)
+
+
 _FS = ConfigOverride("core.fsmonitor", "false", "Bridge runtime invariant")
 _EDITOR = ConfigOverride("core.editor", ":", "Bridge noninteractive policy")
 _SEQ_EDITOR = ConfigOverride("sequence.editor", ":", "Bridge noninteractive policy")
@@ -174,6 +190,14 @@ PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "sync-fast-forward": OperationProfile(
         "sync-fast-forward", frozenset({"merge", "rev-parse", "ls-files", "status", "write-tree"}),
         metadata_effects=("HEAD", "index", "working-tree", "refs/heads/<current-branch>"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "temporary-init": OperationProfile(
+        "temporary-init", frozenset({"init"}), timeout_seconds=30,
+        metadata_effects=("temporary .git directory only",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "object-write": OperationProfile(
+        "object-write", frozenset({"hash-object"}), timeout_seconds=60,
+        metadata_effects=("explicit GIT_OBJECT_DIRECTORY only",),
         base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
     "version-probe": OperationProfile(
         "version-probe", frozenset({"--version", "version"}), timeout_seconds=10,
@@ -337,6 +361,7 @@ class OperationRecord:
     environment_keys: tuple[str, ...]
     environment_value_digests: tuple[tuple[str, str], ...]
     repository_environment: RepositoryEnvironment
+    repository_context: GitRepositoryContext | None
     command_scope_overrides: tuple[ConfigOverrideEvidence, ...]
     effective_configuration: tuple[EffectiveConfigEntry, ...]
     permitted_metadata_effects: tuple[str, ...]
@@ -467,20 +492,26 @@ class GitRuntime:
             raise GitRuntimeError("Git arguments must be non-empty NUL-free strings.")
         if args[0] not in profile.allowed_commands:
             raise GitRuntimeError(f"Command {args[0]!r} is not permitted by {profile.name!r}.")
-        if any(a in {"-c", "--config-env"} or a.startswith("--config-env=") for a in args):
-            raise GitRuntimeError("Use explicit ConfigOverride records for Git configuration.")
+        if any(a in {"-c", "--config-env", "-C"} or
+               a.startswith(("--config-env=", "--git-dir", "--work-tree", "--separate-git-dir"))
+               for a in args):
+            raise GitRuntimeError("Git global options and repository routing must use typed Runtime arguments.")
         if args[0] == "config" and (len(args) < 2 or args[1] not in {"--get", "--get-all", "--get-regexp", "--list"}):
             raise GitRuntimeError("Only read-only git config queries are allowed.")
         if args[0] == "remote" and (len(args) < 2 or args[1] != "get-url"):
             raise GitRuntimeError("Only read-only git remote get-url is allowed by this profile.")
         if args[0] == "symbolic-ref" and tuple(args[1:]) != ("--short", "HEAD"):
             raise GitRuntimeError("Only symbolic-ref --short HEAD is allowed by this profile.")
-        if args[0] == "hash-object" and "-w" in args:
-            raise GitRuntimeError("The read-only profile cannot write Git objects.")
+        if args[0] == "hash-object" and "-w" in args and profile.name != "object-write":
+            raise GitRuntimeError("Only the object-write profile can write Git objects.")
+        if profile.name == "temporary-init" and tuple(args) != ("init", "--quiet", "--template="):
+            raise GitRuntimeError("temporary-init permits only git init --quiet --template=.")
+        if profile.name == "object-write" and tuple(args) != ("hash-object", "-w", "--stdin-paths"):
+            raise GitRuntimeError("object-write permits only hash-object -w --stdin-paths.")
         if args[0] == "merge" and "--ff-only" not in args:
-            raise GitRuntimeError("The Sync merge profile requires --ff-only.");
+            raise GitRuntimeError("The Sync merge profile requires --ff-only.")
 
-    def _argv_prefix(self, cwd, overrides, profile):
+    def _argv_prefix(self, cwd, overrides, profile, repository_context=None):
         argv = [self.executable]
         if not profile.name.startswith("sync-"):
             argv.append("--no-pager")
@@ -488,6 +519,9 @@ class GitRuntime:
             argv.extend(("-c", f"{item.key}={item.value}"))
         if cwd is not None:
             argv.extend(("-C", str(cwd)))
+        if repository_context is not None:
+            argv.extend((f"--git-dir={repository_context.git_dir}",
+                         f"--work-tree={repository_context.work_tree}"))
         return argv
 
     @staticmethod
@@ -530,7 +564,7 @@ class GitRuntime:
 
     def execute(self, args: Sequence[str], *, cwd=None, profile="read-only", input_data=None,
                 allowed_exit_codes=(0,), overrides=(), expected_postconditions=(),
-                repository_environment=RepositoryEnvironment()):
+                repository_environment=RepositoryEnvironment(), repository_context=None):
         p = self._profile(profile)
         self._validate_command(args, p)
         if any(type(code) is not int for code in allowed_exit_codes):
@@ -541,10 +575,37 @@ class GitRuntime:
             raise GitRuntimeError("Postconditions must use ExpectedPostcondition records.")
         if not isinstance(repository_environment, RepositoryEnvironment):
             raise GitRuntimeError("Use RepositoryEnvironment for explicit Git routing.")
+        if repository_context is not None:
+            if not isinstance(repository_context, GitRepositoryContext):
+                raise GitRuntimeError("Use GitRepositoryContext for explicit Git-dir/Worktree routing.")
+            try:
+                repository_context = repository_context.validated()
+            except (OSError, ValueError) as error:
+                raise GitRuntimeError("Invalid Git-dir/Worktree context.") from error
         cwd = Path(cwd).resolve() if cwd is not None else None
+        if p.name == "temporary-init":
+            if cwd is None or not cwd.is_dir() or any(cwd.iterdir()):
+                raise GitRuntimeError("temporary-init requires an existing empty directory.")
+            if repository_context is not None or repository_environment != RepositoryEnvironment():
+                raise GitRuntimeError("temporary-init does not accept repository routing.")
+        elif p.name == "object-write":
+            object_directory = repository_environment.object_directory
+            if object_directory is None or repository_environment.index_file is not None:
+                raise GitRuntimeError("object-write requires only an explicit temporary object directory.")
+            if cwd is None or not (cwd / ".git").is_dir():
+                raise GitRuntimeError("object-write requires an existing repository working directory.")
+            object_path = Path(object_directory).resolve()
+            if object_path.is_relative_to(cwd) or cwd.is_relative_to(object_path):
+                raise GitRuntimeError("The object-write directory must be separate from the repository.")
+            if any(object_path.iterdir()):
+                raise GitRuntimeError("The object-write directory must be empty before use.")
+            if repository_context is not None:
+                raise GitRuntimeError("object-write does not accept alternate repository context.")
+        elif repository_context is not None and args[0] != "check-ignore":
+            raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore.")
         all_overrides = self._effective_overrides(p, overrides)
         env, env_evidence = self._build_environment(p, repository_environment)
-        prefix = self._argv_prefix(cwd, all_overrides, p)
+        prefix = self._argv_prefix(cwd, all_overrides, p, repository_context)
         conditions = tuple(expected_postconditions)
         argv = [*prefix, *args]
         override_evidence = tuple(ConfigOverrideEvidence(
@@ -569,7 +630,7 @@ class GitRuntime:
                 tuple(safe_argv), _sha(json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode()),
                 str(cwd) if cwd else None, spawn.started_at_utc, spawn.finished_at_utc,
                 spawn.process_identity, tuple(sorted(env)), tuple(sorted(env_evidence.items())),
-                repository_environment, override_evidence, effective, p.metadata_effects,
+                repository_environment, repository_context, override_evidence, effective, p.metadata_effects,
                 conditions, tuple(results), spawn.exit_code,
                 failure_kind or spawn.failure_kind,
                 spawn.error_type, _sha(spawn.stderr))
