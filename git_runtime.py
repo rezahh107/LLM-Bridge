@@ -478,16 +478,18 @@ class GitRuntime:
         paths = paths_data[:-1].split(b"\n")
         if not paths or any(not path or b"\r" in path for path in paths):
             raise GitRuntimeError("Attribute preflight requires non-empty paths without newline characters.")
+        attributes = ("filter", "working-tree-encoding", "ident", "crlf",
+                      "diff", "merge", "text", "eol", "export-subst")
         checked = self.execute(
-            ("check-attr", "-z", "--stdin", "filter", "working-tree-encoding",
-             "ident", "crlf", "diff", "merge", "text", "eol", "export-subst"),
+            ("check-attr", "-z", "--stdin", *attributes),
             cwd=cwd, profile="read-only",
-            input_data=b"\0".join(paths) + b"\0",
+            input_data=b" ".join(paths) + b" ",
             repository_environment=repository_environment,
         )
-        fields = checked.stdout.split(b"\0")
-        if fields[-1] != b"" or (len(fields) - 1) % 3:
-            raise GitRuntimeError("Git returned malformed attribute preflight output.")
+        fields = checked.stdout.split(b" ")
+        if (fields[-1] != b"" or (len(fields) - 1) % 3
+                or len(fields) - 1 != len(paths) * len(attributes) * 3):
+            raise GitRuntimeError("Git returned incomplete or malformed attribute preflight output.")
         allowed = {b"text", b"eol", b"export-subst"}
         accepted_values = {
             b"text": {b"set", b"unset", b"auto", b"unspecified"},
