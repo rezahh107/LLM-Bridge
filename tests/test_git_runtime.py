@@ -205,6 +205,18 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(any(x.key == "user.name" and x.value == "Runtime Fixture" and x.scope == "local"
                             for x in result.record.effective_configuration))
 
+    def test_path_hashing_rejects_absolute_and_traversal_paths(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        newline = bytes((10,))
+        backslash = bytes((92,))
+        paths = (b"../outside.txt" + newline, b"/tmp/outside.txt" + newline,
+                 b"C:/outside.txt" + newline, b"folder" + backslash + b"outside.txt" + newline)
+        for path in paths:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(GitRuntimeError, "normalized repository-relative"):
+                    runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo, input_data=path)
+
     def test_path_hashing_accepts_only_supported_text_attributes(self):
         runtime = self.runtime()
         self.addCleanup(runtime.close)
