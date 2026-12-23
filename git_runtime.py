@@ -483,10 +483,10 @@ class GitRuntime:
         checked = self.execute(
             ("check-attr", "-z", "--stdin", *attributes),
             cwd=cwd, profile="read-only",
-            input_data=b" ".join(paths) + b" ",
+            input_data=b"\0".join(paths) + b"\0",
             repository_environment=repository_environment,
         )
-        fields = checked.stdout.split(b" ")
+        fields = checked.stdout.split(b"\0")
         if (fields[-1] != b"" or (len(fields) - 1) % 3
                 or len(fields) - 1 != len(paths) * len(attributes) * 3):
             raise GitRuntimeError("Git returned incomplete or malformed attribute preflight output.")
