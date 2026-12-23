@@ -55,7 +55,7 @@ class FilesystemTests(unittest.TestCase):
                     source_parent.rename_directory_no_replace(staging, target_parent, "ready")
                 self.assertTrue(staging.identity.same_object(identity))
             self.assertTrue((self.path / "source-parent" / "staging" / "marker.txt").is_file())
-            self.assertFalse((outside.path_hint / "ready").exists())
+            self.assertFalse((Path(outside.path_hint) / "ready").exists())
 
     def test_directory_rename_no_replace_is_atomic_and_preserves_identity(self):
         with self.root.create_directory_exclusive("source-parent") as source_parent, \
