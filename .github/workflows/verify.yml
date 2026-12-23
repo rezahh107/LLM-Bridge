@@ -35,8 +35,8 @@ jobs:
           $records = @()
           $credentialFiles = @()
           foreach ($key in $keyOutput) {
-            $exactKey = '^' + [regex]::Escape([string]$key) + '$'
-            $values = @(& $git -C $root config --local --no-includes --get-all $exactKey)
+            Write-Output "Found checkout-generated include key: $key"
+            $values = @(& $git -C $root config --local --no-includes --get-all $key)
             if ($LASTEXITCODE -ne 0 -or $values.Count -eq 0) {
               throw 'Unable to read an includeIf value without following included configuration.'
             }
@@ -58,7 +58,7 @@ jobs:
                 $credentialFiles += $fullPath
               }
             }
-            $records += [pscustomobject]@{ Key = $exactKey }
+            $records += [pscustomobject]@{ Key = [string]$key }
           }
 
           foreach ($record in $records) {
