@@ -70,7 +70,7 @@ class GitRuntimeTests(unittest.TestCase):
                       PATH=os.environ.get("PATH", "") + os.pathsep + str(self.root / "untrusted-bin"))
         runtime = self.runtime(source)
         self.addCleanup(runtime.close)
-        env, _ = runtime._build_environment(PROFILES["read-only"], RepositoryEnvironment())
+        env, evidence = runtime._build_environment(PROFILES["read-only"], RepositoryEnvironment())
         self.assertEqual(Path(env["HOME"]), runtime._runtime_home)
         self.assertEqual(Path(env["XDG_CONFIG_HOME"]), runtime._runtime_xdg)
         self.assertEqual(Path(env["TMPDIR"]), runtime._runtime_tmp)

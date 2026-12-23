@@ -463,7 +463,7 @@ class GitRuntime:
         requested = tuple(requested)
         if profile.name.startswith("sync-"):
             return (*profile.base_overrides, *requested)
-        if any(pattern.search(item.key) for item in _FORBIDDEN_NON_SYNC_CONFIG for item in requested):
+        if any(pattern.search(item.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG for item in requested):
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         runtime_overrides = (
             ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
@@ -776,12 +776,14 @@ class GitRuntime:
         effective = _config_entries(audit.stdout)
         try:
             self._validate_effective_configuration(effective, p)
-        except GitRuntimeError:
+        except GitRuntimeError as error:
             audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
             record = make_record(audit, effective, audit_results, "config-policy")
             self.operation_records.append(record)
+            # The validator reports only rejected key names, never configured values.
+            # Preserve that safe diagnostic while attaching the complete OperationRecord.
             raise GitRuntimeError(
-                f"Effective configuration policy rejected operation (operation_id={record.operation_id}).",
+                f"{error} (operation_id={record.operation_id}).",
                 record=record)
 
         if args[0] == "hash-object" and "--stdin-paths" in args:

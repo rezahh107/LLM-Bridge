@@ -10,9 +10,11 @@ import tempfile
 import tomllib
 import zipfile
 
-from git_runtime import GitRepositoryContext, GitRuntime, GitRuntimeError
-
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from git_runtime import GitRepositoryContext, GitRuntime, GitRuntimeError
 CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
             ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
 
