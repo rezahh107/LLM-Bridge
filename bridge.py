@@ -20,7 +20,8 @@ import zipfile
 from uuid import uuid4
 
 from git_runtime import (
-    ConfigOverride, GitRepositoryContext, GitRuntime, GitRuntimeError, RepositoryEnvironment,
+    ConfigOverride, ExpectedPostcondition, GitRepositoryContext, GitRuntime,
+    GitRuntimeError, RepositoryEnvironment,
 )
 
 VERSION = "0.4.4"
@@ -199,12 +200,14 @@ def git_executable():
 
 
 def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False,
-        runtime=None, profile="read-only", repository_context=None, config_overrides=()):
+        runtime=None, profile="read-only", repository_context=None, config_overrides=(),
+        expected_postconditions=()):
     if runtime is not None:
         try:
             result = runtime.execute(
                 args, cwd=repo, profile=profile, input_data=input_data,
                 allowed_exit_codes=allowed, overrides=config_overrides,
+                expected_postconditions=expected_postconditions,
                 repository_environment=RepositoryEnvironment(object_directory=object_directory),
                 repository_context=repository_context,
             )
@@ -698,7 +701,8 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
         path_parts(path)
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
-        git(temp, "init", "--quiet", "--template=", runtime=runtime, profile="temporary-init")
+        git(temp, "init", "--quiet", "--template=", runtime=runtime, profile="temporary-init",
+            expected_postconditions=(ExpectedPostcondition("path_exists", str(temp / ".git"), True),))
         exclusions = ignored(temp, sorted(new | unsafe.keys()), work=work, runtime=runtime)
         for path, error in unsafe.items():
             if path not in exclusions:
