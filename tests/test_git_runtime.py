@@ -225,12 +225,16 @@ class GitRuntimeTests(unittest.TestCase):
     def test_temporary_init_profile_requires_empty_target_and_no_template(self):
         runtime = self.runtime()
         self.addCleanup(runtime.close)
+        template = self.root / "hostile-template"
+        (template / "hooks").mkdir(parents=True)
+        (template / "hooks" / "post-checkout").write_text("sentinel", encoding="utf-8")
         target = self.root / "temporary-repository"
         target.mkdir()
         result = runtime.execute(("init", "--quiet", "--template="), cwd=target,
                                  profile="temporary-init")
         self.assertEqual(result.record.profile_id, PROFILES["temporary-init"].policy_id)
         self.assertTrue((target / ".git" / "HEAD").is_file())
+        self.assertFalse((target / ".git" / "hooks" / "post-checkout").exists())
         occupied = self.root / "occupied"
         occupied.mkdir()
         (occupied / "keep.txt").write_text("preserve", encoding="utf-8")
@@ -294,6 +298,11 @@ class GitRuntimeTests(unittest.TestCase):
             ("merge.hostile.driver", "touch /tmp/bridge-merge-sentinel"),
             ("core.attributesFile", str(self.root / "hostile-attributes")),
             ("core.worktree", str(self.root / "other-worktree")),
+            ("core.hooksPath", str(self.root / "hostile-hooks")),
+            ("core.sshCommand", "ssh -F /tmp/hostile-ssh-config"),
+            ("credential.helper", "store"),
+            ("remote.hostile.vcs", "custom"),
+            ("protocol.ext.allow", "always"),
         )
         runtime = self.runtime()
         self.addCleanup(runtime.close)
