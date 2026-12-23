@@ -148,6 +148,19 @@ class FilesystemTests(unittest.TestCase):
         self.assertFalse((outside / "pinned.txt").exists())
         self.assertEqual((moved / "pinned.txt").read_bytes(), b"pinned")
 
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS alternate stream qualification only.")
+    def test_windows_rejects_named_alternate_data_streams(self):
+        path = self.path / "ads-target.txt"
+        path.write_bytes(b"default")
+        stream_path = str(path) + ":bridge-test"
+        try:
+            with open(stream_path, "wb") as stream:
+                stream.write(b"named-stream")
+        except OSError as error:
+            self.skipTest(f"NTFS alternate streams are unavailable: {error}")
+        with self.assertRaises(FilesystemIntegrityError):
+            self.root.open_file(path.name)
+
     @unittest.skipUnless(os.name == "nt", "Windows NTFS qualification only.")
     def test_windows_uses_ntfs_and_handle_relative_file_identity(self):
         self.assertEqual(self.root.filesystem_name, "NTFS")

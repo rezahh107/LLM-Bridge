@@ -291,6 +291,15 @@ def _win_api():
             ("FileName", wintypes.WCHAR * 1),
         ]
 
+    class _FileStreamInfo(ctypes.Structure):
+        _fields_ = [
+            ("NextEntryOffset", wintypes.DWORD),
+            ("StreamNameLength", wintypes.DWORD),
+            ("StreamSize", ctypes.c_longlong),
+            ("StreamAllocationSize", ctypes.c_longlong),
+            ("StreamName", wintypes.WCHAR * 1),
+        ]
+
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
@@ -353,6 +362,7 @@ def _win_api():
         "IoStatusBlock": _IoStatusBlock, "RenameInfo": _RenameInfo,
         "DispositionInfo": _DispositionInfo,
         "FileIdBothDirectoryInfo": _FileIdBothDirectoryInfo,
+        "FileStreamInfo": _FileStreamInfo,
         "wintypes": wintypes,
     }
 
@@ -419,8 +429,12 @@ def _win_identity(handle: int) -> FileIdentity:
     size = (int(info.size_high) << 32) | int(info.size_low)
     change = (int(info.write.high) << 32) | int(info.write.low)
     kind = "directory" if info.attributes & 0x10 else "file"
-    if kind == "file" and info.links != 1:
-        raise FilesystemIntegrityError("Hard-linked regular files are unsupported.")
+    if kind == "file":
+        if info.links != 1:
+            raise FilesystemIntegrityError("Hard-linked regular files are unsupported.")
+        streams = _win_stream_names(handle)
+        if not streams or any(name.casefold() != "::$data" for name in streams):
+            raise FilesystemIntegrityError("Named alternate data streams are unsupported.")
     return FileIdentity(
         platform="windows", volume_id=f"{int(file_id.volume_serial):016x}",
         file_id=bytes(file_id.file_id).hex(), generation=f"{generation:016x}",
@@ -482,6 +496,46 @@ def _win_root_handle(path: str) -> tuple[int, str]:
             f"Windows Candidate state requires local NTFS; detected {fs_name!r}."
         )
     return int(handle), root
+
+
+def _win_stream_names(handle: int) -> list[str]:
+    """Enumerate named data streams from the already-open file handle."""
+    api = _win_api()
+    kernel = api["kernel"]
+    wt = api["wintypes"]
+    layout = api["FileStreamInfo"]
+    buffer_size = 64 * 1024
+    buffer = ctypes.create_string_buffer(buffer_size)
+    ok = kernel.GetFileInformationByHandleEx(
+        wt.HANDLE(handle), 7, buffer, buffer_size  # FileStreamInfo
+    )
+    if not ok:
+        code = ctypes.get_last_error()
+        raise FilesystemCapabilityError(
+            f"Windows handle-based stream enumeration failed (WinError {code})."
+        )
+    names: list[str] = []
+    offset = 0
+    while True:
+        if offset + layout.StreamName.offset > buffer_size:
+            raise FilesystemIntegrityError("Malformed Windows stream information buffer.")
+        next_offset = ctypes.c_uint32.from_buffer(buffer, offset).value
+        name_length = ctypes.c_uint32.from_buffer(buffer, offset + 4).value
+        name_start = offset + layout.StreamName.offset
+        if name_length % 2 or name_start + name_length > buffer_size:
+            raise FilesystemIntegrityError("Malformed UTF-16 stream name.")
+        raw_name = ctypes.string_at(ctypes.addressof(buffer) + name_start, name_length)
+        try:
+            name = raw_name.decode("utf-16-le", errors="strict")
+        except UnicodeError as error:
+            raise FilesystemIntegrityError("Invalid UTF-16 stream name.") from error
+        names.append(name)
+        if next_offset == 0:
+            break
+        if next_offset < layout.StreamName.offset or offset + next_offset >= buffer_size:
+            raise FilesystemIntegrityError("Invalid NextEntryOffset in stream information.")
+        offset += next_offset
+    return names
 
 
 def _win_directory_names(handle: int) -> list[str]:
