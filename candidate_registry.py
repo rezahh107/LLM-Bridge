@@ -1,9 +1,8 @@
-"""Durable append-only Mission Candidate state registry.
+"""Durable append-only Mission and Patch Candidate state registries.
 
-The registry never deletes or rewrites a record.  It persists the pre-registration
-states separately from the durable REGISTERING boundary and makes cleanup
-prohibition monotonic.  Any incomplete, conflicting, or unprovable journal is
-preserved and reported as recovery-required.
+The two lifecycle namespaces share a handle-bound, hash-chained journal engine,
+but retain separate states, transition rules, ownership boundaries and recovery
+validation. Records are never rewritten or automatically removed.
 """
 from __future__ import annotations
 
@@ -910,7 +909,7 @@ class CandidateRegistry:
                 )
             first_name = "record-00000000000000000000.json"
             if first_name not in names:
-                raise RegistryRecoveryRequired("Registry has no durable initial REQUESTED record.")
+                raise RegistryRecoveryRequired("Registry has no durable initial Candidate state record.")
             with directory.open_file(first_name) as first_file:
                 first_bytes = first_file.read_all(MAX_RECORD_BYTES)
                 first_actual_identity = first_file.identity
@@ -959,7 +958,7 @@ class CandidateRegistry:
     @contextmanager
     def _writer_guard(self) -> Iterator[None]:
         self._ensure_open()
-        lock = self.directory.open_file("writer.lock")
+        lock = self.directory.open_file("writer.lock", read_write=True)
         acquired = False
         try:
             if not lock.identity.same_object(self.lock_identity):

@@ -373,7 +373,8 @@ def _win_last_error(operation: str) -> OSError:
 
 
 def _win_nt_create_relative(parent_handle: int, name: str, *,
-                            directory: bool, create: bool) -> int:
+                            directory: bool, create: bool,
+                            read_write: bool = False) -> int:
     api = _win_api()
     wt = api["wintypes"]
     name = validate_component(name)
@@ -391,6 +392,8 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
         desired |= 0x0001  # FILE_LIST_DIRECTORY (never GENERIC_WRITE on a directory)
     elif create:
         desired |= 0x40000000 | 0x00010000  # GENERIC_WRITE | DELETE (flush + rename by handle)
+    elif read_write:
+        desired |= 0xC0000000  # GENERIC_READ | GENERIC_WRITE (LockFileEx + readback)
     else:
         desired |= 0x0001  # FILE_READ_DATA
     # FILE_WRITE_THROUGH is essential for NTFS namespace durability. NTFS
@@ -913,13 +916,18 @@ class SafeDirectory:
         self.flush()
         return child
 
-    def open_file(self, name: str) -> SafeFile:
+    def open_file(self, name: str, *, read_write: bool = False) -> SafeFile:
         self.assert_identity()
         name = validate_component(name)
+        if type(read_write) is not bool:
+            raise TypeError("read_write must be a boolean.")
         if os.name == "nt":
-            handle = _win_nt_create_relative(self._handle, name, directory=False, create=False)
+            handle = _win_nt_create_relative(
+                self._handle, name, directory=False, create=False, read_write=read_write
+            )
         else:
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            flags = (os.O_RDWR if read_write else os.O_RDONLY)
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             flags |= getattr(os, "O_NONBLOCK", 0)
             try:
                 handle = os.open(name, flags, dir_fd=self._handle)
