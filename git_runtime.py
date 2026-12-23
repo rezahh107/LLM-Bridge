@@ -404,8 +404,11 @@ class GitRuntime:
             runtime_tmp=self._runtime_tmp, runtime_path=self._runtime_path)
 
     def _effective_overrides(self, profile, requested):
+        requested = tuple(requested)
         if profile.name.startswith("sync-"):
-            return (*profile.base_overrides, *tuple(requested))
+            return (*profile.base_overrides, *requested)
+        if any(pattern.search(item.key) for item in _FORBIDDEN_NON_SYNC_CONFIG for item in requested):
+            raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         runtime_overrides = (
             ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
             *_NON_SYNC_OVERRIDES,
@@ -418,7 +421,8 @@ class GitRuntime:
             return
         violations = [
             entry for entry in entries
-            if any(pattern.search(entry.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG)
+            if entry.scope != "command"
+            and any(pattern.search(entry.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG)
         ]
         if violations:
             keys = ", ".join(sorted({entry.key for entry in violations}))
