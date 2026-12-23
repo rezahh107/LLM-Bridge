@@ -570,12 +570,14 @@ class GitRuntime:
             raise GitRuntimeError("Only read-only git remote get-url is allowed by this profile.")
         if args[0] == "symbolic-ref" and tuple(args[1:]) != ("--short", "HEAD"):
             raise GitRuntimeError("Only symbolic-ref --short HEAD is allowed by this profile.")
-        if args[0] == "hash-object" and "-w" in args and profile.name != "object-write":
-            raise GitRuntimeError("Only the object-write profile can write Git objects.")
+        if args[0] == "hash-object":
+            if profile.name == "object-write":
+                if tuple(args) != ("hash-object", "-w", "--stdin-paths"):
+                    raise GitRuntimeError("object-write permits only hash-object -w --stdin-paths.")
+            elif tuple(args) != ("hash-object", "--stdin-paths"):
+                raise GitRuntimeError("read-only hash-object permits only hash-object --stdin-paths.")
         if profile.name == "temporary-init" and tuple(args) != ("init", "--quiet", "--template="):
             raise GitRuntimeError("temporary-init permits only git init --quiet --template=.")
-        if profile.name == "object-write" and tuple(args) != ("hash-object", "-w", "--stdin-paths"):
-            raise GitRuntimeError("object-write permits only hash-object -w --stdin-paths.")
         if args[0] == "merge" and "--ff-only" not in args:
             raise GitRuntimeError("The Sync merge profile requires --ff-only.")
 
