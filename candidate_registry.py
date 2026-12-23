@@ -513,6 +513,19 @@ def _validate_patch_transition(
         require_true("managed_ready_path_absent")
         if event != "OWNER_REMOVED_CONFIRMED":
             raise CandidateRegistryError("OWNER_REMOVED requires a verified receipt and absent managed path.")
+        ready_path = require_text("ready_path")
+        ready_parent = require_identity("ready_parent_directory_identity", "directory")
+        if not os.path.isabs(ready_path) or os.path.normpath(ready_path) != ready_path:
+            raise CandidateRegistryError("OWNER_REMOVED requires an absolute normalized Ready path.")
+        if verify_paths:
+            try:
+                with SafeDirectory.open(os.path.dirname(ready_path)) as parent:
+                    if not parent.identity.same_object(ready_parent):
+                        raise CandidateRegistryError("Ready parent identity changed before OWNER_REMOVED.")
+                    if os.path.basename(ready_path) in parent.list_names():
+                        raise CandidateRegistryError("Managed Ready path still exists; OWNER_REMOVED is not proven.")
+            except (FilesystemError, OSError) as error:
+                raise CandidateRegistryError("Managed Ready path absence cannot be verified safely.") from error
     elif target is PatchCandidateState.HANDOFF_UNKNOWN:
         require_text("reason")
     elif target is PatchCandidateState.QUARANTINED:
@@ -1342,7 +1355,13 @@ class CandidateRegistry:
                 and target is PatchCandidateState.OWNER_OWNED
                 and event == "ACTIVATION_RENAME_SUCCEEDED"
             )
-            if not rename_ownership_event:
+            allocation_completion_event = (
+                self.lifecycle == "patch"
+                and latest.state is PatchCandidateState.ALLOCATING
+                and target is PatchCandidateState.CLONING
+                and "candidate_directory_identity" in payload
+            )
+            if not (rename_ownership_event or allocation_completion_event):
                 self._verify_live_candidate_path(latest)
             if expected_sequence is not None and latest.sequence != expected_sequence:
                 raise RegistryConflict("Candidate registry sequence changed before transition.")
