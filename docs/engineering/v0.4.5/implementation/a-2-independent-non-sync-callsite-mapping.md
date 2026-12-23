@@ -6,9 +6,9 @@
 
 - Repository: `rezahh107/LLM-Bridge`
 - Branch: `feat/v0.4.5-hybrid-candidate-lifecycle`
-- Source snapshot HEAD: `3493e8bfe92ae678eb341fecc687aa1f2e5d41ac`
+- Source snapshot HEAD: `a9eee1bc1267b2112a903f9c7491b024f8896c00`
 - Baseline: `78cf41866b11bb9d18804b8e66c988fcbd6241a5`
-- Baseline comparison at that source snapshot: **72 ahead, 0 behind**.
+- Baseline comparison at that source snapshot: **84 ahead, 0 behind**.
 - The A-1/A-2 implementation and test changes are committed on the engineering branch. This mapping is a later documentation update and does not change the source snapshot described above.
 
 ## Integration model
