@@ -785,7 +785,7 @@ class Exchange(unittest.TestCase):
     def test_apply_runtime_rejects_planned_filter_before_repository_mutation(self):
         self.prepare()
         self.changes()
-        put(self.work, ".gitattributes", b"*.txt filter=blocked\\n")
+        put(self.work, ".gitattributes", b"*.txt filter=blocked\n")
         self.make()
         before = tree(self.repo)
         with bridge.GitRuntime() as runtime:
