@@ -403,6 +403,8 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertEqual(len(record.expected_postconditions), 1)
         self.assertFalse(record.postcondition_results[0].satisfied)
         self.assertIn(record, runtime.operation_records)
+        self.assertIsNone(record.root_process_reaped)
+        self.assertIsNone(record.pipe_drain_complete)
 
     def test_timeout_failure_is_attached_to_operation_record(self):
         runtime = self.runtime()
