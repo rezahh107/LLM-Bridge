@@ -542,7 +542,7 @@ def capture_handoff(repo, output, *, notify=None, describe=None):
         meta = snapshot(repo, captured, notify=notify, describe=describe)
         with new_archive(output, zipfile.ZIP_STORED) as archive:
             archive.write(captured, "snapshot.zip")
-            for name in ("bridge.py", "SPECIALIST.md"):
+            for name in ("bridge.py", "git_runtime.py", "SPECIALIST.md"):
                 archive.write(operational / name, name)
     return meta
 
