@@ -466,6 +466,51 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(caught.exception.record.operation_id)
 
 
+    def test_release_read_profile_requires_explicit_context_and_exact_read_forms(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        self.assertIn("release-read", PROFILES)
+        context = GitRepositoryContext(self.repo / ".git", self.repo)
+        head = oracle(self.repo, "rev-parse", "HEAD")
+        result = runtime.execute(
+            ("rev-parse", "--verify", "HEAD"), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        self.assertEqual(result.stdout.decode("ascii").strip(), head)
+        tree = runtime.execute(
+            ("ls-tree", "-z", head, "--", "tracked.txt"), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        fields, _ = tree.stdout.split(bytes((0,)), 1)[0].split(bytes((9,)), 1)
+        blob_oid = fields.split()[2].decode("ascii")
+        blob = runtime.execute(
+            ("cat-file", "blob", blob_oid), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        self.assertEqual(blob.stdout, (self.repo / "tracked.txt").read_bytes())
+        self.assertTrue(all(record.profile_id == "git-operation-release-read-v1"
+                            for record in runtime.operation_records))
+        self.assertTrue(all(record.repository_context is not None
+                            and record.repository_context.work_tree == self.repo
+                            for record in runtime.operation_records))
+        self.assertTrue(all(record.effective_configuration for record in runtime.operation_records))
+
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("rev-parse", "--show-toplevel"), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("cat-file", "--filters", "blob", blob_oid), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("cat-file", "blob", blob_oid[:8]), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("rev-parse", "--verify", "HEAD"), cwd=self.repo,
+                            profile="release-read")
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("update-ref", "refs/heads/unsafe", head), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+
     def test_git_235_is_rejected_by_contract_minimum(self):
         probe = type("Probe", (), {
             "returncode": 0,

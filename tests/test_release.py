@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -37,6 +38,8 @@ class ReleasePackage(unittest.TestCase):
         override.start()
         self.addCleanup(override.stop)
         self.output = self.directory / "dist"
+        self.runtime = release_package.GitRuntime()
+        self.addCleanup(self.runtime.close)
 
     def git(self, *args):
         return subprocess.check_output(
@@ -63,7 +66,7 @@ class ReleasePackage(unittest.TestCase):
         archive.with_name("SHA256SUMS.txt").write_bytes(f"{digest}  {archive.name}\n".encode())
 
     def build(self):
-        release_package.build("v0.9.17", self.commit, self.output)
+        release_package.build("v0.9.17", self.commit, self.output, runtime=self.runtime)
         return self.output / "LLM-Bridge-v0.9.17-Windows.zip"
 
     def verify(self, path, error=None):
@@ -76,6 +79,34 @@ class ReleasePackage(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
+
+    def test_current_v045_version_mirrors_are_converged(self):
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        bridge_source = (ROOT / "bridge.py").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        project_packages = [p for p in lock["package"]
+                            if p.get("name") == project["name"] and p.get("source") == {"virtual": "."}]
+        self.assertEqual(project["version"], "0.4.5")
+        self.assertEqual(len(project_packages), 1)
+        self.assertEqual(project_packages[0]["version"], "0.4.5")
+        self.assertIn('VERSION = "0.4.5"', bridge_source)
+        self.assertTrue(readme.startswith("# LLM Bridge v0.4.5" + chr(10)))
+
+    def test_release_package_uses_only_the_scoped_runtime_profile(self):
+        archive = self.build()
+        self.assertTrue(archive.is_file())
+        self.assertTrue(self.runtime.operation_records)
+        self.assertEqual(
+            {record.profile_id for record in self.runtime.operation_records},
+            {"git-operation-release-read-v1"},
+        )
+        self.assertTrue(all(record.repository_context is not None
+                            and record.repository_context.work_tree == self.repo
+                            for record in self.runtime.operation_records))
+        self.assertTrue(all(record.effective_configuration
+                            for record in self.runtime.operation_records))
+        self.assertGreaterEqual(len(self.runtime.operation_records), len(release_package.CONTENTS) + 2)
 
     def test_future_version_and_dirty_checkout_identity(self):
         self.set_version("0.9.18")

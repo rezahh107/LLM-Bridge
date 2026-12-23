@@ -202,6 +202,9 @@ PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "version-probe": OperationProfile(
         "version-probe", frozenset({"--version", "version"}), timeout_seconds=10,
         metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "release-read": OperationProfile(
+        "release-read", frozenset({"rev-parse", "ls-tree", "cat-file"}), timeout_seconds=30,
+        metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
 })
 _SENSITIVE = re.compile(
     r"(?:^|\.)(?:password|token|extraheader|privatekey|signingkey|sshcommand)$|^credential\.|^http\..*\.extraheader$",
@@ -575,6 +578,26 @@ class GitRuntime:
             raise GitRuntimeError("Only read-only git remote get-url is allowed by this profile.")
         if args[0] == "symbolic-ref" and tuple(args[1:]) != ("--short", "HEAD"):
             raise GitRuntimeError("Only symbolic-ref --short HEAD is allowed by this profile.")
+        if profile.name == "release-read":
+            valid = False
+            if args[0] == "rev-parse":
+                valid = tuple(args) == ("rev-parse", "--verify", "HEAD")
+            elif args[0] == "ls-tree":
+                valid = (len(args) >= 5 and args[1] == "-z"
+                         and bool(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args[2]))
+                         and args[3] == "--")
+                if valid:
+                    for path in args[4:]:
+                        parts = path.split("/")
+                        if (not path or path.startswith(("/", chr(92), "-")) or chr(92) in path
+                                or ":" in path or any(part in {"", ".", ".."} for part in parts)):
+                            valid = False
+                            break
+            elif args[0] == "cat-file":
+                valid = (len(args) == 3 and args[1] == "blob"
+                         and bool(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args[2])))
+            if not valid:
+                raise GitRuntimeError("release-read permits only exact HEAD, selected-tree and raw-blob reads.")
         if args[0] == "hash-object":
             if profile.name == "object-write":
                 if tuple(args) != ("hash-object", "-w", "--stdin-paths"):
@@ -676,7 +699,12 @@ class GitRuntime:
             except (OSError, ValueError) as error:
                 raise GitRuntimeError("Invalid Git-dir/Worktree context.") from error
         cwd = Path(cwd).resolve() if cwd is not None else None
-        if p.name == "temporary-init":
+        if p.name == "release-read":
+            if (cwd is None or repository_context is None
+                    or repository_environment != RepositoryEnvironment()
+                    or Path(repository_context.work_tree) != cwd):
+                raise GitRuntimeError("release-read requires an explicit matching Git-dir/work-tree context.")
+        elif p.name == "temporary-init":
             if cwd is None or not cwd.is_dir() or any(cwd.iterdir()):
                 raise GitRuntimeError("temporary-init requires an existing empty directory.")
             if repository_context is not None or repository_environment != RepositoryEnvironment():

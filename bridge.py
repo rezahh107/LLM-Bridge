@@ -24,7 +24,7 @@ from git_runtime import (
     GitRuntimeError, RepositoryEnvironment,
 )
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024
