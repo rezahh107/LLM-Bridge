@@ -426,6 +426,7 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(record.exit_code)
         self.assertEqual(len(record.stderr_sha256), 64)
         self.assertFalse(record.postcondition_results[0].satisfied)
+        self.assertIn(record, runtime.operation_records)
 
     def test_spawn_timeout_captures_root_process_identity_and_stderr(self):
         runtime = self.runtime()
