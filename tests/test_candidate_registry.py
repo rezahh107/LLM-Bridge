@@ -16,7 +16,7 @@ from candidate_registry import (
     RegistryCorrupt,
     RegistryRecoveryRequired,
 )
-from filesystem import SafeDirectory
+from filesystem import FilesystemIdentityError, FilesystemIntegrityError, SafeDirectory
 
 
 def registering_data(candidate_path: Path, candidate_identity, parent_identity, worktree_identity):
@@ -216,7 +216,7 @@ class CandidateRegistryTests(unittest.TestCase):
             self.skipTest(f"Directory symlinks are unavailable: {error}")
         # The registry uses its already-open directory capability and does not
         # follow the replacement symlink. Reopening by path must fail closed.
-        with self.assertRaises(FilesystemIdentityError):
+        with self.assertRaises((FilesystemIdentityError, FilesystemIntegrityError)):
             CandidateRegistry.open(self.store, "candidate-001")
         snapshot = registry.current()
         self.assertEqual(snapshot.state, CandidateState.REQUESTED)

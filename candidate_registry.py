@@ -302,8 +302,10 @@ class CandidateRegistry:
                     raise RegistryCorrupt("Initial REQUESTED record failed durable read-back.")
             return registry
         except BaseException:
-            # Do not delete a partial directory, lock, record, or temporary artifact.
-            if registry is None:
+            # Release only in-memory handles; never delete partial durable artifacts.
+            if registry is not None:
+                registry.close()
+            else:
                 directory.close()
                 store.close()
             raise
@@ -358,7 +360,9 @@ class CandidateRegistry:
             registry._read_records()
             return registry
         except BaseException:
-            if registry is None:
+            if registry is not None:
+                registry.close()
+            else:
                 directory.close()
                 store.close()
             raise
@@ -479,7 +483,7 @@ class CandidateRegistry:
             )
         except FilesystemConflict as error:
             raise RegistryConflict(f"Registry sequence {sequence} already exists.") from error
-        except FilesystemError as error:
+        except (FilesystemError, OSError) as error:
             raise RegistryRecoveryRequired(
                 "Registry publication failed; all partial artifacts are preserved."
             ) from error
