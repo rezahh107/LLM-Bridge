@@ -180,7 +180,9 @@ class GitRuntimeTests(unittest.TestCase):
         entries = [x for x in result.record.effective_configuration if x.key == "demo.runtime-scope"]
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].scope, "command")
-        self.assertEqual(result.record.command_scope_overrides[-1].source, override.source)
+        matching = [item for item in result.record.command_scope_overrides if item.key == override.key]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0].source, override.source)
 
     def test_runtime_invariants_override_caller_values(self):
         runtime = self.runtime()
@@ -279,6 +281,36 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue(object_path.is_file())
         self.assertFalse((self.repo / ".git" / "objects" / expected[:2] / expected[2:]).exists())
         self.assertEqual(result.record.repository_environment.object_directory, odb)
+        safecrlf = [entry for entry in result.record.effective_configuration
+                    if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+        self.assertEqual(len(safecrlf), 1)
+        self.assertEqual(safecrlf[0].value, "false")
+        self.assertEqual(safecrlf[0].source, "Bridge isolated ODB canonicalization policy")
+
+    def test_object_write_computes_eol_canonical_oid_only_in_temporary_odb(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        source = self.repo / "newline.txt"
+        source.write_bytes(b"line one\\nline two\\n")
+        (self.repo / ".gitattributes").write_text("newline.txt text eol=crlf\\n", encoding="utf-8")
+        odb = self.root / "eol-temporary-odb"
+        odb.mkdir()
+        expected = oracle(self.repo, "hash-object", str(source))
+        result = runtime.execute(
+            ("hash-object", "-w", "--stdin-paths"), cwd=self.repo,
+            profile="object-write", input_data=b"newline.txt\\n",
+            overrides=(ConfigOverride("core.safecrlf", "true", "untrusted caller"),),
+            repository_environment=RepositoryEnvironment(object_directory=odb),
+        )
+        actual = result.stdout.decode().strip()
+        self.assertEqual(actual, expected)
+        self.assertTrue((odb / actual[:2] / actual[2:]).is_file())
+        self.assertFalse((self.repo / ".git" / "objects" / actual[:2] / actual[2:]).exists())
+        safecrlf = [entry for entry in result.record.effective_configuration
+                    if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+        self.assertEqual(len(safecrlf), 1)
+        self.assertEqual(safecrlf[0].value, "false")
+        self.assertEqual(safecrlf[0].source, "Bridge isolated ODB canonicalization policy")
 
     def test_typed_git_dir_worktree_context_is_required_and_recorded(self):
         runtime = self.runtime()

@@ -162,6 +162,8 @@ class GitRepositoryContext:
 _FS = ConfigOverride("core.fsmonitor", "false", "Bridge runtime invariant")
 _EDITOR = ConfigOverride("core.editor", ":", "Bridge noninteractive policy")
 _SEQ_EDITOR = ConfigOverride("sequence.editor", ":", "Bridge noninteractive policy")
+_OBJECT_WRITE_SAFECRLF = ConfigOverride(
+    "core.safecrlf", "false", "Bridge isolated ODB canonicalization policy")
 _NON_SYNC_OVERRIDES = (
     ConfigOverride("core.attributesFile", os.devnull, "Bridge attributes isolation"),
     ConfigOverride("core.autocrlf", "false", "Bridge byte-preservation policy"),
@@ -465,9 +467,19 @@ class GitRuntime:
             return (*profile.base_overrides, *requested)
         if any(pattern.search(item.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG for item in requested):
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
+        non_sync_overrides = _NON_SYNC_OVERRIDES
+        if profile.name == "object-write":
+            # hash-object writes only to an isolated temporary ODB. For this
+            # prediction-only operation, safecrlf must not prevent Git from
+            # producing the would-be canonical blob OID for an accepted eol
+            # attribute. The repository/index/primary ODB are not modified.
+            non_sync_overrides = (
+                *tuple(item for item in _NON_SYNC_OVERRIDES if item.key.lower() != "core.safecrlf"),
+                _OBJECT_WRITE_SAFECRLF,
+            )
         runtime_overrides = (
             ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
-            *_NON_SYNC_OVERRIDES,
+            *non_sync_overrides,
         )
         # Runtime invariants are last so caller-provided values cannot weaken them.
         return (*tuple(requested), *profile.base_overrides, *runtime_overrides)

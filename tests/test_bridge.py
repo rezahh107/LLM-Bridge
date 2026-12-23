@@ -803,10 +803,13 @@ class Exchange(unittest.TestCase):
         self.prepare()
         put(self.work, "new.txt", b"content")
         self.make()
-        with self.assertRaisesRegex(bridge.ApplyFailed, "external Git content filter") as outcome:
+        with self.assertRaisesRegex(
+                bridge.Rejected,
+                "Forbidden repository Git configuration detected: filter.bridge-test.clean") as outcome:
             self.apply()
-        self.assertTrue(outcome.exception.restored)
+        self.assertIn("filter.bridge-test.required", str(outcome.exception))
         self.assertEqual(tree(self.repo), self.base)
+        self.assertFalse((self.repo / ".git" / "llm-bridge-recovery").exists())
 
     def test_archive_writer_reader_limits(self):
         data = {"فارسی/test": b"test"}
