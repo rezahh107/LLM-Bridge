@@ -752,6 +752,9 @@ class CandidateRegistry:
         store = SafeDirectory.open(store_path)
         try:
             directory = store.create_directory_exclusive(candidate_id)
+        except FilesystemConflict as error:
+            store.close()
+            raise RegistryConflict("Candidate ID already has a registry directory.") from error
         except BaseException:
             store.close()
             raise
@@ -813,6 +816,9 @@ class CandidateRegistry:
         store = SafeDirectory.open(store_path)
         try:
             directory = store.create_directory_exclusive(candidate_id)
+        except FilesystemConflict as error:
+            store.close()
+            raise RegistryConflict("Candidate ID already has a registry directory.") from error
         except BaseException:
             store.close()
             raise

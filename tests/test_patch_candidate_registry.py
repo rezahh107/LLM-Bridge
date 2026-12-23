@@ -12,6 +12,7 @@ from candidate_registry import (
     InvalidTransition,
     PatchCandidateState,
     RegistryCorrupt,
+    RegistryConflict,
     RegistryRecoveryRequired,
 )
 from filesystem import SafeDirectory
@@ -245,7 +246,7 @@ class PatchCandidateRegistryTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(all(item.lifecycle == "patch" for item in history))
-        with self.assertRaises(RegistryCorrupt):
+        with self.assertRaises(RegistryConflict):
             CandidateRegistry.create(self.store, self.candidate_id)
 
     def test_patch_registry_requires_exact_candidate_branch_and_no_upstream(self):

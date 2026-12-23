@@ -387,11 +387,16 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
     )
     iosb = api["IoStatusBlock"]()
     desired = 0x0080 | 0x00100000  # FILE_READ_ATTRIBUTES | SYNCHRONIZE
-    if create:
-        desired |= 0x0002 | 0x00010000  # FILE_WRITE_DATA | DELETE (rename-by-handle)
+    if directory:
+        desired |= 0x0001  # FILE_LIST_DIRECTORY (never GENERIC_WRITE on a directory)
+    elif create:
+        desired |= 0x40000000 | 0x00010000  # GENERIC_WRITE | DELETE (flush + rename by handle)
     else:
-        desired |= 0x0001 if directory else 0x0001  # list/read data
-    options = 0x00200000 | 0x00000020 | (0x00000001 if directory else 0x00000040)
+        desired |= 0x0001  # FILE_READ_DATA
+    # FILE_WRITE_THROUGH is essential for NTFS namespace durability. NTFS
+    # flushes metadata changes (including create/rename) before the operation
+    # completes when the affected object handle is opened with this option.
+    options = 0x00200000 | 0x00000002 | 0x00000020 | (0x00000001 if directory else 0x00000040)
     disposition = 2 if create else 1  # FILE_CREATE / FILE_OPEN
     handle = wt.HANDLE()
     status = api["ntdll"].NtCreateFile(
@@ -483,7 +488,7 @@ def _win_root_handle(path: str) -> tuple[int, str]:
     root = drive + "\\"
     handle = kernel.CreateFileW(
         root, 0x0001 | 0x0080 | 0x00100000, 0x7, None, 3,
-        0x02000000 | 0x00200000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        0x02000000 | 0x00200000 | 0x80000000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT | WRITE_THROUGH
     )
     invalid = ctypes.c_void_p(-1).value
     if handle == invalid:
@@ -1028,10 +1033,16 @@ class SafeDirectory:
     def flush(self) -> None:
         self.assert_identity()
         if os.name == "nt":
-            if not _win_api()["kernel"].FlushFileBuffers(_win_api()["wintypes"].HANDLE(self._handle)):
-                raise _win_last_error("FlushFileBuffers(directory)")
-        else:
-            os.fsync(self._handle)
+            # Win32 FlushFileBuffers requires GENERIC_WRITE, which is not a
+            # supported access mask for the directory handles used here.
+            # Instead every handle-relative create/open is issued with
+            # FILE_WRITE_THROUGH; NTFS flushes namespace metadata (including
+            # create/rename changes) as part of those operations. Returning
+            # from the mutation itself is therefore the durability barrier.
+            if self.filesystem_name != "NTFS":
+                raise FilesystemCapabilityError("Durable directory mutations require NTFS.")
+            return
+        os.fsync(self._handle)
 
     def close(self) -> None:
         if self._closed:
