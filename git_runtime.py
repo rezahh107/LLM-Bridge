@@ -472,7 +472,22 @@ class GitRuntime:
             keys = ", ".join(sorted({entry.key for entry in violations}))
             raise GitRuntimeError(f"Forbidden repository Git configuration detected: {keys}")
 
-    def _preflight_attributes(self, paths_data, *, cwd, repository_environment):
+    def preflight_attributes(self, paths, *, cwd, repository_context=None):
+        encoded = []
+        for path in paths:
+            value = path if isinstance(path, bytes) else str(path).encode("utf-8")
+            if not value or bytes((0,)) in value or bytes((10,)) in value or bytes((13,)) in value:
+                raise GitRuntimeError("Attribute preflight paths must be non-empty and newline-free.")
+            encoded.append(value)
+        if encoded:
+            self._preflight_attributes(
+                bytes((10,)).join(encoded) + bytes((10,)), cwd=cwd,
+                repository_environment=RepositoryEnvironment(),
+                repository_context=repository_context,
+            )
+
+    def _preflight_attributes(self, paths_data, *, cwd, repository_environment,
+                              repository_context=None):
         if not isinstance(paths_data, bytes) or not paths_data.endswith(b"\n") or b"\0" in paths_data:
             raise GitRuntimeError("hash-object --stdin-paths requires newline-delimited NUL-free paths.")
         paths = paths_data[:-1].split(b"\n")
@@ -485,6 +500,7 @@ class GitRuntime:
             cwd=cwd, profile="read-only",
             input_data=b"\0".join(paths) + b"\0",
             repository_environment=repository_environment,
+            repository_context=repository_context,
         )
         fields = checked.stdout.split(b"\0")
         if (fields[-1] != b"" or (len(fields) - 1) % 3
@@ -696,7 +712,8 @@ class GitRuntime:
                 record=record)
 
         if args[0] == "hash-object" and "--stdin-paths" in args:
-            self._preflight_attributes(input_data, cwd=cwd, repository_environment=repository_environment)
+            self._preflight_attributes(input_data, cwd=cwd, repository_environment=repository_environment,
+                                       repository_context=repository_context)
 
         spawn = self._spawn(argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
         results = []
