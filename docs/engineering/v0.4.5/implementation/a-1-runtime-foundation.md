@@ -36,7 +36,7 @@ This record describes the committed source implementation on `feat/v0.4.5-hybrid
 
 ### Attributes and driver preflight
 
-Path-based hashing performs a `check-attr` preflight before `hash-object`. The preflight accepts only the explicitly supported `text`, `eol`, and `export-subst` attributes and rejects active `filter`, `working-tree-encoding`, `ident`, legacy `crlf`, `diff`, and `merge` attributes.
+Path-based hashing is constrained to the exact read-only `hash-object --stdin-paths` form or the exact `object-write` form and performs a `check-attr` preflight before hashing. Preflight paths must be normalized repository-relative paths; absolute, drive-qualified, backslash, empty, dot, and parent-traversal components are rejected. The preflight accepts only the explicitly supported `text`, `eol`, and `export-subst` attributes and rejects active `filter`, `working-tree-encoding`, `ident`, legacy `crlf`, `diff`, and `merge` attributes.
 
 The Runtime exposes typed attribute preflight for planned worktrees. Apply builds a temporary attribute-only worktree from the planned `.gitattributes` files and checks the expected file set before creating the recovery slot or mutating repository files. Snapshot/Apply tracked-file status and byte verification also perform attribute checks.
 
@@ -71,8 +71,8 @@ Added/updated tests in `tests/test_git_runtime.py` cover:
 - Preservation of the existing Sync Fetch HOME/PATH/SSH selection.
 - Include non-loading and forbidden filter/driver/credential/SSH/remote-helper configuration.
 - Runtime-owned config override precedence and no-pager/hooks/attributes settings.
-- Accepted and rejected Git Attributes.
-- Temporary init empty-directory/template constraints.
+- Accepted and rejected Git Attributes, including absolute/traversal path rejection and non-preflighted hash-object forms.
+- Temporary init empty-directory/template constraints and exclusion of inherited `GIT_TEMPLATE_DIR`.
 - Explicit object-write ODB isolation.
 - Typed Git-dir/Worktree context.
 - Spawn failure, non-zero exit, timeout, process identity, postconditions, and retained OperationRecords.
