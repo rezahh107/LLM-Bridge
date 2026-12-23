@@ -467,7 +467,7 @@ class GitRuntime:
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         runtime_overrides = (
             ConfigOverride("core.hooksPath", str(self._runtime_hooks), "Bridge empty hooks directory"),
-            *non_sync_overrides,
+            *_NON_SYNC_OVERRIDES,
         )
         # Runtime invariants are last so caller-provided values cannot weaken them.
         return (*tuple(requested), *profile.base_overrides, *runtime_overrides)
