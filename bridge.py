@@ -521,14 +521,14 @@ def sync_repository(repo, *, notify=None):
     """Fetch the active branch's configured upstream and advance only safely."""
     repo = directory(repo)
     def sync_git(*args, **kwargs):
-        return sync_git( *args, profile="sync-legacy", **kwargs)
+        return git(repo, *args, profile="sync-legacy", **kwargs)
 
     require_ready(repo, notify)
     meta, index, paths = git_state(repo, clean=False, profile="sync-legacy-state")
     sync_hooks(repo)
     branch, head = meta["branch"], meta["head"]
     ref = "refs/heads/" + branch
-    upstream = sync_git( "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", ref).decode().rstrip("\r\n").split("\0")
+    upstream = sync_git("for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", ref).decode().rstrip("\r\n").split("\0")
     if (len(upstream) != 3 or not all(upstream) or upstream[0] == "."
             or upstream[0].startswith("-") or not upstream[1].startswith("refs/heads/")
             or not upstream[2].startswith("refs/remotes/")):
@@ -536,14 +536,14 @@ def sync_repository(repo, *, notify=None):
     remote, source, tracking = upstream
     # Explicit refspec: do not run configured wildcard fetches, prune or update local branches.
     try:
-        sync_git( "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+        sync_git("fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
             "--no-auto-maintenance", "--refmap=", "--", remote, source + ":" + tracking, noninteractive=True)
     except subprocess.TimeoutExpired as error:
         raise Rejected("Fetch timed out. Check network access and credentials before retrying.") from error
-    fetched = sync_git( "rev-parse", "--verify", tracking + "^{commit}").decode().strip()
+    fetched = sync_git("rev-parse", "--verify", tracking + "^{commit}").decode().strip()
     if git_state(repo, clean=False, profile="sync-legacy-state") != (meta, index, paths):
         raise Rejected("The checkout changed during Fetch. No update attempted.")
-    counts = sync_git( "rev-list", "--left-right", "--count", head + "..." + fetched).split()
+    counts = sync_git("rev-list", "--left-right", "--count", head + "..." + fetched).split()
     ahead, behind = map(int, counts)
     context = f"Branch {branch}\nHEAD {head}\nUpstream {remote}:{source}\nFetched upstream {fetched}\nAhead {ahead}; behind {behind}."
     if not behind:
@@ -554,7 +554,7 @@ def sync_repository(repo, *, notify=None):
     # Git's ordinary status omits ignored files; explicitly protect incoming paths too.
     try:
         incoming = []
-        for entry in nul(sync_git( "ls-tree", "-r", "-z", fetched)):
+        for entry in nul(sync_git("ls-tree", "-r", "-z", fetched)):
             fields, path = entry.split("\t", 1)
             if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]+", fields):
                 raise Rejected("Upstream contains an unsupported link or submodule.")
@@ -577,11 +577,11 @@ def sync_repository(repo, *, notify=None):
         return f"Fetched. Local update blocked: {error}\n{context}"
     # Merge the exact fetched commit, never pull/rebase/stash or overwrite ignored files.
     try:
-        sync_git( "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
+        sync_git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
         after, after_index, after_paths = git_state(repo, clean=True, profile="sync-legacy-state")
         verify_index_bytes(repo, after_index, profile="sync-legacy-index")
         if (after != dict(meta, head=fetched) or set(after_paths) != set(incoming)
-                or sync_git( "write-tree").strip() != sync_git( "rev-parse", fetched + "^{tree}").strip()):
+                or sync_git("write-tree").strip() != sync_git("rev-parse", fetched + "^{tree}").strip()):
             raise Rejected("Unexpected checkout identity after update.")
     except Exception as error:
         try:
