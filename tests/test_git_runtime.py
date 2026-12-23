@@ -384,13 +384,14 @@ class GitRuntimeTests(unittest.TestCase):
                             expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
         record = caught.exception.record
         self.assertIsNotNone(record)
-        self.assertEqual(record.failure_kind, "config-audit")
+        self.assertEqual(record.failure_kind, "spawn")
         self.assertEqual(record.spawn_error_type, "FileNotFoundError")
         self.assertIsNone(record.process_identity)
         self.assertIsNone(record.exit_code)
         self.assertEqual(len(record.stderr_sha256), 64)
         self.assertEqual(len(record.expected_postconditions), 1)
         self.assertFalse(record.postcondition_results[0].satisfied)
+        self.assertIn(record, runtime.operation_records)
 
     def test_timeout_failure_is_attached_to_operation_record(self):
         runtime = self.runtime()
