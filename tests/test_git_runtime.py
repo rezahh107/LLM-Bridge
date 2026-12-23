@@ -545,6 +545,30 @@ class GitRuntimeTests(unittest.TestCase):
             runtime.execute(("update-ref", "refs/heads/unsafe", head), cwd=self.repo,
                             profile="release-read", repository_context=context)
 
+    def test_linked_worktree_pointer_resolves_and_object_write_stays_in_temp_odb(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        work = self.root / "linked-worktree"
+        oracle(self.repo, "worktree", "add", "--quiet", "-b", "runtime-candidate", str(work), "HEAD")
+        context = GitRepositoryContext.from_worktree(work)
+        marker = work / ".git"
+        self.assertTrue(marker.is_file())
+        self.assertNotEqual(context.git_dir, marker)
+        self.assertEqual(context.work_tree, work)
+        resolved = oracle(work, "rev-parse", "--absolute-git-dir")
+        self.assertEqual(str(context.git_dir), str(Path(resolved).resolve()))
+        (work / "linked.txt").write_bytes(b"linked worktree object\n")
+        odb = self.root / "linked-odb"
+        odb.mkdir()
+        result = runtime.execute(
+            ("hash-object", "-w", "--stdin-paths"), cwd=work,
+            profile="object-write", input_data=b"linked.txt\n",
+            repository_environment=RepositoryEnvironment(object_directory=odb),
+        )
+        oid = result.stdout.decode("ascii").strip()
+        self.assertTrue((odb / oid[:2] / oid[2:]).is_file())
+        self.assertFalse((context.git_dir / "objects" / oid[:2] / oid[2:]).exists())
+
     def test_git_235_is_rejected_by_contract_minimum(self):
         probe = type("Probe", (), {
             "returncode": 0,

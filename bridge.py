@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from git_runtime import (
     ConfigOverride, ExpectedPostcondition, GitRepositoryContext, GitRuntime,
-    GitRuntimeError, RepositoryEnvironment,
+    GitRuntimeError, RepositoryEnvironment, resolve_git_directory,
 )
 
 VERSION = "0.4.5"
@@ -263,7 +263,7 @@ def ignored(repo, paths, *, work=None, runtime=None):
         context = None
         overrides = ()
         if work is not None:
-            context = GitRepositoryContext(repo / ".git", work)
+            context = GitRepositoryContext(resolve_git_directory(repo), work)
             overrides = (
                 ConfigOverride("core.excludesFile", os.devnull, "Bridge temporary ignore isolation"),
                 ConfigOverride("core.ignoreCase", "false", "Bridge temporary ignore semantics"),
@@ -276,7 +276,7 @@ def ignored(repo, paths, *, work=None, runtime=None):
     args = ["check-ignore", "--no-index", "-z", "--stdin"]
     if work is not None:
         args.insert(0, f"--work-tree={work}")
-        args.insert(0, f"--git-dir={repo / '.git'}")
+        args.insert(0, f"--git-dir={resolve_git_directory(repo)}")
         args[:0] = ["-c", f"core.excludesFile={os.devnull}", "-c", "core.ignoreCase=false"]
     return set(nul(git(repo, *args, input_data=payload, allowed=(0, 1))))
 
@@ -303,11 +303,14 @@ def git_state(repo, *, clean, runtime=None):
     def run(*args, **kwargs):
         return git(repo, *args, runtime=runtime, **kwargs)
 
-    directory(repo / ".git")
+    try:
+        git_dir = resolve_git_directory(repo)
+    except ValueError as error:
+        raise Rejected(f"Select a regular Git checkout or linked worktree: {error}") from error
     top = Path(os.fsdecode(run("rev-parse", "--show-toplevel").rstrip(b"\r\n")))
     if top != repo:
         raise Rejected("Select the Git repository root.")
-    if any((repo / ".git" / name).exists() for name in IN_PROGRESS):
+    if any((git_dir / name).exists() for name in IN_PROGRESS):
         raise Rejected("Finish the Git operation in progress first.")
     meta = identity(dict(version=3, repo=repo.name,
                          origin=run("remote", "get-url", "origin").decode().rstrip("\r\n"),
@@ -870,8 +873,11 @@ def report_notice(notify, message):
 
 
 def recovery_path(repo):
-    directory(repo / ".git")
-    return repo / ".git" / "llm-bridge-recovery"
+    try:
+        git_dir = resolve_git_directory(repo)
+    except ValueError as error:
+        raise Rejected(f"Cannot resolve the repository's per-worktree Git directory: {error}") from error
+    return git_dir / "llm-bridge-recovery"
 
 
 def retire_recovery(recovery, notify):
@@ -945,7 +951,7 @@ def preflight_expected_attributes(repo, expected, runtime):
         try:
             runtime.preflight_attributes(
                 expected.keys(), cwd=repo,
-                repository_context=GitRepositoryContext(repo / ".git", worktree),
+                repository_context=GitRepositoryContext(resolve_git_directory(repo), worktree),
             )
         except GitRuntimeError as error:
             raise Rejected(f"Planned Git Attributes are not supported: {error}") from error

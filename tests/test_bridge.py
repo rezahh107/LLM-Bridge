@@ -322,6 +322,27 @@ class Exchange(unittest.TestCase):
     def test_mission_generation_accepts_master_snapshot(self):
         self.assert_mission_generation_from_branch("master")
 
+    def test_git_state_and_recovery_paths_support_linked_worktrees(self):
+        work = self.directory / "linked-candidate"
+        self.git("worktree", "add", "-b", "bridge-candidate", str(work), self.head)
+        with bridge.GitRuntime() as runtime:
+            meta, index, paths = bridge.git_state(work, clean=True, runtime=runtime)
+            self.assertEqual(meta["head"], self.head)
+            self.assertEqual(meta["branch"], "bridge-candidate")
+            self.assertEqual(set(paths), set(self.base))
+            source_git_dir = bridge.resolve_git_directory(self.repo)
+            worktree_git_dir = bridge.resolve_git_directory(work)
+            self.assertNotEqual(source_git_dir, worktree_git_dir)
+            self.assertEqual(bridge.recovery_path(work), worktree_git_dir / "llm-bridge-recovery")
+            self.assertEqual(bridge.recovery_path(self.repo), source_git_dir / "llm-bridge-recovery")
+            self.assertNotEqual(bridge.recovery_path(work), bridge.recovery_path(self.repo))
+            marker = worktree_git_dir / "llm-bridge-recovery"
+            marker.mkdir()
+            with self.assertRaisesRegex(bridge.Rejected, "recovery"):
+                bridge.require_ready(work, None)
+            self.assertTrue(marker.is_dir())
+            marker.rmdir()
+
     def test_main_protection_and_self_apply(self):
         self.prepare()
         self.changes()

@@ -143,10 +143,47 @@ class RepositoryEnvironment:
         return out
 
 
+def resolve_git_directory(work_tree: str | Path) -> Path:
+    """Return the per-worktree Git directory, validating linked-worktree pointers."""
+    root = Path(work_tree).resolve()
+    marker = root / ".git"
+    try:
+        if marker.is_symlink():
+            raise ValueError("The .git marker must not be a symlink.")
+        if marker.is_dir():
+            return marker.resolve()
+        if not marker.is_file():
+            raise ValueError("The worktree has no regular .git directory or pointer file.")
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        if len(lines) != 1 or not lines[0].startswith("gitdir: "):
+            raise ValueError("The linked-worktree .git pointer is malformed.")
+        value = lines[0][8:]
+        if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("The linked-worktree .git pointer contains an invalid path.")
+        pointer = Path(value)
+        git_dir = (pointer if pointer.is_absolute() else root / pointer).resolve()
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise ValueError("The linked-worktree Git directory is missing or redirected.")
+        backlink = git_dir / "gitdir"
+        if backlink.is_symlink() or not backlink.is_file():
+            raise ValueError("The linked-worktree Git directory has no regular backlink.")
+        target = backlink.read_text(encoding="utf-8").strip()
+        if not target or Path(target).resolve() != marker.resolve():
+            raise ValueError("The linked-worktree Git pointer and backlink do not agree.")
+        return git_dir
+    except (OSError, UnicodeError) as error:
+        raise ValueError("The repository Git-directory identity could not be verified.") from error
+
+
 @dataclass(frozen=True)
 class GitRepositoryContext:
     git_dir: str | Path
     work_tree: str | Path
+
+    @classmethod
+    def from_worktree(cls, work_tree: str | Path):
+        root = Path(work_tree).resolve()
+        return cls(resolve_git_directory(root), root).validated()
 
     def validated(self):
         git_dir = Path(self.git_dir)
@@ -713,8 +750,12 @@ class GitRuntime:
             object_directory = repository_environment.object_directory
             if object_directory is None or repository_environment.index_file is not None:
                 raise GitRuntimeError("object-write requires only an explicit temporary object directory.")
-            if cwd is None or not (cwd / ".git").is_dir():
+            if cwd is None:
                 raise GitRuntimeError("object-write requires an existing repository working directory.")
+            try:
+                resolve_git_directory(cwd)
+            except ValueError as error:
+                raise GitRuntimeError("object-write requires a verified repository working directory.") from error
             raw_object_path = Path(object_directory)
             if not raw_object_path.is_absolute() or not raw_object_path.is_dir():
                 raise GitRuntimeError("The object-write directory must be an existing absolute directory.")
