@@ -11,7 +11,7 @@ This matrix records source implementation and test ownership for the A-1/A-2 wor
 | Repository-routing variable isolation | Explicit process environment; typed `RepositoryEnvironment` and `GitRepositoryContext`; rejects caller `-C`, `--git-dir`, `--work-tree` | Environment isolation and typed-context tests | NOT RUN |
 | Effective config audit / Include deny | `git config --no-includes --show-origin --show-scope --list`; `_FORBIDDEN_NON_SYNC_CONFIG` | Include target intentionally malformed; forbidden config tests | NOT RUN |
 | External filters / diff / merge / credential / SSH / remote helper restrictions | Config deny policy; Runtime-owned command overrides | Forbidden filter, driver, helper, credential, SSH and hooks config tests | NOT RUN |
-| Attribute policy | `preflight_attributes()`, `_preflight_attributes()`; accepted `text/eol/export-subst`; rejects active external/unsupported attributes | Accepted/rejected Attribute tests | NOT RUN |
+| Attribute policy | `preflight_attributes()`, `_preflight_attributes()`; accepted `text/eol/export-subst`; rejects active external/unsupported attributes and non-normalized/absolute/traversal paths | Accepted/rejected Attribute and path-normalization tests | NOT RUN |
 | Temporary init | `temporary-init` exact command and empty target; init postcondition | Empty target, template hook exclusion and invalid command tests | NOT RUN |
 | Isolated object write | `object-write` exact command and explicit empty separate ODB | Object write ODB isolation test | NOT RUN |
 | Process record | `OperationRecord`, `SpawnResult`, `GitRuntime.operation_records` | Spawn failure, non-zero, timeout, identity, postcondition and drain assertions | NOT RUN |
