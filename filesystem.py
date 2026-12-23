@@ -390,7 +390,9 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
     iosb = api["IoStatusBlock"]()
     desired = 0x0080 | 0x00100000  # FILE_READ_ATTRIBUTES | SYNCHRONIZE
     if directory:
-        desired |= 0x0001  # FILE_LIST_DIRECTORY (never GENERIC_WRITE on a directory)
+        # Directory handles used as RootDirectory for relative rename need
+        # TRAVERSE | READ_ATTRIBUTES; listing remains explicit.
+        desired |= 0x0001 | 0x0020  # FILE_LIST_DIRECTORY | FILE_TRAVERSE
         if delete:
             desired |= 0x00010000  # DELETE is valid for a directory rename handle
     elif create:
@@ -493,7 +495,7 @@ def _win_root_handle(path: str) -> tuple[int, str]:
         raise FilesystemCapabilityError("Only local drive-letter NTFS paths are supported on Windows.")
     root = drive + "\\"
     handle = kernel.CreateFileW(
-        root, 0x0001 | 0x0080 | 0x00100000, 0x7, None, 3,
+        root, 0x0001 | 0x0020 | 0x0080 | 0x00100000, 0x7, None, 3,
         0x02000000 | 0x00200000 | 0x80000000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT | WRITE_THROUGH
     )
     invalid = ctypes.c_void_p(-1).value
@@ -1008,7 +1010,9 @@ class SafeDirectory:
             buffer = ctypes.create_string_buffer(offset + len(name_data))
             info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
             info.ReplaceIfExists = 0
-            info.RootDirectory = wt.HANDLE(self._handle)
+            # This is a same-directory rename. NTFS requires RootDirectory=NULL
+            # for that form; the source handle already pins the existing parent.
+            info.RootDirectory = wt.HANDLE()
             info.FileNameLength = len(name_data)
             ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
             if not api["kernel"].SetFileInformationByHandle(
@@ -1098,7 +1102,11 @@ class SafeDirectory:
             buffer = ctypes.create_string_buffer(offset + len(name_data))
             info = ctypes.cast(buffer, ctypes.POINTER(layout)).contents
             info.ReplaceIfExists = 0
-            info.RootDirectory = wt.HANDLE(target_parent._handle)
+            # FileRenameInfo uses NULL for a same-parent rename; otherwise the
+            # pinned destination-parent handle resolves the relative target name.
+            info.RootDirectory = (
+                wt.HANDLE() if target_parent is self else wt.HANDLE(target_parent._handle)
+            )
             info.FileNameLength = len(name_data)
             ctypes.memmove(ctypes.addressof(buffer) + offset, name_data, len(name_data))
             if not api["kernel"].SetFileInformationByHandle(

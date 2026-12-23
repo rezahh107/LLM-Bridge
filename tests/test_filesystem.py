@@ -57,6 +57,23 @@ class FilesystemTests(unittest.TestCase):
             self.assertTrue((self.path / "source-parent" / "staging" / "marker.txt").is_file())
             self.assertFalse((Path(outside.path_hint) / "ready").exists())
 
+    def test_directory_rename_no_replace_with_same_parent(self):
+        with self.root.create_directory_exclusive("same-parent") as parent:
+            with parent.create_directory_exclusive("before") as created:
+                original_identity = created.identity
+                with created.create_file_exclusive("payload.bin") as payload:
+                    payload.write_all(b"preserve")
+                    payload.flush()
+            with parent.open_directory("before", for_rename=True) as source:
+                moved = parent.rename_directory_no_replace(source, parent, "after")
+                self.assertTrue(moved.same_object(original_identity))
+            with parent.open_directory("after") as renamed:
+                self.assertTrue(renamed.identity.same_object(original_identity))
+                with renamed.open_file("payload.bin") as payload:
+                    self.assertEqual(payload.read_all(), b"preserve")
+            self.assertNotIn("before", parent.list_names())
+            self.assertIn("after", parent.list_names())
+
     def test_directory_rename_no_replace_is_atomic_and_preserves_identity(self):
         with self.root.create_directory_exclusive("source-parent") as source_parent, \
              self.root.create_directory_exclusive("target-parent") as target_parent:
