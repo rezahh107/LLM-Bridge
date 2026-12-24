@@ -485,6 +485,10 @@ class FilesystemTests(unittest.TestCase):
                 "mklink /J failed; Junction qualification must not be skipped. "
                 f"returncode={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
             )
+        print(
+            "NTFS_JUNCTION_CREATE test_windows_junction_is_rejected_as_a_reparse_component "
+            f"returncode={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
         with self.assertRaises(FilesystemIntegrityError):
             self.root.open_directory("junction-link")
 
@@ -509,6 +513,10 @@ class FilesystemTests(unittest.TestCase):
                 "mklink /J failed; Junction race qualification must not be skipped. "
                 f"returncode={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
             )
+        print(
+            "NTFS_JUNCTION_CREATE test_windows_parent_junction_swap_keeps_mutation_on_pinned_directory "
+            f"returncode={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
         with self.assertRaises(FilesystemIdentityError):
             pinned.assert_path_binding()
 
