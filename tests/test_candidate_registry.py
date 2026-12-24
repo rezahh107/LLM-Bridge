@@ -94,6 +94,47 @@ def _attempt_registry_write_in_process(
             registry.close()
 
 
+def _attempt_review_required_during_git_lease(
+    store_path: str,
+    candidate_id: str,
+    expected_sequence: int,
+    lease_started_event,
+    release_event,
+    result_queue,
+):
+    registry = None
+    try:
+        if not lease_started_event.wait(timeout=20):
+            raise TimeoutError("Timed out waiting for Actor A to start the Git mutation lease.")
+        registry = CandidateRegistry.open(store_path, candidate_id)
+        try:
+            registry.transition(
+                CandidateState.REVIEW_REQUIRED,
+                event="REVIEW_REQUIRED_CONCURRENT_WITH_GIT",
+                expected_sequence=expected_sequence,
+                expected_state=CandidateState.REGISTERING,
+            )
+        except RegistryBusy:
+            result_queue.put(("actor-b", "blocked-by-git-lease"))
+        else:
+            result_queue.put(("actor-b", "unexpected-transition-during-git-lease"))
+            return
+        if not release_event.wait(timeout=20):
+            raise TimeoutError("Timed out waiting for Actor A to finish the Git mutation.")
+        snapshot = registry.transition(
+            CandidateState.REVIEW_REQUIRED,
+            event="REVIEW_REQUIRED_AFTER_GIT",
+            expected_sequence=expected_sequence,
+            expected_state=CandidateState.REGISTERING,
+        )
+        result_queue.put(("actor-b", "review-required", snapshot.sequence))
+    except BaseException as error:
+        result_queue.put(("actor-b", "error", f"{type(error).__name__}: {error}"))
+    finally:
+        if registry is not None:
+            registry.close()
+
+
 class CandidateRegistryTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -153,7 +194,8 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertFalse(snapshot.cleanup_prohibited)
         self.assertEqual(snapshot.sequence, 0)
         with self.assertRaises(InvalidTransition):
-            registry.assert_git_mutation_allowed()
+            with registry.assert_git_mutation_allowed():
+                self.fail("A REQUESTED Candidate must not yield a Git mutation lease.")
 
     def test_pre_registration_state_flow_and_failure_outcome(self):
         registry = self.create()
@@ -192,10 +234,14 @@ class CandidateRegistryTests(unittest.TestCase):
             expected_state=CandidateState.CREATING,
         )
         self.assertTrue(registering.cleanup_prohibited)
-        self.assertTrue(registry.assert_git_mutation_allowed().git_mutation_permitted)
+        with registry.assert_git_mutation_allowed() as lease:
+            self.assertTrue(lease.git_mutation_permitted)
+            self.assertEqual(lease.state, CandidateState.REGISTERING)
         registered = registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
         self.assertTrue(registered.cleanup_prohibited)
-        self.assertTrue(registry.assert_git_mutation_allowed().cleanup_prohibited)
+        with registry.assert_git_mutation_allowed() as lease:
+            self.assertTrue(lease.cleanup_prohibited)
+            self.assertEqual(lease.state, CandidateState.REGISTERED)
 
     def test_registering_missing_required_evidence_is_rejected_before_publication(self):
         registry = self.create()
@@ -246,7 +292,9 @@ class CandidateRegistryTests(unittest.TestCase):
             snapshot = reopened.recover()
             self.assertEqual(snapshot.state, CandidateState.REGISTERING)
             self.assertTrue(snapshot.cleanup_prohibited)
-            self.assertTrue(reopened.assert_git_mutation_allowed().git_mutation_permitted)
+            with reopened.assert_git_mutation_allowed() as lease:
+                self.assertTrue(lease.git_mutation_permitted)
+                self.assertEqual(lease.state, CandidateState.REGISTERING)
             self.assertEqual(len(reopened.history()), 3)
 
     def test_hash_chain_detects_external_record_edit_and_preserves_it(self):
@@ -364,7 +412,8 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertTrue(ready.cleanup_prohibited)
         self.assertFalse(ready.git_mutation_permitted)
         with self.assertRaises(InvalidTransition):
-            registry.assert_git_mutation_allowed()
+            with registry.assert_git_mutation_allowed():
+                self.fail("READY_FOR_OWNER_REVIEW must not yield a Git mutation lease.")
 
     def test_owner_owned_requires_the_explicit_open_candidate_event(self):
         registry = self.create()
@@ -487,6 +536,53 @@ class CandidateRegistryTests(unittest.TestCase):
             expected_sequence=0,
         )
         self.assertEqual(committed.sequence, 1)
+
+    def test_review_required_transition_cannot_cross_a_git_mutation_lease(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registering = registry.transition(
+            CandidateState.REGISTERING,
+            event="REGISTERING_INTENT_DURABLE",
+            data=self.registering(),
+            expected_sequence=1,
+            expected_state=CandidateState.CREATING,
+        )
+        self.assertEqual(registering.sequence, 2)
+
+        context = multiprocessing.get_context("spawn")
+        lease_started = context.Event()
+        release_lease = context.Event()
+        results = context.Queue()
+        actor_b = context.Process(
+            target=_attempt_review_required_during_git_lease,
+            args=(
+                str(self.store), "candidate-001", registering.sequence,
+                lease_started, release_lease, results,
+            ),
+        )
+        actor_b.start()
+        mutation_effect = []
+        try:
+            with registry.assert_git_mutation_allowed() as lease:
+                self.assertEqual(lease.state, CandidateState.REGISTERING)
+                lease_started.set()
+                blocked = results.get(timeout=20)
+                self.assertEqual(blocked, ("actor-b", "blocked-by-git-lease"))
+                mutation_effect.append(("git-effect-completed", lease.sequence))
+        finally:
+            release_lease.set()
+            actor_b.join(timeout=20)
+            if actor_b.is_alive():
+                actor_b.terminate()
+                actor_b.join(timeout=5)
+
+        committed = results.get(timeout=5) if actor_b.exitcode == 0 else None
+        results.close()
+        results.join_thread()
+        self.assertEqual(actor_b.exitcode, 0, "Actor B did not complete cleanly.")
+        self.assertEqual(mutation_effect, [("git-effect-completed", registering.sequence)])
+        self.assertEqual(committed, ("actor-b", "review-required", registering.sequence + 1))
+        self.assertEqual(registry.current().state, CandidateState.REVIEW_REQUIRED)
 
     def test_unknown_registry_artifact_is_not_deleted(self):
         registry = self.create()

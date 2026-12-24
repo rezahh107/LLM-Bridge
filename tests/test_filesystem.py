@@ -65,6 +65,29 @@ class FilesystemTests(unittest.TestCase):
         self.assertFalse(original.same_object(different_mft_entry))
         self.assertNotEqual(original.generation, different_mft_entry.generation)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mkdirat/openat race only.")
+    def test_create_directory_exclusive_detects_name_swap_after_first_handle_pin(self):
+        moved = self.path / "created-directory-original"
+        replacement = self.path / "created-directory"
+
+        def replace_after_pin(stage):
+            self.assertEqual(stage, "after_directory_pin")
+            os.rename(self.path / "created-directory", moved)
+            replacement.mkdir(mode=0o700)
+            (replacement / "owner-data.txt").write_bytes(b"replacement-must-be-preserved")
+
+        with self.assertRaisesRegex(FilesystemIdentityError, "no longer identifies"):
+            self.root.create_directory_exclusive("created-directory", fault_hook=replace_after_pin)
+
+        self.assertTrue(moved.is_dir())
+        self.assertTrue(replacement.is_dir())
+        self.assertEqual(
+            (replacement / "owner-data.txt").read_bytes(),
+            b"replacement-must-be-preserved",
+        )
+        with SafeDirectory.open(moved) as original:
+            self.assertEqual(original.identity.kind, "directory")
+
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
         self.assertTrue(self.root.identity.file_id)
@@ -143,6 +166,64 @@ class FilesystemTests(unittest.TestCase):
             self.assertNotIn("staging", source_parent.list_names())
             self.assertIn("occupied", target_parent.list_names())
             self.assertIn("ready", target_parent.list_names())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux renameat2 source-name race only.")
+    def test_file_rename_source_swap_after_identity_check_fails_closed(self):
+        with self.root.create_file_exclusive("staging.bin") as source:
+            source.write_all(b"pinned-original")
+            source.flush()
+            (self.path / "attacker.bin").write_bytes(b"replacement-entry")
+
+            def replace_source(stage):
+                self.assertEqual(stage, "after_source_entry_verified")
+                os.rename(self.path / "staging.bin", self.path / "pinned-original.bin")
+                os.rename(self.path / "attacker.bin", self.path / "staging.bin")
+
+            with self.assertRaisesRegex(FilesystemIdentityError, "does not identify the pinned source file"):
+                self.root.rename_no_replace(source, "published.bin", fault_hook=replace_source)
+            self.assertEqual(source.name, "staging.bin")
+
+        self.assertEqual((self.path / "pinned-original.bin").read_bytes(), b"pinned-original")
+        self.assertEqual((self.path / "published.bin").read_bytes(), b"replacement-entry")
+        self.assertFalse((self.path / "staging.bin").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux renameat2 source-name race only.")
+    def test_directory_rename_source_swap_after_identity_check_fails_closed(self):
+        with self.root.create_directory_exclusive("source-parent") as source_parent, \
+             self.root.create_directory_exclusive("target-parent") as target_parent:
+            with source_parent.create_directory_exclusive("staging") as original:
+                with original.create_file_exclusive("owner.txt") as marker:
+                    marker.write_all(b"pinned-directory")
+                    marker.flush()
+            with source_parent.create_directory_exclusive("attacker") as replacement:
+                with replacement.create_file_exclusive("owner.txt") as marker:
+                    marker.write_all(b"replacement-directory")
+                    marker.flush()
+            with source_parent.open_directory("staging", for_rename=True) as source:
+                def replace_source(stage):
+                    self.assertEqual(stage, "after_source_entry_verified")
+                    os.rename(
+                        self.path / "source-parent" / "staging",
+                        self.path / "source-parent" / "pinned-original",
+                    )
+                    os.rename(
+                        self.path / "source-parent" / "attacker",
+                        self.path / "source-parent" / "staging",
+                    )
+
+                with self.assertRaisesRegex(FilesystemIdentityError, "does not identify the pinned source directory"):
+                    source_parent.rename_directory_no_replace(
+                        source, target_parent, "published", fault_hook=replace_source
+                    )
+                self.assertEqual(source.name, "staging")
+                self.assertEqual(source.path_hint, os.path.join(source_parent.path_hint, "staging"))
+
+            with source_parent.open_directory("pinned-original") as original:
+                with original.open_file("owner.txt") as marker:
+                    self.assertEqual(marker.read_all(), b"pinned-directory")
+            with target_parent.open_directory("published") as published:
+                with published.open_file("owner.txt") as marker:
+                    self.assertEqual(marker.read_all(), b"replacement-directory")
 
     def test_atomic_no_replace_publication_and_readback(self):
         payload = b'{"sequence":0,"state":"REQUESTED"}'

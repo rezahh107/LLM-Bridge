@@ -837,14 +837,24 @@ class CandidateRegistry:
                 )
             return verified[-1]
 
-    def assert_git_mutation_allowed(self) -> CandidateSnapshot:
-        """Return only after durable REGISTERING with cleanup_prohibited=true is verified."""
-        snapshot = self.current()
-        if not snapshot.git_mutation_permitted:
-            raise InvalidTransition(
-                "Mission Git mutation is forbidden before durable REGISTERING."
-            )
-        return snapshot
+    @contextmanager
+    def assert_git_mutation_allowed(self) -> Iterator[CandidateSnapshot]:
+        """Hold the cross-process writer lease for the complete sensitive Git effect.
+
+        Callers must execute the entire Git mutation inside this context. Any
+        competing transition (including REGISTERING -> REVIEW_REQUIRED) gets
+        RegistryBusy until the effect completes and the context releases the lock.
+        """
+        self._ensure_open()
+        with self._writer_guard():
+            records = self._read_records()
+            snapshot = records[-1]
+            self._verify_live_candidate_path(snapshot)
+            if not snapshot.git_mutation_permitted:
+                raise InvalidTransition(
+                    "Mission Git mutation is forbidden before durable REGISTERING."
+                )
+            yield snapshot
 
     def recover(self) -> CandidateSnapshot:
         """Reconstruct the latest state without modifying or cleaning any artifact."""

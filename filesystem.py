@@ -1001,27 +1001,119 @@ class SafeDirectory:
             raise FilesystemCapabilityError("Cross-volume directory traversal is unsupported.")
         return child
 
-    def create_directory_exclusive(self, name: str) -> "SafeDirectory":
+    def create_directory_exclusive(
+        self,
+        name: str,
+        *,
+        fault_hook: Callable[[str], None] | None = None,
+    ) -> "SafeDirectory":
+        """Create and pin a new directory without trusting a second name lookup.
+
+        Linux mkdirat() does not return the created directory's file descriptor.
+        The first no-follow O_PATH lookup is pinned, the usable descriptor is
+        opened relative to that pin, and the name is revalidated before return.
+        The pre-first-pin syscall interval is documented in
+        docs/engineering/v0.4.5/audits/linux-filesystem-race-boundaries.md.
+        """
         self.assert_identity()
         name = validate_component(name)
+        if fault_hook is not None and not callable(fault_hook):
+            raise TypeError("fault_hook must be callable.")
+        child_hint = os.path.join(self.path_hint, name)
         if os.name == "nt":
             handle = _win_nt_create_relative(self._handle, name, directory=True, create=True)
-        else:
+            child = SafeDirectory._from_handle(handle, child_hint, parent_identity=self.identity)
+            if child.identity.volume_id != self.identity.volume_id:
+                child.close()
+                raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
+            self.flush()
+            return child
+
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=self._handle)
+        except FileExistsError as error:
+            raise FilesystemConflict(f"Create-only directory already exists: {name!r}.") from error
+
+        path_handle = None
+        operational_handle = None
+        child = None
+        try:
+            path_flag = getattr(os, "O_PATH", None)
+            if path_flag is None:
+                raise FilesystemCapabilityError(
+                    "Linux O_PATH is required to pin a newly created directory safely."
+                )
+            pin_flags = (
+                path_flag
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
             try:
-                os.mkdir(name, mode=0o700, dir_fd=self._handle)
-            except FileExistsError as error:
-                raise FilesystemConflict(f"Create-only directory already exists: {name!r}.") from error
-            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            flags |= getattr(os, "O_CLOEXEC", 0)
-            handle = os.open(name, flags, dir_fd=self._handle)
-        child = SafeDirectory._from_handle(
-            handle, os.path.join(self.path_hint, name), parent_identity=self.identity
-        )
-        if child.identity.volume_id != self.identity.volume_id:
-            child.close()
-            raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
-        self.flush()
-        return child
+                path_handle = os.open(name, pin_flags, dir_fd=self._handle)
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    raise FilesystemIdentityError(
+                        "The created directory name changed before its first handle pin; "
+                        "preserve the directory entries and review."
+                    ) from error
+                raise
+            pinned_identity = _linux_identity(path_handle)
+            if pinned_identity.kind != "directory":
+                raise FilesystemIdentityError("The newly created name did not resolve to a directory.")
+            if fault_hook is not None:
+                fault_hook("after_directory_pin")
+
+            directory_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                operational_handle = os.open(".", directory_flags, dir_fd=path_handle)
+            except OSError as error:
+                raise FilesystemIdentityError(
+                    "The pinned new directory could not be reopened through its handle."
+                ) from error
+            child = SafeDirectory._from_handle(
+                operational_handle, child_hint, parent_identity=self.identity
+            )
+            operational_handle = None
+            if not child.identity.same_object(pinned_identity):
+                raise FilesystemIdentityError(
+                    "The operational directory handle differs from the first pinned object."
+                )
+
+            try:
+                current_handle = os.open(name, pin_flags, dir_fd=self._handle)
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                    raise FilesystemIdentityError(
+                        "The created directory name was replaced after its first handle pin."
+                    ) from error
+                raise
+            try:
+                current_identity = _linux_identity(current_handle)
+            finally:
+                os.close(current_handle)
+            if not current_identity.same_object(pinned_identity):
+                raise FilesystemIdentityError(
+                    "The created directory name no longer identifies the first pinned object."
+                )
+            if child.identity.volume_id != self.identity.volume_id:
+                raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
+            self.flush()
+            result = child
+            child = None
+            return result
+        finally:
+            if child is not None:
+                child.close()
+            if operational_handle is not None:
+                os.close(operational_handle)
+            if path_handle is not None:
+                os.close(path_handle)
 
     def open_file(self, name: str, *, read_write: bool = False) -> SafeFile:
         self.assert_identity()
@@ -1066,15 +1158,30 @@ class SafeDirectory:
             raise FilesystemCapabilityError("Cross-volume file creation is unsupported.")
         return file
 
-    def rename_no_replace(self, source: SafeFile, target_name: str) -> FileIdentity:
-        """Atomically publish an already flushed file without replacing a destination."""
+    def rename_no_replace(
+        self,
+        source: SafeFile,
+        target_name: str,
+        *,
+        fault_hook: Callable[[str], None] | None = None,
+    ) -> FileIdentity:
+        """Publish a pinned file without replacing the destination.
+
+        Linux renameat2() consumes a source pathname, not a file descriptor.
+        The source name is revalidated immediately before the syscall and the
+        published target is compared with the pinned source handle afterward.
+        If the name is swapped in the remaining syscall gap, the operation
+        raises and preserves evidence; RENAME_NOREPLACE still protects an
+        existing destination. See the Linux race-boundary audit.
+        """
         self.assert_identity()
         target_name = validate_component(target_name)
+        if fault_hook is not None and not callable(fault_hook):
+            raise TypeError("fault_hook must be callable.")
         if not isinstance(source, SafeFile) or source.parent.identity.same_object(self.identity) is False:
             raise FilesystemIdentityError("Source file is not pinned in this directory.")
         source_identity = source.verify_identity()
         if os.name == "nt":
-            # File publication always stays in the already-pinned source parent.
             _win_rename_no_replace(
                 source._handle, None, target_name,
                 operation="No-replace file publication",
@@ -1088,13 +1195,14 @@ class SafeDirectory:
                 ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
             ]
             renameat2.restype = ctypes.c_int
-            # Verify the source name still denotes the pinned object immediately before rename.
             with self.open_file(source.name) as current:
                 if not current.identity.same_object(source_identity):
                     raise FilesystemIdentityError("Staging file path was replaced before publication.")
+            if fault_hook is not None:
+                fault_hook("after_source_entry_verified")
             rc = renameat2(
                 self._handle, os.fsencode(source.name), self._handle,
-                os.fsencode(target_name), 1,  # RENAME_NOREPLACE
+                os.fsencode(target_name), 1,
             )
             if rc != 0:
                 code = ctypes.get_errno()
@@ -1103,44 +1211,49 @@ class SafeDirectory:
                 if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
                     raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is unsupported.")
                 raise OSError(code, "renameat2(RENAME_NOREPLACE) failed.")
-        source.name = target_name
-        post_rename_identity = source._query_identity()
-        if not post_rename_identity.same_object(source_identity):
-            identity_fields = ("platform", "volume_id", "file_id", "generation", "kind")
-            changed_fields = [
-                field for field in identity_fields
-                if getattr(post_rename_identity, field) != getattr(source_identity, field)
-            ]
+
+        post_identity = source._query_identity()
+        if not post_identity.same_object(source_identity):
+            fields = ("platform", "volume_id", "file_id", "generation", "kind")
+            changed = [field for field in fields
+                       if getattr(post_identity, field) != getattr(source_identity, field)]
             raise FilesystemIdentityError(
                 "The open file handle changed identity fields after rename: "
-                + ", ".join(changed_fields)
-                + "."
+                + ", ".join(changed) + "."
             )
         self.flush()
         with self.open_file(target_name) as published:
             if not published.identity.same_object(source_identity):
-                raise FilesystemIdentityError("Published path does not identify the staged file handle.")
-            return published.identity
+                raise FilesystemIdentityError(
+                    "Published path does not identify the pinned source file; "
+                    "the source name may have changed during rename."
+                )
+            published_identity = published.identity
+        source.name = target_name
+        return published_identity
 
     def rename_directory_no_replace(
         self,
         source: "SafeDirectory",
         target_parent: "SafeDirectory",
         target_name: str,
+        *,
+        fault_hook: Callable[[str], None] | None = None,
     ) -> FileIdentity:
-        """Atomically rename a pinned child directory across pinned same-volume parents.
+        """Rename a pinned child directory without replacing a destination.
 
-        The source must have been opened through this parent. The native rename
-        never replaces an existing destination; both parent and child handles
-        remain authoritative if their display paths are swapped.
+        On Linux renameat2() is source-name based. The source name is checked
+        just before the syscall and the target is checked against the pinned
+        source handle afterward. A swap in the syscall gap is surfaced as an
+        identity failure; no automatic rollback or cleanup is attempted.
         """
         self.assert_identity()
         if not isinstance(target_parent, SafeDirectory):
             raise TypeError("A pinned target_parent SafeDirectory is required.")
+        if fault_hook is not None and not callable(fault_hook):
+            raise TypeError("fault_hook must be callable.")
         target_parent.assert_identity()
         same_parent = self.identity.same_object(target_parent.identity)
-        # The display paths are part of the handoff contract. Reject a parent
-        # swapped to a symlink or another directory before performing the rename.
         self.assert_path_binding()
         target_parent.assert_path_binding()
         if not isinstance(source, SafeDirectory) or source._closed:
@@ -1159,14 +1272,11 @@ class SafeDirectory:
                 raise FilesystemCapabilityError(
                     "Windows directory rename requires a handle opened with DELETE access."
                 )
-            # Confirm the source name still points to the already-pinned object.
             with self.open_directory(source.name, for_rename=True) as current:
                 if not current.identity.same_object(source_identity):
                     raise FilesystemIdentityError("Source directory entry was replaced before rename.")
             _win_rename_no_replace(
-                source._handle,
-                None if same_parent else target_parent._handle,
-                target_name,
+                source._handle, None if same_parent else target_parent._handle, target_name,
                 operation="Directory no-replace rename",
             )
         else:
@@ -1181,6 +1291,8 @@ class SafeDirectory:
             with self.open_directory(source.name) as current:
                 if not current.identity.same_object(source_identity):
                     raise FilesystemIdentityError("Source directory entry was replaced before rename.")
+            if fault_hook is not None:
+                fault_hook("after_source_entry_verified")
             rc = renameat2(
                 self._handle, os.fsencode(source.name),
                 target_parent._handle, os.fsencode(target_name), 1,
@@ -1192,24 +1304,25 @@ class SafeDirectory:
                 if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
                     raise FilesystemCapabilityError("renameat2(RENAME_NOREPLACE) is unsupported.")
                 raise OSError(code, "renameat2(directory RENAME_NOREPLACE) failed.")
-        source.name = target_name
-        source.path_hint = os.path.join(target_parent.path_hint, target_name)
-        source.parent_identity = target_parent.identity
+
         if not source.assert_identity().same_object(source_identity):
             raise FilesystemIdentityError("Renamed directory handle identity changed.")
         self.flush()
         if not same_parent:
             target_parent.flush()
-        # If either display path was redirected during the rename, preserve the
-        # moved object and fail closed rather than report a usable Ready path.
         self.assert_path_binding()
         target_parent.assert_path_binding()
         with target_parent.open_directory(target_name) as published:
             if not published.identity.same_object(source_identity):
                 raise FilesystemIdentityError(
-                    "Published path does not identify the staged directory handle."
+                    "Published path does not identify the pinned source directory; "
+                    "the source name may have changed during rename."
                 )
-            return published.identity
+            published_identity = published.identity
+        source.name = target_name
+        source.path_hint = os.path.join(target_parent.path_hint, target_name)
+        source.parent_identity = target_parent.identity
+        return published_identity
 
     def list_names(self) -> list[str]:
         before = self.assert_identity()
