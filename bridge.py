@@ -19,6 +19,11 @@ import traceback
 import zipfile
 from uuid import uuid4
 
+from git_runtime import (
+    ConfigOverride, ExpectedPostcondition, GitRepositoryContext, GitRuntime,
+    GitRuntimeError, RepositoryEnvironment, resolve_git_directory,
+)
+
 VERSION = "0.4.4"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 50_000
@@ -76,14 +81,25 @@ def diagnostic(error):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kind):
             kind = "Exception"
         fields = [kind]
+        if isinstance(error, GitRuntimeError):
+            if error.record is not None:
+                fields.extend((
+                    f"operation_id={error.record.operation_id}",
+                    f"failure_kind={error.failure_code or error.record.failure_kind or 'unknown'}",
+                ))
+            elif error.failure_code:
+                fields.append(f"failure_kind={error.failure_code}")
         if isinstance(error, OSError):
             for name in ("errno", "winerror"):
                 code = getattr(error, name, None)
                 if type(code) is int:
                     fields.append(f"{name}={code}")
+        runtime_file = str(Path(__file__).with_name("git_runtime.py"))
         frames = [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
                   for frame in traceback.extract_tb(error.__traceback__)
-                  if frame.filename in (str(Path(__file__)), str(Path(__file__).with_name("app.py")))]
+                  if frame.filename in (
+                      str(Path(__file__)), str(Path(__file__).with_name("app.py")), runtime_file
+                  )]
         if frames:
             fields.append("at " + " → ".join(frames[-4:]))
         details.append(" ".join(fields))
@@ -93,6 +109,8 @@ def diagnostic(error):
 
 def failure_detail(error):
     if isinstance(error, Rejected):
+        if isinstance(error.__cause__, GitRuntimeError):
+            return f"{error} {diagnostic(error.__cause__)}"
         return str(error)
     return diagnostic(error)
 
@@ -194,14 +212,63 @@ def git_executable():
     raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
 
 
-def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False):
+def _runtime_git_failure(command, error):
+    record = error.record
+    if record is not None and record.failure_kind == "config-policy":
+        # _validate_effective_configuration reports only rejected key names and
+        # source scopes, never configured values or raw stderr. Preserve this
+        # precise safe Owner diagnosis rather than replacing it with a generic
+        # content-filter message.
+        reason = str(error).split(" (operation_id=", 1)[0]
+    else:
+        reason = {
+            "detached-head": "Switch to a named mission branch in GitHub Desktop.",
+            "missing-origin": "The checkout needs an origin remote. Configure origin in GitHub Desktop.",
+            "content-filter": "A configured Git content filter failed. Ask the specialist to review the repository attributes.",
+            "line-ending-policy": "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes.",
+        }.get(error.failure_code)
+    if reason is None and "filter" in str(error).lower():
+        reason = "The repository uses a Git content filter that Bridge cannot safely apply."
+    if reason is None:
+        reason = f"Git {command} failed under the controlled Runtime. Check the selected checkout in GitHub Desktop."
+    record = error.record
+    if record is not None:
+        reason += (
+            f" (operation_id={record.operation_id}, "
+            f"failure_kind={error.failure_code or record.failure_kind or 'unknown'})."
+        )
+    return reason
+
+
+def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False,
+        runtime=None, profile="read-only", repository_context=None, config_overrides=(),
+        expected_postconditions=()):
+    if runtime is not None:
+        try:
+            result = runtime.execute(
+                args, cwd=repo, profile=profile, input_data=input_data,
+                allowed_exit_codes=allowed, overrides=config_overrides,
+                expected_postconditions=expected_postconditions,
+                repository_environment=RepositoryEnvironment(object_directory=object_directory),
+                repository_context=repository_context,
+            )
+        except GitRuntimeError as error:
+            raise Rejected(_runtime_git_failure(args[0], error)) from error
+        return result.stdout
+
+    if not str(profile).startswith("sync-"):
+        raise Rejected(
+            f"Non-Sync Git operation {args[0]!r} requires an explicitly injected GitRuntime."
+        )
+
+    # Legacy route is reserved for the explicitly deferred Sync trust boundary.
     # Git must use the selected checkout even when launched from another Git process.
-    overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    blocked_environment = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                  "GIT_NAMESPACE", "GIT_CONFIG", "GIT_PREFIX", "GIT_CONFIG_COUNT",
                  "GIT_CONFIG_PARAMETERS", "GIT_QUARANTINE_PATH", "GIT_GRAFT_FILE",
                  "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE"}
-    env = {key: value for key, value in os.environ.items() if key not in overrides}
+    env = {key: value for key, value in os.environ.items() if key not in blocked_environment}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     if noninteractive:
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
@@ -234,16 +301,26 @@ def nul(data):
     return data.decode("utf-8").split("\0")[:-1]
 
 
-def ignored(repo, paths, *, work=None):
+def ignored(repo, paths, *, work=None, runtime=None):
     if not paths:
         return set()
-    args = ["check-ignore", "--no-index", "-z", "--stdin"]
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return ignored(repo, paths, work=work, runtime=owned_runtime)
+    payload = "\0".join([*paths, ""]).encode()
+    context = None
+    overrides = ()
     if work is not None:
-        args.insert(0, f"--work-tree={work}")
-        args.insert(0, f"--git-dir={repo / '.git'}")
-        args[:0] = ["-c", f"core.excludesFile={os.devnull}", "-c", "core.ignoreCase=false"]
-    return set(nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode(),
-                       allowed=(0, 1))))
+        context = GitRepositoryContext(resolve_git_directory(repo), work)
+        overrides = (
+            ConfigOverride("core.excludesFile", os.devnull, "Bridge temporary ignore isolation"),
+            ConfigOverride("core.ignoreCase", "false", "Bridge temporary ignore semantics"),
+        )
+    return set(nul(git(
+        repo, "check-ignore", "--no-index", "-z", "--stdin",
+        input_data=payload, allowed=(0, 1), runtime=runtime,
+        repository_context=context, config_overrides=overrides,
+    )))
 
 
 def identity(document):
@@ -264,20 +341,26 @@ def identity(document):
     return {key: document[key] for key in keys}
 
 
-def git_state(repo, *, clean):
-    directory(repo / ".git")
-    top = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n")))
+def git_state(repo, *, clean, runtime=None, profile="read-only"):
+    def run(*args, **kwargs):
+        return git(repo, *args, runtime=runtime, profile=profile, **kwargs)
+
+    try:
+        git_dir = resolve_git_directory(repo)
+    except ValueError as error:
+        raise Rejected(f"Select a regular Git checkout or linked worktree: {error}") from error
+    top = Path(os.fsdecode(run("rev-parse", "--show-toplevel").rstrip(b"\r\n")))
     if top != repo:
         raise Rejected("Select the Git repository root.")
-    if any((repo / ".git" / name).exists() for name in IN_PROGRESS):
+    if any((git_dir / name).exists() for name in IN_PROGRESS):
         raise Rejected("Finish the Git operation in progress first.")
     meta = identity(dict(version=3, repo=repo.name,
-                         origin=git(repo, "remote", "get-url", "origin").decode().rstrip("\r\n"),
-                         head=git(repo, "rev-parse", "HEAD").decode().strip(),
-                         branch=git(repo, "symbolic-ref", "--short", "HEAD").decode().strip()))
-    if any(not entry.startswith("H ") for entry in nul(git(repo, "ls-files", "-v", "-z"))):
+                         origin=run("remote", "get-url", "origin").decode().rstrip("\r\n"),
+                         head=run("rev-parse", "HEAD").decode().strip(),
+                         branch=run("symbolic-ref", "--short", "HEAD").decode().strip()))
+    if any(not entry.startswith("H ") for entry in nul(run("ls-files", "-v", "-z"))):
         raise Rejected("Unsupported index flags. Use an ordinary full checkout.")
-    index = tuple(nul(git(repo, "ls-files", "--stage", "-z")))
+    index = tuple(nul(run("ls-files", "--stage", "-z")))
     for entry in index:
         if not re.fullmatch(r"(100644|100755) [0-9a-f]+ 0\t.+", entry, re.DOTALL):
             raise Rejected("The repository contains a link, submodule, or unresolved entry.")
@@ -286,7 +369,12 @@ def git_state(repo, *, clean):
     if clean:
         for path in paths:
             target(repo, path)
-        if git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        if runtime is not None:
+            try:
+                runtime.preflight_attributes(paths, cwd=repo)
+            except GitRuntimeError as error:
+                raise Rejected(_runtime_git_failure("attributes", error)) from error
+        if run("status", "--porcelain=v1", "-z", "--untracked-files=all",
                "--ignore-submodules=none"):
             raise Rejected("Repository has uncommitted changes. Preserve them in GitHub Desktop first.")
     return meta, index, paths
@@ -309,7 +397,10 @@ def read_tree(repo, paths):
     return files
 
 
-def verify_index_bytes(repo, index):
+def verify_index_bytes(repo, index, *, runtime=None, profile="read-only"):
+    def run(*args, **kwargs):
+        return git(repo, *args, runtime=runtime, profile=profile, **kwargs)
+
     # hash-object applies the same clean filters as Git, for CRLF checkouts and
     # tracked .gitattributes. Status alone can miss edits with the same stat data.
     paths = []
@@ -321,7 +412,7 @@ def verify_index_bytes(repo, index):
         paths.append(path)
         expected.append(fields.split()[1])
     if paths:
-        actual = git(repo, "hash-object", "--stdin-paths",
+        actual = run("hash-object", "--stdin-paths",
                      input_data="".join(f"{p}\n" for p in paths).encode()).decode().splitlines()
         if actual != expected:
             raise Rejected("Tracked files differ from the index. Preserve your changes first.")
@@ -406,18 +497,21 @@ def outside(path, root):
     return path
 
 
-def snapshot(repo, output, *, notify=None, describe=None):
+def snapshot(repo, output, *, notify=None, describe=None, runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return snapshot(repo, output, notify=notify, describe=describe, runtime=owned_runtime)
     repo = directory(repo)
     require_ready(repo, notify)
     output = outside(output, repo)
-    meta, index, paths = git_state(repo, clean=True)
+    meta, index, paths = git_state(repo, clean=True, runtime=runtime)
     if describe is not None:
         describe({key: meta[key] for key in ("repo", "branch", "head")})
-    verify_index_bytes(repo, index)
+    verify_index_bytes(repo, index, runtime=runtime)
     files = read_tree(repo, paths)
-    if git_state(repo, clean=True) != (meta, index, paths) or read_tree(repo, paths) != files:
+    if git_state(repo, clean=True, runtime=runtime) != (meta, index, paths) or read_tree(repo, paths) != files:
         raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
-    verify_index_bytes(repo, index)
+    verify_index_bytes(repo, index, runtime=runtime)
     require_ready(repo, notify)
     write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
     return meta
@@ -426,7 +520,8 @@ def snapshot(repo, output, *, notify=None, describe=None):
 def sync_hooks(repo):
     # Do not silently bypass Owner hook policy or execute checkout-mutating hooks.
     for name in ("reference-transaction", "post-merge", "post-index-change", "pre-auto-gc"):
-        hook = Path(os.fsdecode(git(repo, "rev-parse", "--git-path", "hooks/" + name).rstrip(b"\r\n")))
+        hook = Path(os.fsdecode(git(repo, "rev-parse", "--git-path", "hooks/" + name,
+                                   profile="sync-legacy-hooks").rstrip(b"\r\n")))
         if not hook.is_absolute():
             hook = repo / hook
         if hook.exists() and (os.name == "nt" or os.access(hook, os.X_OK)):
@@ -440,7 +535,8 @@ def sync_attributes(repo, paths, source=None):
     if source:
         args.append("--source=" + source)
     args.extend(("filter", "text", "eol", "crlf", "ident", "working-tree-encoding"))
-    values = nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode()))
+    values = nul(git(repo, *args, input_data="\0".join([*paths, ""]).encode(),
+                     profile="sync-legacy-attributes"))
     return {(path, attr): value for path, attr, value in zip(values[::3], values[1::3], values[2::3], strict=True)}
 
 
@@ -461,12 +557,15 @@ def sync_policy(repo, paths, incoming, fetched):
 def sync_repository(repo, *, notify=None):
     """Fetch the active branch's configured upstream and advance only safely."""
     repo = directory(repo)
+    def sync_git(*args, **kwargs):
+        return git(repo, *args, profile="sync-legacy", **kwargs)
+
     require_ready(repo, notify)
-    meta, index, paths = git_state(repo, clean=False)
+    meta, index, paths = git_state(repo, clean=False, profile="sync-legacy-state")
     sync_hooks(repo)
     branch, head = meta["branch"], meta["head"]
     ref = "refs/heads/" + branch
-    upstream = git(repo, "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", ref).decode().rstrip("\r\n").split("\0")
+    upstream = sync_git("for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", ref).decode().rstrip("\r\n").split("\0")
     if (len(upstream) != 3 or not all(upstream) or upstream[0] == "."
             or upstream[0].startswith("-") or not upstream[1].startswith("refs/heads/")
             or not upstream[2].startswith("refs/remotes/")):
@@ -474,14 +573,14 @@ def sync_repository(repo, *, notify=None):
     remote, source, tracking = upstream
     # Explicit refspec: do not run configured wildcard fetches, prune or update local branches.
     try:
-        git(repo, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
+        sync_git("fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
             "--no-auto-maintenance", "--refmap=", "--", remote, source + ":" + tracking, noninteractive=True)
     except subprocess.TimeoutExpired as error:
         raise Rejected("Fetch timed out. Check network access and credentials before retrying.") from error
-    fetched = git(repo, "rev-parse", "--verify", tracking + "^{commit}").decode().strip()
-    if git_state(repo, clean=False) != (meta, index, paths):
+    fetched = sync_git("rev-parse", "--verify", tracking + "^{commit}").decode().strip()
+    if git_state(repo, clean=False, profile="sync-legacy-state") != (meta, index, paths):
         raise Rejected("The checkout changed during Fetch. No update attempted.")
-    counts = git(repo, "rev-list", "--left-right", "--count", head + "..." + fetched).split()
+    counts = sync_git("rev-list", "--left-right", "--count", head + "..." + fetched).split()
     ahead, behind = map(int, counts)
     context = f"Branch {branch}\nHEAD {head}\nUpstream {remote}:{source}\nFetched upstream {fetched}\nAhead {ahead}; behind {behind}."
     if not behind:
@@ -492,38 +591,38 @@ def sync_repository(repo, *, notify=None):
     # Git's ordinary status omits ignored files; explicitly protect incoming paths too.
     try:
         incoming = []
-        for entry in nul(git(repo, "ls-tree", "-r", "-z", fetched)):
+        for entry in nul(sync_git("ls-tree", "-r", "-z", fetched)):
             fields, path = entry.split("\t", 1)
             if not re.fullmatch(r"100(?:644|755) blob [0-9a-f]+", fields):
                 raise Rejected("Upstream contains an unsupported link or submodule.")
             incoming.append(path)
         check_paths(incoming)
         sync_policy(repo, paths, incoming, fetched)
-        git_state(repo, clean=True)
-        verify_index_bytes(repo, index)
+        git_state(repo, clean=True, profile="sync-legacy-state")
+        verify_index_bytes(repo, index, profile="sync-legacy-index")
         for path in incoming:
             full = target(repo, path)
             if path not in paths and file_info(full) is not None:
                 raise Rejected("An incoming file would collide with a local file.")
         require_ready(repo, notify)
-        if git_state(repo, clean=True) != (meta, index, paths):
+        if git_state(repo, clean=True, profile="sync-legacy-state") != (meta, index, paths):
             raise Rejected("The checkout changed during Sync.")
-        verify_index_bytes(repo, index)
+        verify_index_bytes(repo, index, profile="sync-legacy-index")
         original = read_tree(repo, paths)
         sync_hooks(repo)
     except Rejected as error:
         return f"Fetched. Local update blocked: {error}\n{context}"
     # Merge the exact fetched commit, never pull/rebase/stash or overwrite ignored files.
     try:
-        git(repo, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
-        after, after_index, after_paths = git_state(repo, clean=True)
-        verify_index_bytes(repo, after_index)
+        sync_git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
+        after, after_index, after_paths = git_state(repo, clean=True, profile="sync-legacy-state")
+        verify_index_bytes(repo, after_index, profile="sync-legacy-index")
         if (after != dict(meta, head=fetched) or set(after_paths) != set(incoming)
-                or git(repo, "write-tree").strip() != git(repo, "rev-parse", fetched + "^{tree}").strip()):
+                or sync_git("write-tree").strip() != sync_git("rev-parse", fetched + "^{tree}").strip()):
             raise Rejected("Unexpected checkout identity after update.")
     except Exception as error:
         try:
-            unchanged = (git_state(repo, clean=True) == (meta, index, paths)
+            unchanged = (git_state(repo, clean=True, profile="sync-legacy-state") == (meta, index, paths)
                          and read_tree(repo, paths) == original)
         except Exception:
             unchanged = False
@@ -533,16 +632,19 @@ def sync_repository(repo, *, notify=None):
     return f"Synced by fast-forward.\n{context}\nNew HEAD {fetched}"
 
 
-def capture_handoff(repo, output, *, notify=None, describe=None):
+def capture_handoff(repo, output, *, notify=None, describe=None, runtime=None):
     """Bundle the unchanged Protocol 3 snapshot with the stable specialist tools."""
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return capture_handoff(repo, output, notify=notify, describe=describe, runtime=owned_runtime)
     output = outside(output, directory(repo))
     operational = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as stage:
         captured = Path(stage) / "snapshot.zip"
-        meta = snapshot(repo, captured, notify=notify, describe=describe)
+        meta = snapshot(repo, captured, notify=notify, describe=describe, runtime=runtime)
         with new_archive(output, zipfile.ZIP_STORED) as archive:
             archive.write(captured, "snapshot.zip")
-            for name in ("bridge.py", "SPECIALIST.md"):
+            for name in ("bridge.py", "git_runtime.py", "SPECIALIST.md"):
                 archive.write(operational / name, name)
     return meta
 
@@ -616,10 +718,14 @@ def new_junk(path, base_dirs):
             or parts[-1] in JUNK_FILES or parts[-1].endswith((".pyc", ".pyo")))
 
 
-def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=()):
+def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=(), runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return mission(snapshot_path, work, commit, output, delete=delete,
+                           include=include, skip=skip, runtime=owned_runtime)
     meta, base = load_snapshot(snapshot_path)
     if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Capture on a mission branch instead of main or master.")
+        raise Rejected("Switch to a mission branch in GitHub Desktop.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)
@@ -655,8 +761,9 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
         path_parts(path)
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
-        git(temp, "init", "--quiet", "--template=")
-        exclusions = ignored(temp, sorted(new | unsafe.keys()), work=work)
+        git(temp, "init", "--quiet", "--template=", runtime=runtime, profile="temporary-init",
+            expected_postconditions=(ExpectedPostcondition("path_exists", str(temp / ".git"), True),))
+        exclusions = ignored(temp, sorted(new | unsafe.keys()), work=work, runtime=runtime)
         for path, error in unsafe.items():
             if path not in exclusions:
                 raise error
@@ -676,7 +783,7 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
                 rule = original_rules / path
                 rule.parent.mkdir(parents=True, exist_ok=True)
                 rule.write_bytes(data)
-        transition = ignored(temp, candidates, work=original_rules)
+        transition = ignored(temp, candidates, work=original_rules, runtime=runtime)
         if transition:
             raise Rejected("The snapshot's ignore rules still exclude these additions. "
                            "Send the ignore-rule change in its own mission first: "
@@ -815,8 +922,11 @@ def report_notice(notify, message):
 
 
 def recovery_path(repo):
-    directory(repo / ".git")
-    return repo / ".git" / "llm-bridge-recovery"
+    try:
+        git_dir = resolve_git_directory(repo)
+    except ValueError as error:
+        raise Rejected(f"Cannot resolve the repository's per-worktree Git directory: {error}") from error
+    return git_dir / "llm-bridge-recovery"
 
 
 def retire_recovery(recovery, notify):
@@ -868,22 +978,42 @@ def require_ready(repo, notify):
     raise Rejected(f"Bridge recovery is pending in {repo.name}. {readiness.guidance()}")
 
 
-def git_attributes(repo, paths, name):
+def git_attributes(repo, paths, name, *, runtime=None):
     if not paths:
         return {}
     values = nul(git(repo, "check-attr", "-z", "--stdin", name,
-                     input_data="\0".join([*paths, ""]).encode()))
+                     input_data="\0".join([*paths, ""]).encode(), runtime=runtime))
     return dict(zip(values[::3], values[2::3], strict=True))
+
+
+def preflight_expected_attributes(repo, expected, runtime):
+    if runtime is None or not expected:
+        return
+    with tempfile.TemporaryDirectory() as temporary_worktree:
+        worktree = Path(temporary_worktree)
+        for path, data in expected.items():
+            if path.rsplit("/", 1)[-1] != ".gitattributes":
+                continue
+            target_path = worktree / Path(path)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(data)
+        try:
+            runtime.preflight_attributes(
+                expected.keys(), cwd=repo,
+                repository_context=GitRepositoryContext(resolve_git_directory(repo), worktree),
+            )
+        except GitRuntimeError as error:
+            raise Rejected(_runtime_git_failure("attributes", error)) from error
 
 
 def git_blob(data, algorithm):
     return hashlib.new(algorithm, f"blob {len(data)}\0".encode() + data).hexdigest()
 
 
-def verify_commit_effect(repo, index, expected, updated, before_filters):
+def verify_commit_effect(repo, index, expected, updated, before_filters, *, runtime=None):
     # Inspect the effective post-mission policy on the real checkout. Do not
     # run external content filters on a changed payload or a new assignment.
-    filters = git_attributes(repo, expected, "filter")
+    filters = git_attributes(repo, expected, "filter", runtime=runtime)
     previous = {entry.split("\t", 1)[1]: entry.split()[1] for entry in index}
     policy_changed = any(p.rsplit("/", 1)[-1] == ".gitattributes" for p in updated)
     to_check = []
@@ -900,8 +1030,8 @@ def verify_commit_effect(repo, index, expected, updated, before_filters):
     # of the Owner's object database and leave the real index untouched.
     with tempfile.TemporaryDirectory() as objects:
         actual = git(repo, "hash-object", "-w", "--stdin-paths", object_directory=objects,
-                     input_data="".join(f"{p}\n" for p in to_check).encode()).decode().splitlines()
-    algorithm = git(repo, "rev-parse", "--show-object-format").decode().strip()
+                     input_data="".join(f"{p}\n" for p in to_check).encode(), runtime=runtime, profile="object-write").decode().splitlines()
+    algorithm = git(repo, "rev-parse", "--show-object-format", runtime=runtime).decode().strip()
     normalized = []
     for path, oid in zip(to_check, actual, strict=True):
         data = expected[path]
@@ -918,25 +1048,29 @@ def verify_commit_effect(repo, index, expected, updated, before_filters):
     return normalized
 
 
-def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
+def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None):
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return apply(repo, mission_path, operational=operational, notify=notify,
+                         describe=describe, runtime=owned_runtime)
     repo = directory(repo)
     operational = Path(operational or Path(__file__).parent).resolve()
     if operational.is_relative_to(repo) or repo.is_relative_to(operational):
         raise Rejected("Use a separate Bridge folder outside the development checkout.")
     require_ready(repo, notify)
     manifest, payload = package(mission_path, "manifest.json")
-    meta, index, paths = git_state(repo, clean=True)
+    meta, index, paths = git_state(repo, clean=True, runtime=runtime)
     if describe is not None:
         describe({key: meta[key] for key in ("repo", "branch", "head")})
     if meta != identity(manifest):
         raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
     if meta["branch"].casefold() in {"main", "master"}:
         raise Rejected("Switch to a mission branch in GitHub Desktop.")
-    verify_index_bytes(repo, index)
+    verify_index_bytes(repo, index, runtime=runtime)
     base = read_tree(repo, paths)
     plan = plan_changes(manifest, payload, base)
     additions = [c.path for c in plan if c.old is None]
-    excluded = ignored(repo, additions)
+    excluded = ignored(repo, additions, runtime=runtime)
     if excluded:
         raise Rejected("The selected checkout's current ignore rules exclude: "
                        + ", ".join(sorted(excluded))
@@ -948,7 +1082,14 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
             raise Rejected(f"Target already exists or changed: {change.path!r}.")
         modes[change.path] = mode
 
-    before_filters = git_attributes(repo, paths, "filter")
+    expected = dict(base)
+    for change in plan:
+        if change.new is None:
+            expected.pop(change.path, None)
+        else:
+            expected[change.path] = change.new
+    preflight_expected_attributes(repo, expected, runtime)
+    before_filters = git_attributes(repo, paths, "filter", runtime=runtime)
     recovery = recovery_path(repo)
     try:
         recovery.mkdir()
@@ -967,11 +1108,11 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
         write_archive(recovery / "original.zip", "recovery.json",
                       dict(version=3, modes=modes, changes=manifest["changes"], **meta),
                       original, exchange=False)
-        if (git_state(repo, clean=True) != (meta, index, paths)
-                or read_tree(repo, paths) != base or ignored(repo, additions)):
+        if (git_state(repo, clean=True, runtime=runtime) != (meta, index, paths)
+                or read_tree(repo, paths) != base or ignored(repo, additions, runtime=runtime)):
             raise Rejected("Repository changed during validation.")
         for change in sorted(plan, key=lambda row: row.new is not None):
-            if git_state(repo, clean=False) != (meta, index, paths):
+            if git_state(repo, clean=False, runtime=runtime) != (meta, index, paths):
                 raise Rejected("Git state changed during application.")
             mode = modes[change.path]
             full = confirm_target(repo, change.path, change.old, mode)
@@ -992,18 +1133,13 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
                           before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
                           on_publish=record_publication)
 
-        expected = dict(base)
         for change in plan:
-            if change.new is None:
-                del expected[change.path]
-                if file_info(target(repo, change.path)) is not None:
-                    raise Rejected(f"Deletion verification failed: {change.path!r}.")
-            else:
-                expected[change.path] = change.new
-        normalized = verify_commit_effect(repo, index, expected, {c.path for c in plan}, before_filters)
-        if (git_state(repo, clean=False) != (meta, index, paths)
+            if change.new is None and file_info(target(repo, change.path)) is not None:
+                raise Rejected(f"Deletion verification failed: {change.path!r}.")
+        normalized = verify_commit_effect(repo, index, expected, {c.path for c in plan}, before_filters, runtime=runtime)
+        if (git_state(repo, clean=False, runtime=runtime) != (meta, index, paths)
                 or read_tree(repo, expected) != expected
-                or set(nul(git(repo, "ls-files", "--others", "--exclude-standard", "-z"))) != set(additions)):
+                or set(nul(git(repo, "ls-files", "--others", "--exclude-standard", "-z", runtime=runtime))) != set(additions)):
             raise Rejected("Final repository state differs from the mission.")
         if normalized:
             report_notice(notify, "Git will normalize line endings when committing: " + ", ".join(normalized))
@@ -1032,7 +1168,7 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None):
             except OSError as undo_error:
                 problems.append(failure_detail(undo_error))
         try:
-            if (git_state(repo, clean=True) != (meta, index, paths)
+            if (git_state(repo, clean=True, runtime=runtime) != (meta, index, paths)
                     or read_tree(repo, paths) != base
                     or any(file_info(target(repo, path)) is not None for path in additions)
                     or any(read_current(repo, path)[2] != mode for path, mode in modes.items())):
@@ -1076,12 +1212,19 @@ def main():
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
-        if command in {"handoff", "snapshot", "unpack"}:
-            meta = {"handoff": capture_handoff, "snapshot": snapshot, "unpack": unpack}[command](**options)
+        if command == "unpack":
+            meta = unpack(**options)
+            print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
+                             ensure_ascii=False))
+        elif command in {"handoff", "snapshot"}:
+            with GitRuntime() as runtime:
+                operation = capture_handoff if command == "handoff" else snapshot
+                meta = operation(**options, runtime=runtime)
             print(json.dumps({key: meta[key] for key in ("repo", "branch", "head")},
                              ensure_ascii=False))
         elif command == "mission":
-            changes, skipped = mission(**options)
+            with GitRuntime() as runtime:
+                changes, skipped = mission(**options, runtime=runtime)
             for change in changes:
                 print(change["op"], change["path"])
             for path in skipped:
@@ -1089,7 +1232,8 @@ def main():
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
         else:
             base_identity = {}
-            result = apply(**options, describe=base_identity.update)
+            with GitRuntime() as runtime:
+                result = apply(**options, describe=base_identity.update, runtime=runtime)
             print("APPLIED: " + result.summary())
             print(json.dumps(base_identity, ensure_ascii=False))
             for change in result.changes:
@@ -1100,7 +1244,7 @@ def main():
     except ApplyFailed as error:
         print(error, file=sys.stderr)
         return 5 if error.restored else 4
-    except (Rejected, OSError, UnicodeError, subprocess.SubprocessError) as error:
+    except (Rejected, GitRuntimeError, OSError, UnicodeError, subprocess.SubprocessError) as error:
         print(f"REJECTED: {failure_detail(error)}", file=sys.stderr)
         return 3
     return 0

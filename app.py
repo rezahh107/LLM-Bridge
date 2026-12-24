@@ -54,7 +54,7 @@ class App:
         self.copy_commit = ttk.Button(footer, text="Copy commit message",
                                       command=lambda: self.copy_text(self.commit_message), state="disabled")
         self.copy_commit.pack(side="left")
-        self.show("Select a repository on a dedicated mission branch. "
+        self.show("Select a repository on a dedicated mission branch (not main or master). "
                   "Commit or preserve existing changes in GitHub Desktop before capture or apply.")
         window.after(100, self.poll)
 
@@ -115,7 +115,9 @@ class App:
     def capture_result(repo, output):
         notices, identity = [], {}
         try:
-            bridge.capture_handoff(repo, output, notify=notices.append, describe=identity.update)
+            with bridge.GitRuntime() as runtime:
+                bridge.capture_handoff(repo, output, notify=notices.append,
+                                       describe=identity.update, runtime=runtime)
         except Exception as error:
             report = f"Capture rejected for {repo.name}. {capture_failure(error)}"
             folder = None
@@ -123,7 +125,7 @@ class App:
             report = (f"Specialist ZIP saved to {output}\n\n"
                       "Review the tracked contents before sharing. Send this ZIP and describe "
                       "the change you want, any decisions it must preserve, and how you will "
-                      "recognize success. The ZIP includes the snapshot, tool, and instructions.")
+                      "recognize success. The ZIP includes the snapshot, tool, Runtime, and instructions.")
             folder = output.parent
         context = operation_context("Capture", repo, output, identity)
         return with_notices(report + "\n\n" + context, notices), "", folder
@@ -133,7 +135,9 @@ class App:
         notices, identity = [], {}
         commit = ""
         try:
-            applied = bridge.apply(repo, path, notify=notices.append, describe=identity.update)
+            with bridge.GitRuntime() as runtime:
+                applied = bridge.apply(repo, path, notify=notices.append,
+                                       describe=identity.update, runtime=runtime)
         except bridge.ApplyFailed as error:
             result = str(error)
         except bridge.Rejected as error:

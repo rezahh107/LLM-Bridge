@@ -1,0 +1,610 @@
+"""A-1 tests use real disposable Git repositories and independent subprocess oracles."""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from git_runtime import (
+    ConfigOverride, EnvironmentPolicy, ExpectedPostcondition, GitRepositoryContext,
+    GitRuntime, GitRuntimeError, PROFILES, RepositoryEnvironment, build_environment,
+)
+
+GIT = shutil.which("git")
+
+
+def oracle(cwd, *args):
+    cmd = [GIT or "git"]
+    if cwd is not None:
+        cmd += ["-C", str(cwd)]
+    cmd += list(args)
+    return subprocess.run(cmd, cwd=cwd, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True).stdout.strip()
+
+
+class GitRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        if not GIT:
+            self.skipTest("Real Git is required.")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        oracle(None, "init", "--quiet", str(self.repo))
+        oracle(self.repo, "config", "user.name", "Runtime Fixture")
+        oracle(self.repo, "config", "user.email", "runtime@example.invalid")
+        (self.repo / "tracked.txt").write_bytes(b"fixture\n")
+        oracle(self.repo, "add", "tracked.txt")
+        oracle(self.repo, "commit", "--quiet", "-m", "fixture")
+
+    def runtime(self, env=None):
+        runtime = GitRuntime(executable=GIT, environment_source=env or dict(os.environ))
+        self.addCleanup(runtime.close)
+        return runtime
+
+    def test_allowlist_drops_unapproved_and_repository_routing_variables(self):
+        source = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root),
+                  "GIT_DIR": str(self.root / "evil.git"), "GIT_WORK_TREE": str(self.root / "evil"),
+                  "GIT_INDEX_FILE": str(self.root / "evil-index"), "AWS_SECRET_ACCESS_KEY": "secret",
+                  "SSH_AUTH_SOCK": "/tmp/agent.sock"}
+        env, provenance = build_environment(source, PROFILES["read-only"])
+        self.assertIn("PATH", env)
+        self.assertIn("HOME", env)
+        self.assertNotIn("GIT_DIR", env)
+        self.assertNotIn("GIT_WORK_TREE", env)
+        self.assertNotIn("GIT_INDEX_FILE", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertNotIn("SSH_AUTH_SOCK", env)
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertIn("PATH", provenance)
+
+    def test_runtime_uses_private_home_xdg_temp_and_executable_only_path(self):
+        source = dict(os.environ, HOME=str(self.root / "host-home"),
+                      USERPROFILE=str(self.root / "host-profile"),
+                      XDG_CONFIG_HOME=str(self.root / "host-xdg"),
+                      PATH=os.environ.get("PATH", "") + os.pathsep + str(self.root / "untrusted-bin"))
+        runtime = self.runtime(source)
+        self.addCleanup(runtime.close)
+        env, evidence = runtime._build_environment(PROFILES["read-only"], RepositoryEnvironment())
+        self.assertEqual(Path(env["HOME"]), runtime._runtime_home)
+        self.assertEqual(Path(env["XDG_CONFIG_HOME"]), runtime._runtime_xdg)
+        self.assertEqual(Path(env["TMPDIR"]), runtime._runtime_tmp)
+        self.assertNotIn(str(self.root / "host-home"), env["HOME"])
+        self.assertNotIn(str(self.root / "host-xdg"), env["XDG_CONFIG_HOME"])
+        self.assertEqual(evidence["HOME"], hashlib.sha256(env["HOME"].encode()).hexdigest())
+        self.assertEqual(evidence["PATH"], hashlib.sha256(env["PATH"].encode()).hexdigest())
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(Path(GIT).resolve().parent))
+        self.assertNotIn(str(self.root / "untrusted-bin"), env["PATH"])
+
+    def test_sync_fetch_environment_keeps_existing_home_path_and_ssh_selection(self):
+        source = dict(os.environ, HOME=str(self.root / "sync-home"),
+                      PATH=os.environ.get("PATH", ""), GIT_SSH_COMMAND="ssh -F /owner/config")
+        runtime = self.runtime(source)
+        self.addCleanup(runtime.close)
+        env, _ = runtime._build_environment(PROFILES["sync-fetch"], RepositoryEnvironment())
+        self.assertEqual(env["HOME"], source["HOME"])
+        self.assertEqual(env["PATH"], source["PATH"])
+        self.assertEqual(env["GIT_SSH_COMMAND"], source["GIT_SSH_COMMAND"])
+        self.assertNotIn("XDG_CONFIG_HOME", env)
+
+    def test_environment_policy_cannot_admit_routing_or_config_vars(self):
+        with self.assertRaises(ValueError):
+            EnvironmentPolicy(base_allowlist=("PATH", "GIT_DIR"))
+        with self.assertRaises(ValueError):
+            EnvironmentPolicy(ssh_allowlist=("GIT_CONFIG_PARAMETERS",))
+
+    def test_injected_repository_routing_cannot_redirect_real_git(self):
+        evil = self.root / "evil"
+        evil.mkdir()
+        oracle(None, "init", "--quiet", str(evil))
+        env = dict(os.environ, GIT_DIR=str(evil / ".git"), GIT_WORK_TREE=str(evil))
+        result = self.runtime(env).execute(("rev-parse", "--show-toplevel"), cwd=self.repo)
+        self.assertEqual(Path(result.stdout.decode().strip()), self.repo)
+        self.assertNotEqual(Path(result.stdout.decode().strip()), evil)
+
+    def test_index_and_object_routing_only_enter_when_explicit(self):
+        evil_objects = self.root / "evil-objects"
+        evil_objects.mkdir()
+        good_objects = self.root / "good-objects"
+        good_objects.mkdir()
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.root / "evil-index"),
+                   GIT_OBJECT_DIRECTORY=str(evil_objects),
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=str(evil_objects))
+        good_index = self.root / "good-index"
+        result = self.runtime(env).execute(
+            ("rev-parse", "--show-toplevel"), cwd=self.repo,
+            repository_environment=RepositoryEnvironment(good_index, good_objects))
+        self.assertEqual(Path(result.stdout.decode().strip()), self.repo)
+        self.assertEqual(result.record.repository_environment.index_file, good_index)
+        self.assertIn("GIT_INDEX_FILE", result.record.environment_keys)
+        self.assertIn("GIT_OBJECT_DIRECTORY", result.record.environment_keys)
+        self.assertNotIn("GIT_ALTERNATE_OBJECT_DIRECTORIES", result.record.environment_keys)
+
+    def test_git_config_parameters_count_and_indexed_injection_are_removed(self):
+        env = dict(os.environ, GIT_CONFIG_PARAMETERS="'user.name=Injected'", GIT_CONFIG_COUNT="2",
+                   GIT_CONFIG_KEY_0="user.name", GIT_CONFIG_VALUE_0="Injected",
+                   GIT_CONFIG_KEY_1="core.fsmonitor", GIT_CONFIG_VALUE_1="true")
+        result = self.runtime(env).execute(("config", "--get", "user.name"), cwd=self.repo,
+                                           allowed_exit_codes=(0, 1))
+        self.assertNotEqual(result.stdout.decode().strip(), "Injected")
+        for key in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                    "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"):
+            self.assertNotIn(key, result.record.environment_keys)
+
+    def test_global_and_system_config_are_isolated(self):
+        global_file = self.root / "global.gitconfig"
+        system_file = self.root / "system.gitconfig"
+        global_file.write_text("[user]\n name = Injected Global\n", encoding="utf-8")
+        system_file.write_text("[user]\n email = injected@invalid\n", encoding="utf-8")
+        env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_GLOBAL=str(global_file),
+                   GIT_CONFIG_SYSTEM=str(system_file), GIT_CONFIG_NOSYSTEM="0")
+        result = self.runtime(env).execute(("config", "--get", "user.name"), cwd=self.repo,
+                                           allowed_exit_codes=(0, 1))
+        self.assertNotEqual(result.stdout.decode().strip(), "Injected Global")
+        self.assertFalse(any(x.scope in {"global", "system"} for x in result.record.effective_configuration))
+
+    def test_invalid_and_forged_profiles_are_rejected(self):
+        with self.assertRaises(GitRuntimeError):
+            self.runtime().execute(("status",), cwd=self.repo, profile="unknown")
+        forged = type(PROFILES["read-only"])("read-only", frozenset({"status"}))
+        with self.assertRaises(GitRuntimeError):
+            self.runtime().execute(("status",), cwd=self.repo, profile=forged)
+        with self.assertRaises(GitRuntimeError):
+            self.runtime().execute(("merge", "--ff-only", "HEAD"), cwd=self.repo, profile="read-only")
+
+    def test_profiles_reject_mutating_variants_of_read_commands(self):
+        runtime = self.runtime()
+        for args in (
+            ("remote", "set-url", "origin", "https://example.invalid/repo.git"),
+            ("symbolic-ref", "HEAD", "refs/heads/redirected"),
+            ("hash-object", "-w", "--stdin"),
+            ("hash-object", "--stdin"),
+            ("rev-parse", "--config-env", "x"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(GitRuntimeError):
+                    runtime.execute(args, cwd=self.repo, profile="read-only")
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("merge", "HEAD"), cwd=self.repo, profile="sync-fast-forward")
+
+    def test_explicit_command_scope_override_is_effective_and_traceable(self):
+        override = ConfigOverride("demo.runtime-scope", "approved", "A-1 test authorization")
+        result = self.runtime().execute(("config", "--get", "demo.runtime-scope"), cwd=self.repo,
+                                        overrides=(override,))
+        self.assertEqual(result.stdout.decode().strip(), "approved")
+        entries = [x for x in result.record.effective_configuration if x.key == "demo.runtime-scope"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].scope, "command")
+        matching = [item for item in result.record.command_scope_overrides if item.key == override.key]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0].source, override.source)
+
+    def test_runtime_invariants_override_caller_values(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime.execute(("status",), cwd=self.repo,
+                                 overrides=(ConfigOverride("core.fsmonitor", "true", "untrusted caller"),
+                                            ConfigOverride("core.autocrlf", "true", "untrusted caller"),
+                                            ConfigOverride("core.untrackedCache", "true", "untrusted caller")))
+        values = {(entry.key.lower(), entry.scope): entry.value
+                  for entry in result.record.effective_configuration}
+        self.assertEqual(values[("core.fsmonitor", "command")], "false")
+        self.assertEqual(values[("core.autocrlf", "command")], "false")
+        self.assertEqual(values[("core.untrackedcache", "command")], "false")
+
+    def test_real_git_execution_and_effective_configuration_evidence(self):
+        result = self.runtime().execute(("status", "--porcelain=v1"), cwd=self.repo,
+            expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.record.exit_code, 0)
+        self.assertTrue(any(x.key == "core.fsmonitor" and x.value == "false" and x.scope == "command"
+                            for x in result.record.effective_configuration))
+        self.assertTrue(any(x.key == "user.name" and x.value == "Runtime Fixture" and x.scope == "local"
+                            for x in result.record.effective_configuration))
+
+    def test_path_hashing_rejects_absolute_and_traversal_paths(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        newline = bytes((10,))
+        backslash = bytes((92,))
+        paths = (b"../outside.txt" + newline, b"/tmp/outside.txt" + newline,
+                 b"C:/outside.txt" + newline, b"folder" + backslash + b"outside.txt" + newline)
+        for path in paths:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(GitRuntimeError, "normalized repository-relative"):
+                    runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo, input_data=path)
+
+    def test_path_hashing_accepts_only_supported_text_attributes(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        (self.repo / ".gitattributes").write_text("*.txt text eol=lf export-subst\n", encoding="utf-8")
+        result = runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo,
+                                 input_data=b"tracked.txt\n")
+        self.assertRegex(result.stdout.decode().strip(), r"^[0-9a-f]+$")
+
+    def test_path_hashing_rejects_external_and_unsupported_attributes(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        cases = ("filter=hostile", "working-tree-encoding=UTF-16", "ident",
+                 "diff=hostile", "merge=hostile", "crlf")
+        for attribute in cases:
+            with self.subTest(attribute=attribute):
+                (self.repo / ".gitattributes").write_text(f"*.txt {attribute}\n", encoding="utf-8")
+                with self.assertRaisesRegex(GitRuntimeError, "Unsupported Git Attributes"):
+                    runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo,
+                                    input_data=b"tracked.txt\n")
+
+    def test_temporary_init_profile_requires_empty_target_and_no_template(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        template = self.root / "hostile-template"
+        (template / "hooks").mkdir(parents=True)
+        (template / "hooks" / "post-checkout").write_text("sentinel", encoding="utf-8")
+        runtime.source["GIT_TEMPLATE_DIR"] = str(template)
+        target = self.root / "temporary-repository"
+        target.mkdir()
+        result = runtime.execute(("init", "--quiet", "--template="), cwd=target,
+                                 profile="temporary-init")
+        self.assertEqual(result.record.profile_id, PROFILES["temporary-init"].policy_id)
+        self.assertTrue((target / ".git" / "HEAD").is_file())
+        self.assertNotIn("GIT_TEMPLATE_DIR", result.record.environment_keys)
+        self.assertFalse((target / ".git" / "hooks" / "post-checkout").exists())
+        occupied = self.root / "occupied"
+        occupied.mkdir()
+        (occupied / "keep.txt").write_text("preserve", encoding="utf-8")
+        with self.assertRaisesRegex(GitRuntimeError, "empty directory"):
+            runtime.execute(("init", "--quiet", "--template="), cwd=occupied,
+                            profile="temporary-init")
+        self.assertEqual((occupied / "keep.txt").read_text(encoding="utf-8"), "preserve")
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("init", "--quiet"), cwd=self.root / "another",
+                            profile="temporary-init")
+
+    def test_object_write_profile_writes_only_to_explicit_empty_odb(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        source = self.repo / "new-object.txt"
+        source.write_bytes(b"new object payload\n")
+        odb = self.root / "temporary-odb"
+        odb.mkdir()
+        expected = oracle(self.repo, "hash-object", str(source))
+        result = runtime.execute(("hash-object", "-w", "--stdin-paths"), cwd=self.repo,
+                                 profile="object-write", input_data=b"new-object.txt\n",
+                                 repository_environment=RepositoryEnvironment(object_directory=odb))
+        self.assertEqual(result.stdout.decode().strip(), expected)
+        object_path = odb / expected[:2] / expected[2:]
+        self.assertTrue(object_path.is_file())
+        self.assertFalse((self.repo / ".git" / "objects" / expected[:2] / expected[2:]).exists())
+        self.assertEqual(result.record.repository_environment.object_directory, odb)
+        safecrlf = [entry for entry in result.record.effective_configuration
+                    if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+        self.assertEqual(len(safecrlf), 1)
+        self.assertEqual(safecrlf[0].value, "false")
+        source = [item.source for item in result.record.command_scope_overrides
+                  if item.key.lower() == "core.safecrlf"]
+        self.assertEqual(source, ["Bridge isolated object-write canonicalization"])
+
+    def test_object_write_computes_eol_canonical_oid_only_in_temporary_odb(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        source = self.repo / "newline.txt"
+        source.write_bytes(b"line one\nline two\n")
+        (self.repo / ".gitattributes").write_text("newline.txt text eol=crlf\n", encoding="utf-8")
+        odb = self.root / "eol-temporary-odb"
+        odb.mkdir()
+        expected = oracle(self.repo, "hash-object", str(source))
+        result = runtime.execute(
+            ("hash-object", "-w", "--stdin-paths"), cwd=self.repo,
+            profile="object-write", input_data=b"newline.txt\n",
+            repository_environment=RepositoryEnvironment(object_directory=odb),
+        )
+        actual = result.stdout.decode().strip()
+        self.assertEqual(actual, expected)
+        self.assertTrue((odb / actual[:2] / actual[2:]).is_file())
+        self.assertFalse((self.repo / ".git" / "objects" / actual[:2] / actual[2:]).exists())
+        safecrlf = [entry for entry in result.record.effective_configuration
+                    if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+        self.assertEqual([entry.value for entry in safecrlf], ["false"])
+        source = [item.source for item in result.record.command_scope_overrides
+                  if item.key.lower() == "core.safecrlf"]
+        self.assertEqual(source, ["Bridge isolated object-write canonicalization"])
+
+    def test_typed_git_dir_worktree_context_is_required_and_recorded(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        work = self.root / "separate-worktree"
+        work.mkdir()
+        (work / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+        context = GitRepositoryContext(self.repo / ".git", work)
+        result = runtime.execute(("check-ignore", "--no-index", "-z", "--stdin"),
+                                 cwd=self.repo, input_data=b"blocked.tmp\0",
+                                 allowed_exit_codes=(0, 1),
+                                 overrides=(ConfigOverride("core.excludesFile", os.devnull, "Bridge ignore isolation"),
+                                            ConfigOverride("core.ignoreCase", "false", "Bridge ignore semantics")),
+                                 repository_context=context)
+        self.assertEqual(result.stdout, b"blocked.tmp\0")
+        self.assertEqual(result.record.repository_context, context.validated())
+        with self.assertRaisesRegex(GitRuntimeError, "typed Runtime arguments"):
+            runtime.execute(("check-ignore", "--git-dir=" + str(self.repo / ".git"),
+                             "--work-tree=" + str(work), "--stdin"), cwd=self.repo)
+
+    def test_non_sync_config_audit_rejects_include_without_loading_it(self):
+        external = self.root / "included.gitconfig"
+        external.write_text("[broken\\n", encoding="utf-8")
+        oracle(self.repo, "config", "--add", "include.path", str(external))
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        with self.assertRaisesRegex(GitRuntimeError, "Forbidden repository Git configuration"):
+            runtime.execute(("status",), cwd=self.repo)
+
+    def test_non_sync_config_audit_rejects_external_filters_and_drivers(self):
+        cases = (
+            ("filter.hostile.clean", "touch /tmp/bridge-filter-sentinel"),
+            ("diff.hostile.textconv", "touch /tmp/bridge-diff-sentinel"),
+            ("merge.hostile.driver", "touch /tmp/bridge-merge-sentinel"),
+            ("core.attributesFile", str(self.root / "hostile-attributes")),
+            ("core.worktree", str(self.repo)),
+            ("core.hooksPath", str(self.root / "hostile-hooks")),
+            ("core.sshCommand", "ssh -F /tmp/hostile-ssh-config"),
+            ("credential.helper", "store"),
+            ("remote.hostile.vcs", "custom"),
+            ("protocol.ext.allow", "always"),
+        )
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        for key, value in cases:
+            with self.subTest(key=key):
+                oracle(self.repo, "config", key, value)
+                with self.assertRaisesRegex(GitRuntimeError, "Forbidden repository Git configuration"):
+                    runtime.execute(("status",), cwd=self.repo)
+                oracle(self.repo, "config", "--unset-all", key)
+
+    def test_non_sync_commands_force_safe_attributes_and_no_pager(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime.execute(("status", "--porcelain=v1"), cwd=self.repo)
+        entries = result.record.effective_configuration
+        self.assertTrue(any(x.key.lower() == "core.attributesfile" and x.value == os.devnull
+                            and x.scope == "command" for x in entries))
+        self.assertTrue(any(x.key.lower() == "core.hookspath" and x.value == str(runtime._runtime_hooks)
+                            and x.scope == "command" for x in entries))
+        self.assertEqual(result.record.arguments[1], "--no-pager")
+
+    def test_effective_config_redacts_embedded_url_credentials(self):
+        oracle(self.repo, "remote", "add", "origin", "https://user:secret@example.invalid/repo.git")
+        entries = self.runtime().inspect_effective_configuration(cwd=self.repo)
+        remote_url = [x for x in entries if x.key == "remote.origin.url"]
+        self.assertEqual(len(remote_url), 1)
+        self.assertTrue(remote_url[0].redacted)
+        self.assertNotIn("secret@", remote_url[0].value)
+        self.assertEqual(len(remote_url[0].value_sha256), 64)
+
+    def test_local_signature_verification_configuration_remains_effective(self):
+        oracle(self.repo, "config", "merge.verifySignatures", "true")
+        entries = self.runtime().inspect_effective_configuration(cwd=self.repo, profile="sync-fast-forward")
+        signature = [x for x in entries if x.key.lower() == "merge.verifysignatures"]
+        self.assertEqual(len(signature), 1)
+        self.assertEqual(signature[0].scope, "local")
+        self.assertEqual(signature[0].value, "true")
+
+    def test_ssh_environment_is_admitted_only_for_network_profile_and_recorded(self):
+        env = dict(os.environ, SSH_AUTH_SOCK="/tmp/agent.sock",
+                   GIT_SSH_COMMAND="ssh -F /trusted/config")
+        read, _ = build_environment(env, PROFILES["read-only"])
+        network, _ = build_environment(env, PROFILES["sync-fetch"])
+        self.assertNotIn("SSH_AUTH_SOCK", read)
+        self.assertNotIn("GIT_SSH_COMMAND", read)
+        self.assertEqual(network["GIT_SSH_COMMAND"], "ssh -F /trusted/config")
+        record = self.runtime(env).execute(("rev-parse", "HEAD"), cwd=self.repo,
+                                           profile="sync-fetch").record
+        self.assertIn("GIT_SSH_COMMAND", record.environment_keys)
+        self.assertIn("GIT_SSH_COMMAND", dict(record.environment_value_digests))
+
+    def test_process_identity_and_operation_record_consistency(self):
+        result = self.runtime().execute(("rev-parse", "HEAD"), cwd=self.repo)
+        r = result.record
+        self.assertTrue(r.operation_id)
+        self.assertEqual(r.profile_id, PROFILES["read-only"].policy_id)
+        self.assertTrue(r.environment_policy_id.startswith("env-v1-"))
+        self.assertGreater(r.process_identity.pid, 0)
+        self.assertEqual(r.process_identity.started_at_utc, r.started_at_utc)
+        self.assertTrue(r.process_identity.native_identity_source)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(r.process_identity.native_creation_identity)
+            self.assertEqual(r.process_identity.native_identity_source, "linux-proc-starttime-ticks")
+        self.assertEqual(r.arguments[-2:], ("rev-parse", "HEAD"))
+        self.assertEqual(len(r.argument_sha256), 64)
+        self.assertRegex(r.git_version, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(result.stdout.decode().strip(), oracle(self.repo, "rev-parse", "HEAD"))
+
+    def test_expected_postconditions_are_represented_and_evaluated(self):
+        target = self.root / "expected.txt"
+        target.write_bytes(b"expected\n")
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        conditions = (ExpectedPostcondition("exit_code", "process", 0),
+                      ExpectedPostcondition("path_exists", str(target), True),
+                      ExpectedPostcondition("file_sha256", str(target), digest))
+        result = self.runtime().execute(("rev-parse", "--show-toplevel"), cwd=self.repo,
+                                        expected_postconditions=conditions)
+        self.assertEqual(result.record.expected_postconditions, conditions)
+        self.assertEqual(len(result.record.postcondition_results), 3)
+        self.assertTrue(all(x.satisfied for x in result.record.postcondition_results))
+
+    def test_spawn_failure_retains_complete_operation_record(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        runtime.executable = str(self.root / "missing-git-executable")
+        with self.assertRaises(GitRuntimeError) as caught:
+            runtime.execute(("status",), cwd=self.repo,
+                            expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
+        record = caught.exception.record
+        self.assertIsNotNone(record)
+        self.assertEqual(record.failure_kind, "spawn")
+        self.assertEqual(record.spawn_error_type, "FileNotFoundError")
+        self.assertIsNone(record.process_identity)
+        self.assertIsNone(record.exit_code)
+        self.assertEqual(len(record.stderr_sha256), 64)
+        self.assertEqual(len(record.expected_postconditions), 1)
+        self.assertFalse(record.postcondition_results[0].satisfied)
+        self.assertIn(record, runtime.operation_records)
+        self.assertIsNone(record.root_process_reaped)
+        self.assertIsNone(record.pipe_drain_complete)
+
+    def test_timeout_failure_is_attached_to_operation_record(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        original = GitRuntime._spawn
+
+        def delayed(argv, *, cwd, env, input_data, timeout):
+            if argv[-1] == "status":
+                return original([sys.executable, "-c", "import time; time.sleep(1)"],
+                                cwd=cwd, env=env, input_data=input_data, timeout=0.01)
+            return original(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+        with patch.object(GitRuntime, "_spawn", side_effect=delayed):
+            with self.assertRaises(GitRuntimeError) as caught:
+                runtime.execute(("status",), cwd=self.repo,
+                                expected_postconditions=(ExpectedPostcondition("exit_code", "process", 0),))
+        record = caught.exception.record
+        self.assertIsNotNone(record)
+        self.assertEqual(record.failure_kind, "timeout")
+        self.assertIsNotNone(record.process_identity)
+        self.assertIsNotNone(record.exit_code)
+        self.assertEqual(len(record.stderr_sha256), 64)
+        self.assertFalse(record.postcondition_results[0].satisfied)
+        self.assertIn(record, runtime.operation_records)
+        self.assertTrue(record.root_process_reaped)
+        self.assertTrue(record.pipe_drain_complete)
+
+    def test_spawn_timeout_captures_root_process_identity_and_stderr(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        result = runtime._spawn([sys.executable, "-c", "import time; time.sleep(1)"],
+                                cwd=self.root, env=os.environ, input_data=None, timeout=0.01)
+        self.assertEqual(result.failure_kind, "timeout")
+        self.assertIsNotNone(result.process_identity)
+        self.assertGreater(result.process_identity.pid, 0)
+        self.assertIsNotNone(result.exit_code)
+        self.assertIsInstance(result.stderr, bytes)
+
+    def test_failed_command_retains_operation_record(self):
+        with self.assertRaises(GitRuntimeError) as caught:
+            self.runtime().execute(("rev-parse", "--verify", "refs/heads/not-here"), cwd=self.repo)
+        self.assertIsNotNone(caught.exception.record)
+        self.assertNotEqual(caught.exception.record.exit_code, 0)
+        self.assertTrue(caught.exception.record.operation_id)
+
+
+    def test_release_read_profile_requires_explicit_context_and_exact_read_forms(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        self.assertIn("release-read", PROFILES)
+        context = GitRepositoryContext(self.repo / ".git", self.repo)
+        head = oracle(self.repo, "rev-parse", "HEAD")
+        result = runtime.execute(
+            ("rev-parse", "--verify", "HEAD"), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        self.assertEqual(result.stdout.decode("ascii").strip(), head)
+        tree = runtime.execute(
+            ("ls-tree", "-z", head, "--", "tracked.txt"), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        fields, _ = tree.stdout.split(bytes((0,)), 1)[0].split(bytes((9,)), 1)
+        blob_oid = fields.split()[2].decode("ascii")
+        blob = runtime.execute(
+            ("cat-file", "blob", blob_oid), cwd=self.repo,
+            profile="release-read", repository_context=context,
+        )
+        self.assertEqual(blob.stdout, (self.repo / "tracked.txt").read_bytes())
+        self.assertTrue(all(record.profile_id == "git-operation-release-read-v1"
+                            for record in runtime.operation_records))
+        self.assertTrue(all(record.repository_context is not None
+                            and record.repository_context.work_tree == self.repo
+                            for record in runtime.operation_records))
+        self.assertTrue(all(record.effective_configuration for record in runtime.operation_records))
+
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("rev-parse", "--show-toplevel"), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("cat-file", "--filters", "blob", blob_oid), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("cat-file", "blob", blob_oid[:8]), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("rev-parse", "--verify", "HEAD"), cwd=self.repo,
+                            profile="release-read")
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(("update-ref", "refs/heads/unsafe", head), cwd=self.repo,
+                            profile="release-read", repository_context=context)
+
+    def test_linked_worktree_pointer_resolves_and_object_write_stays_in_temp_odb(self):
+        runtime = self.runtime()
+        self.addCleanup(runtime.close)
+        work = self.root / "linked-worktree"
+        oracle(self.repo, "worktree", "add", "--quiet", "-b", "runtime-candidate", str(work), "HEAD")
+        marker = work / ".git"
+        self.assertTrue(marker.is_file())
+        initial_git_dir = Path(oracle(work, "rev-parse", "--absolute-git-dir")).resolve()
+        backlink = initial_git_dir / "gitdir"
+        backlink.write_text(os.path.relpath(marker, initial_git_dir), encoding="utf-8")
+        context = GitRepositoryContext.from_worktree(work)
+        self.assertNotEqual(context.git_dir, marker)
+        self.assertEqual(context.work_tree, work)
+        resolved = oracle(work, "rev-parse", "--absolute-git-dir")
+        self.assertEqual(str(context.git_dir), str(Path(resolved).resolve()))
+        (work / "linked.txt").write_bytes(b"linked worktree object\n")
+        odb = self.root / "linked-odb"
+        odb.mkdir()
+        result = runtime.execute(
+            ("hash-object", "-w", "--stdin-paths"), cwd=work,
+            profile="object-write", input_data=b"linked.txt\n",
+            repository_environment=RepositoryEnvironment(object_directory=odb),
+        )
+        oid = result.stdout.decode("ascii").strip()
+        self.assertTrue((odb / oid[:2] / oid[2:]).is_file())
+        self.assertFalse((context.git_dir / "objects" / oid[:2] / oid[2:]).exists())
+
+    def test_git_239_is_rejected_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.39.5",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            with self.assertRaisesRegex(GitRuntimeError, "Git 2.40.0"):
+                GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+
+    def test_git_235_is_rejected_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.35.2",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            with self.assertRaisesRegex(GitRuntimeError, "Git 2.40.0"):
+                GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+
+    def test_git_240_is_accepted_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.40.0",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            runtime = GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+        self.addCleanup(runtime.close)
+        self.assertEqual(runtime.git_version, "2.40.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

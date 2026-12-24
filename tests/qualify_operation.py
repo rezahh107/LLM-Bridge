@@ -138,7 +138,9 @@ def qualify(package, commit, *, use_gui=False):
             captured = gui_operation(gui, handoff) if gui else cli(owner, "handoff", repo, handoff)
             assert head in captured
             with zipfile.ZipFile(handoff) as archive:
-                assert set(archive.namelist()) == {"snapshot.zip", "bridge.py", "SPECIALIST.md"}
+                assert set(archive.namelist()) == {
+                    "snapshot.zip", "bridge.py", "git_runtime.py", "SPECIALIST.md"}
+                assert archive.read("git_runtime.py") == (stable / "git_runtime.py").read_bytes()
                 archive.extractall(stage)
             specialist = stage / "bridge.py"
             assert specialist.read_bytes() == original_tool

@@ -1,7 +1,7 @@
 name: Verify
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v0.4.5-hybrid-candidate-lifecycle]
   pull_request:
 
 permissions:
@@ -21,6 +21,63 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Remove checkout-only temporary credential includes before isolated Git
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE
+          $git = (Get-Command git -ErrorAction Stop).Source
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+          $prefix = $temp + [IO.Path]::DirectorySeparatorChar
+          $keyOutput = @(& $git -C $root config --local --no-includes --name-only --get-regexp '^[Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff]\.gitdir:')
+          $keyExit = $LASTEXITCODE
+          if ($keyExit -notin @(0, 1)) { throw 'Unable to inspect checkout-local includeIf configuration.' }
+
+          $records = @()
+          $credentialFiles = @()
+          foreach ($key in $keyOutput) {
+            Write-Output "Found checkout-generated include key: $key"
+            $values = @(& $git -C $root config --local --no-includes --get-all $key)
+            if ($LASTEXITCODE -ne 0 -or $values.Count -eq 0) {
+              throw 'Unable to read an includeIf value without following included configuration.'
+            }
+            foreach ($value in $values) {
+              $normalized = ([string]$value).Replace('\', '/')
+              $name = [IO.Path]::GetFileName($normalized)
+              if ($name -notmatch '^git-credentials-[0-9a-f-]+\.config$') {
+                throw 'An includeIf entry is not a recognized temporary checkout credential route; refusing to remove it.'
+              }
+              if ($normalized.StartsWith('/github/runner_temp/', [StringComparison]::OrdinalIgnoreCase)) {
+                if ($normalized.Substring('/github/runner_temp/'.Length) -ne $name) {
+                  throw 'Unexpected container credential path.'
+                }
+              } else {
+                $fullPath = [IO.Path]::GetFullPath([string]$value)
+                if (-not $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                  throw 'A checkout credential path resolves outside RUNNER_TEMP; refusing to remove it.'
+                }
+                $credentialFiles += $fullPath
+              }
+            }
+            $records += [pscustomobject]@{ Key = [string]$key }
+          }
+
+          foreach ($record in $records) {
+            & $git -C $root config --local --no-includes --unset-all $record.Key
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to remove a verified temporary checkout credential include.' }
+          }
+          foreach ($path in ($credentialFiles | Select-Object -Unique)) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+              Remove-Item -LiteralPath $path -Force
+            }
+          }
+
+          $remaining = @(& $git -C $root config --local --no-includes --name-only --get-regexp '^[Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff]\.gitdir:')
+          $remainingExit = $LASTEXITCODE
+          if ($remainingExit -eq 0 -or $remainingExit -notin @(0, 1)) {
+            throw 'Unrecognized checkout-local includeIf configuration remains; isolated Git must reject it.'
+          }
+          Write-Output "Removed $($records.Count) verified temporary checkout credential include entries; no other includeIf configuration was changed."
+          exit 0
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - name: Qualify the exact operational ZIP and independently extracted Handoff
         env:
@@ -34,7 +91,7 @@ jobs:
           uv run --locked python scripts/release_package.py build "v$version" $head $dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $head --operational
+          uv run --locked python tests/qualify_delivery.py $zip $head --operational --repository $env:GITHUB_WORKSPACE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mode = @()
           if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }

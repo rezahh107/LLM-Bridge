@@ -47,6 +47,7 @@ class Exchange(unittest.TestCase):
         self.operational.mkdir()
         self.script = self.operational / "bridge.py"
         shutil.copy2(bridge.__file__, self.script)
+        shutil.copy2(Path(bridge.__file__).with_name("git_runtime.py"), self.operational / "git_runtime.py")
         self.base = {
             ".gitignore": b"build/\n",
             "AGENTS.md": b"Read README.md, then run its verification command.\n",
@@ -97,11 +98,12 @@ class Exchange(unittest.TestCase):
         del desired["delete"]
         return desired
 
-    def make(self):
+    def make(self, *, ok=True):
         return self.cli("mission", self.bundle, self.work, "Round", self.output,
                         *(["--delete", "delete"] if not (self.work / "delete").exists() else []),
                         *(["--skip", "__pycache__/junk.pyc"]
-                          if (self.work / "__pycache__/junk.pyc").exists() else []))
+                          if (self.work / "__pycache__/junk.pyc").exists() else []),
+                        ok=ok)
 
     def apply(self):
         return bridge.apply(self.repo, self.output, operational=self.operational)
@@ -300,18 +302,83 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("secret", result.stderr)
         self.assertFalse(self.bundle.exists())
 
-    def test_main_protection_and_self_apply(self):
+    def assert_mission_generation_from_branch(self, branch, *, rejected=False):
+        self.git("branch", "-m", branch)
+        self.prepare()
+        original_tree = tree(self.repo)
+        self.changes()
+        if rejected:
+            result = self.make(ok=False)
+            self.assertIn("Switch to a mission branch", result.stderr)
+            self.assertFalse(self.output.exists())
+            self.assertEqual(tree(self.repo), original_tree)
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            return
+        self.make()
+        manifest, payload = self.load_mission()
+        self.assertEqual(manifest["branch"], branch)
+        self.assertEqual(manifest["head"], self.head.decode() if isinstance(self.head, bytes) else self.head)
+        self.assertEqual(manifest["repo"], self.repo.name)
+        self.assertIn("files/a.txt", payload)
+        self.assertEqual(tree(self.repo), original_tree)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_mission_generation_rejects_main_snapshot(self):
+        self.assert_mission_generation_from_branch("main", rejected=True)
+
+    def test_mission_generation_rejects_master_snapshot(self):
+        self.assert_mission_generation_from_branch("master", rejected=True)
+
+    def test_git_state_and_recovery_paths_support_linked_worktrees(self):
+        work = self.directory / "linked-candidate"
+        self.git("worktree", "add", "-b", "bridge-candidate", str(work), self.head)
+        with bridge.GitRuntime() as runtime:
+            meta, index, paths = bridge.git_state(work, clean=True, runtime=runtime)
+            self.assertEqual(meta["head"], self.head)
+            self.assertEqual(meta["branch"], "bridge-candidate")
+            self.assertEqual(set(paths), set(self.base))
+            source_git_dir = bridge.resolve_git_directory(self.repo)
+            worktree_git_dir = bridge.resolve_git_directory(work)
+            self.assertNotEqual(source_git_dir, worktree_git_dir)
+            self.assertEqual(bridge.recovery_path(work), worktree_git_dir / "llm-bridge-recovery")
+            self.assertEqual(bridge.recovery_path(self.repo), source_git_dir / "llm-bridge-recovery")
+            self.assertNotEqual(bridge.recovery_path(work), bridge.recovery_path(self.repo))
+            marker = worktree_git_dir / "llm-bridge-recovery"
+            marker.mkdir()
+            with self.assertRaisesRegex(bridge.Rejected, "recovery"):
+                bridge.require_ready(work, None)
+            self.assertTrue(marker.is_dir())
+            marker.rmdir()
+
+    def test_non_sync_git_helper_refuses_legacy_fallback_without_runtime(self):
+        with patch.object(bridge.subprocess, "run") as child:
+            with self.assertRaisesRegex(bridge.Rejected, "requires an explicitly injected GitRuntime"):
+                bridge.git(self.repo, "status", profile="read-only")
+        child.assert_not_called()
+
+    def test_sync_git_helper_keeps_legacy_route_without_runtime(self):
+        expected = subprocess.CompletedProcess(["git"], 0, b"sync-fetch-ok", b"")
+        with patch.object(bridge.subprocess, "run", return_value=expected) as child:
+            value = bridge.git(self.repo, "fetch", profile="sync-fetch")
+        self.assertEqual(value, b"sync-fetch-ok")
+        child.assert_called_once()
+
+    def test_main_master_protection_and_self_apply(self):
         self.prepare()
         self.changes()
         self.make()
         with self.assertRaises(bridge.Rejected):
             bridge.apply(self.repo, self.output, operational=self.repo)
-        self.git("branch", "-m", "main")
         meta, entries = self.load_mission()
-        self.write_mission(meta | {"branch": "main"}, entries)
-        with self.assertRaisesRegex(bridge.Rejected, "mission branch"):
-            self.apply()
-        self.assertEqual(tree(self.repo), self.base)
+        for branch in ("main", "master"):
+            if self.git("branch", "--show-current").strip() != branch:
+                self.git("branch", "-m", branch)
+            self.write_mission(meta | {"branch": branch}, entries)
+            with self.assertRaisesRegex(bridge.Rejected, "mission branch"):
+                self.apply()
+            self.assertEqual(tree(self.repo), self.base)
 
     def test_rollback_after_delete_and_replace(self):
         self.prepare()
@@ -762,38 +829,74 @@ class Exchange(unittest.TestCase):
         self.make()
         self.git("config", "core.autocrlf", "true")
         self.git("config", "core.safecrlf", "true")
-        # Make pre-existing CRLF blobs explicitly binary under the new config.
+        # Make pre-existing CRLF blobs explicitly binary under the Owner's config.
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
         attributes.write_text("a.txt -text\nbin -text\n", encoding="utf-8")
-        with self.assertRaisesRegex(bridge.ApplyFailed, "line-ending policy") as outcome:
-            self.apply()
-        self.assertTrue(outcome.exception.restored)
-        self.assertEqual(tree(self.repo), self.base)
+
+        with bridge.GitRuntime() as runtime:
+            bridge.apply(self.repo, self.output, operational=self.operational, runtime=runtime)
+            object_records = [record for record in runtime.operation_records
+                              if record.profile_id == "git-operation-object-write-v1"]
+            self.assertTrue(object_records)
+            record = object_records[-1]
+            autocrlf = [entry.value for entry in record.effective_configuration
+                        if entry.key.lower() == "core.autocrlf" and entry.scope == "command"]
+            eol = [entry.value for entry in record.effective_configuration
+                   if entry.key.lower() == "core.eol" and entry.scope == "command"]
+            safecrlf = [entry.value for entry in record.effective_configuration
+                        if entry.key.lower() == "core.safecrlf" and entry.scope == "command"]
+            self.assertEqual(autocrlf, ["false"])
+            self.assertEqual(eol, ["lf"])
+            self.assertEqual(safecrlf, ["false"])
+
+        # Bridge wrote the exact mission bytes; it did not apply the Owner's
+        # local autocrlf transformation or mutate the Git index.
+        self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\n")
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
+        # Owner Git remains free to use its own checkout policy after Apply.
+        self.git("config", "core.autocrlf", "false")
         self.git("config", "core.safecrlf", "false")
-        self.apply()
         self.git("add", "--", "new.txt")
         self.git("commit", "-qm", "Accept new text")
         self.assertEqual(self.git("show", "HEAD:new.txt"), "new line\n")
+        self.git("config", "core.autocrlf", "true")
         (self.repo / "new.txt").unlink()
         self.git("restore", "new.txt")
-        bridge.snapshot(self.repo, self.directory / "checkout.zip")
+        self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual((self.repo / "new.txt").read_bytes(), b"new line\r\n")
 
+    def test_apply_runtime_rejects_planned_filter_before_repository_mutation(self):
+        self.prepare()
+        self.changes()
+        put(self.work, ".gitattributes", b"*.txt filter=blocked\n")
+        self.make()
+        before = tree(self.repo)
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaisesRegex(bridge.Rejected, "content filter") as caught:
+                bridge.apply(self.repo, self.output, operational=self.operational, runtime=runtime)
+        self.assertIn("operation_id=", str(caught.exception))
+        self.assertIn("failure_kind=content-filter", str(caught.exception))
+        self.assertEqual(tree(self.repo), before)
+        self.assertFalse((self.repo / ".gitattributes").exists())
+
     def test_external_filter_blocks_unrecordable_payload(self):
+        self.prepare()
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
         attributes.write_text("new.txt filter=bridge-test\n", encoding="utf-8")
         self.git("config", "filter.bridge-test.clean", "false")
         self.git("config", "filter.bridge-test.required", "true")
-        self.prepare()
         put(self.work, "new.txt", b"content")
         self.make()
-        with self.assertRaisesRegex(bridge.ApplyFailed, "external Git content filter") as outcome:
+        with self.assertRaisesRegex(
+                bridge.Rejected,
+                "Forbidden repository Git configuration detected: filter.bridge-test.clean") as outcome:
             self.apply()
-        self.assertTrue(outcome.exception.restored)
+        self.assertIn("filter.bridge-test.required", str(outcome.exception))
         self.assertEqual(tree(self.repo), self.base)
+        self.assertFalse((self.repo / ".git" / "llm-bridge-recovery").exists())
 
     def test_archive_writer_reader_limits(self):
         data = {"فارسی/test": b"test"}
@@ -810,12 +913,22 @@ class Exchange(unittest.TestCase):
                 bridge.write_archive(self.output, "snapshot.json", meta, data)
         self.assertFalse(self.output.exists())
 
+    def test_snapshot_public_api_uses_controlled_runtime_by_default(self):
+        self.git("config", "filter.default-runtime.clean", "false")
+        with self.assertRaisesRegex(
+                bridge.Rejected,
+                "Forbidden repository Git configuration detected: filter.default-runtime.clean"):
+            bridge.snapshot(self.repo, self.bundle)
+        self.assertFalse(self.bundle.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_handoff_preserves_protocol_and_specialist_materials(self):
         manifest_output = self.directory / "handoff.zip"
         bridge.capture_handoff(self.repo, manifest_output)
         with zipfile.ZipFile(manifest_output) as archive:
-            self.assertEqual(set(archive.namelist()), {"snapshot.zip", "bridge.py", "SPECIALIST.md"})
+            self.assertEqual(set(archive.namelist()), {"snapshot.zip", "bridge.py", "git_runtime.py", "SPECIALIST.md"})
             self.assertEqual(archive.read("bridge.py"), Path(bridge.__file__).read_bytes())
+            self.assertEqual(archive.read("git_runtime.py"), Path(bridge.__file__).with_name("git_runtime.py").read_bytes())
             self.assertIn(b"AGENTS.md", archive.read("SPECIALIST.md"))
             self.bundle.write_bytes(archive.read("snapshot.zip"))
         meta, files = bridge.load_snapshot(self.bundle)
@@ -881,6 +994,37 @@ class Exchange(unittest.TestCase):
         self.assertIn("PermissionError errno=13", report)
         self.assertNotIn("private-secret", report)
 
+    def test_runtime_git_failure_keeps_owner_mapping_and_safe_correlation(self):
+        self.prepare()
+        self.git("remote", "remove", "origin")
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.git(self.repo, "remote", "get-url", "origin", runtime=runtime)
+        detail = bridge.failure_detail(caught.exception)
+        self.assertIn("origin remote", detail)
+        self.assertIn("operation_id=", detail)
+        self.assertIn("failure_kind=missing-origin", detail)
+        self.assertIn("git_runtime.py:execute:", detail)
+        self.assertNotIn("No such remote", detail)
+        self.assertNotIn("stderr", detail.lower())
+
+    def test_detached_head_runtime_error_maps_to_owner_guidance(self):
+        self.git("checkout", "--detach", "HEAD")
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.git(self.repo, "symbolic-ref", "--short", "HEAD", runtime=runtime)
+        self.assertIn("named mission branch", str(caught.exception))
+        self.assertIn("operation_id=", str(caught.exception))
+        self.assertIn("failure_kind=detached-head", str(caught.exception))
+
+    def test_ignored_creates_controlled_runtime_when_not_injected(self):
+        self.prepare()
+        (self.repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        self.assertEqual(
+            bridge.ignored(self.repo, ["ignored.txt", "tracked.txt"], work=self.repo),
+            {"ignored.txt"},
+        )
+
     def test_reader_writer_share_entry_and_metadata_boundaries(self):
         content = {"فارسی/empty": b"", "blob": b"\x00\xff"}
         meta = dict(version=3, repo="repo", branch="mission", head=self.head,
@@ -939,7 +1083,7 @@ class Exchange(unittest.TestCase):
         self.assertIn(self.head, finish())
         self.assertTrue(interface.folder.instate(["!disabled"]))
         with zipfile.ZipFile(self.bundle) as handoff:
-            self.assertEqual(set(handoff.namelist()), {"bridge.py", "SPECIALIST.md", "snapshot.zip"})
+            self.assertEqual(set(handoff.namelist()), {"bridge.py", "git_runtime.py", "SPECIALIST.md", "snapshot.zip"})
             inner = self.directory / "snapshot.zip"
             inner.write_bytes(handoff.read("snapshot.zip"))
         self.bundle = inner

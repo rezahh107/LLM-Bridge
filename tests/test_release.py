@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -25,8 +26,9 @@ class ReleasePackage(unittest.TestCase):
         self.directory = Path(temp.name).resolve()
         self.repo = self.directory / "fixture"
         self.repo.mkdir()
-        for name in ("Launch.cmd", "app.py", "bridge.py", "pyproject.toml", "uv.lock",
-                     ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"):
+        for name in ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
+                     ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt",
+                     "CHANGELOG.md", "RELEASE_NOTES.md"):
             data = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT)
             (self.repo / name).write_bytes(data)
         self.git("init", "--quiet", "--template=")
@@ -37,6 +39,8 @@ class ReleasePackage(unittest.TestCase):
         override.start()
         self.addCleanup(override.stop)
         self.output = self.directory / "dist"
+        self.runtime = release_package.GitRuntime()
+        self.addCleanup(self.runtime.close)
 
     def git(self, *args):
         return subprocess.check_output(
@@ -56,6 +60,16 @@ class ReleasePackage(unittest.TestCase):
             text = re.sub(r'(?m)^(VERSION = "|version = "|# LLM Bridge v)0\.\d+\.\d+',
                           rf'\g<1>{value}', text)
             path.write_bytes(text.encode("utf-8"))
+        changelog = self.repo / "CHANGELOG.md"
+        text = changelog.read_text(encoding="utf-8")
+        text = re.sub(r"(?m)^(## \[)\d+\.\d+\.\d+(\])",
+                      rf"\g<1>{value}\g<2>", text, count=1)
+        changelog.write_text(text, encoding="utf-8")
+        notes = self.repo / "RELEASE_NOTES.md"
+        text = notes.read_text(encoding="utf-8")
+        text = re.sub(r"(?m)^(# LLM Bridge v)\d+\.\d+\.\d+(\s*)$",
+                      rf"\g<1>{value}\g<2>", text, count=1)
+        notes.write_text(text, encoding="utf-8")
 
     @staticmethod
     def checksum(archive):
@@ -63,7 +77,7 @@ class ReleasePackage(unittest.TestCase):
         archive.with_name("SHA256SUMS.txt").write_bytes(f"{digest}  {archive.name}\n".encode())
 
     def build(self):
-        release_package.build("v0.9.17", self.commit, self.output)
+        release_package.build("v0.9.17", self.commit, self.output, runtime=self.runtime)
         return self.output / "LLM-Bridge-v0.9.17-Windows.zip"
 
     def verify(self, path, error=None):
@@ -76,6 +90,61 @@ class ReleasePackage(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
+
+    def test_current_v044_version_mirrors_are_converged(self):
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        bridge_source = (ROOT / "bridge.py").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        release_notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+        project_packages = [p for p in lock["package"]
+                            if p.get("name") == project["name"] and p.get("source") == {"virtual": "."}]
+        self.assertEqual(project["version"], "0.4.4")
+        self.assertEqual(len(project_packages), 1)
+        self.assertEqual(project_packages[0]["version"], "0.4.4")
+        self.assertIn('VERSION = "0.4.4"', bridge_source)
+        self.assertTrue(readme.startswith("# LLM Bridge v0.4.4" + chr(10)))
+        self.assertTrue(any(line.startswith("## [0.4.4]") for line in changelog.splitlines()))
+        self.assertTrue(release_notes.startswith("# LLM Bridge v0.4.4" + chr(10)))
+
+    def test_check_version_rejects_misaligned_version_documents(self):
+        self.set_version("0.9.17")
+        source = {
+            name: (self.repo / name).read_bytes()
+            for name in (
+                "pyproject.toml", "bridge.py", "README.md", "uv.lock",
+                "CHANGELOG.md", "RELEASE_NOTES.md",
+            )
+        }
+        release_package.check_version("0.9.17", source)
+        bad_changelog = dict(source)
+        bad_changelog["CHANGELOG.md"] = source["CHANGELOG.md"].replace(
+            b"## [0.9.17]", b"## [0.9.18]", 1
+        )
+        with self.assertRaisesRegex(ValueError, "CHANGELOG.md version mismatch"):
+            release_package.check_version("0.9.17", bad_changelog)
+        bad_notes = dict(source)
+        bad_notes["RELEASE_NOTES.md"] = source["RELEASE_NOTES.md"].replace(
+            b"# LLM Bridge v0.9.17", b"# LLM Bridge v0.9.18", 1
+        )
+        with self.assertRaisesRegex(ValueError, "RELEASE_NOTES.md version mismatch"):
+            release_package.check_version("0.9.17", bad_notes)
+
+    def test_release_package_uses_only_the_scoped_runtime_profile(self):
+        archive = self.build()
+        self.assertTrue(archive.is_file())
+        self.assertTrue(self.runtime.operation_records)
+        self.assertEqual(
+            {record.profile_id for record in self.runtime.operation_records},
+            {"git-operation-release-read-v1"},
+        )
+        self.assertTrue(all(record.repository_context is not None
+                            and record.repository_context.work_tree == self.repo
+                            for record in self.runtime.operation_records))
+        self.assertTrue(all(record.effective_configuration
+                            for record in self.runtime.operation_records))
+        self.assertGreaterEqual(len(self.runtime.operation_records), len(release_package.CONTENTS) + 2)
 
     def test_future_version_and_dirty_checkout_identity(self):
         self.set_version("0.9.18")

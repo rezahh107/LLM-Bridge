@@ -1,6 +1,6 @@
 # Offline specialist workflow
 
-You need Python 3.12 and Git in your sandbox. Extract the Owner's specialist ZIP into a fresh folder. It contains `snapshot.zip`, this guide and the stable `bridge.py`. Keep the snapshot and generated missions inside the authorized exchange.
+You need Python 3.12 and Git in your sandbox. Extract the Owner's specialist ZIP into a fresh folder. It contains `snapshot.zip`, this guide, the stable `bridge.py` and its controlled Git adapter `git_runtime.py`. Keep the snapshot and generated missions inside the authorized exchange.
 
 1. Unpack into a fresh directory. This checks paths, metadata and the complete byte inventory. Keep the generated `work.bridge-base` receipt beside Work. Mission generation requires a completed unpack of the same snapshot. Use a new directory after an interrupted unpack.
 
