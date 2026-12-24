@@ -88,6 +88,16 @@ class FilesystemTests(unittest.TestCase):
         with SafeDirectory.open(moved) as original:
             self.assertEqual(original.identity.kind, "directory")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux parent write policy only.")
+    def test_create_directory_exclusive_fails_closed_for_group_writable_parent(self):
+        shared = self.path / "shared-writable-parent"
+        shared.mkdir(mode=0o700)
+        shared.chmod(0o770)
+        with SafeDirectory.open(shared) as parent:
+            with self.assertRaisesRegex(FilesystemCapabilityError, "not writable by group or others"):
+                parent.create_directory_exclusive("must-not-exist")
+        self.assertFalse((shared / "must-not-exist").exists())
+
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
         self.assertTrue(self.root.identity.file_id)

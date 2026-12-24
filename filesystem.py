@@ -1029,6 +1029,14 @@ class SafeDirectory:
             self.flush()
             return child
 
+        parent_stat = os.fstat(self._handle)
+        if (parent_stat.st_uid != os.geteuid()
+                or parent_stat.st_mode & 0o022):
+            raise FilesystemCapabilityError(
+                "Linux exclusive directory creation requires a parent owned by the "
+                "effective UID and not writable by group or others; a shared writable "
+                "parent cannot close the mkdirat-to-first-pin race."
+            )
         try:
             os.mkdir(name, mode=0o700, dir_fd=self._handle)
         except FileExistsError as error:
