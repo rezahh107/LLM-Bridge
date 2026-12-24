@@ -108,11 +108,13 @@ class FilesystemTests(unittest.TestCase):
     def test_create_directory_exclusive_accepts_verified_private_upg_parent(self):
         import filesystem
 
-        gid = os.stat(self.path).st_gid
-        if not filesystem._linux_group_is_private_to_user(gid):
-            self.skipTest("The hosted account does not have a demonstrably single-user primary group.")
         self.path.chmod(0o775)
         with SafeDirectory.open(self.path) as parent:
+            gid = os.fstat(parent._handle).st_gid
+            if not filesystem._linux_group_is_private_to_user(gid, parent._handle):
+                self.skipTest(
+                    "The hosted account/group or parent ACL does not qualify for single-user UPG."
+                )
             with parent.create_directory_exclusive("private-upg-child") as child:
                 self.assertEqual(child.identity.kind, "directory")
         self.assertTrue((self.path / "private-upg-child").is_dir())
@@ -128,6 +130,20 @@ class FilesystemTests(unittest.TestCase):
             with patch("filesystem._linux_group_is_private_to_user", return_value=True):
                 with self.assertRaisesRegex(FilesystemCapabilityError, "without other-write permission"):
                     parent.create_directory_exclusive("must-not-exist")
+        self.assertFalse((parent_path / "must-not-exist").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux UPG ACL qualification only.")
+    def test_create_directory_exclusive_rejects_extended_acl_on_upg_parent(self):
+        from unittest.mock import patch
+
+        parent_path = self.path / "upg-with-extended-acl"
+        parent_path.mkdir(mode=0o700)
+        parent_path.chmod(0o775)
+        with SafeDirectory.open(parent_path) as parent, patch(
+            "filesystem.os.getxattr", return_value=b"extended-acl"
+        ):
+            with self.assertRaisesRegex(FilesystemCapabilityError, "group-write is allowed only"):
+                parent.create_directory_exclusive("must-not-exist")
         self.assertFalse((parent_path / "must-not-exist").exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount traversal qualification only.")

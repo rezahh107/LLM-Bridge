@@ -238,8 +238,35 @@ def same_filesystem_mount(left: FileIdentity, right: FileIdentity) -> bool:
     return left.volume_id == right.volume_id
 
 
-def _linux_group_is_private_to_user(gid: int) -> bool:
-    """Return true only when the group is demonstrably exclusive to euid."""
+def _linux_directory_has_extended_acl(directory_fd: int) -> bool:
+    """Fail closed when extended access/default ACLs cannot be ruled out."""
+    getxattr = getattr(os, "getxattr", None)
+    if not callable(getxattr):
+        return True
+    unsupported = {
+        getattr(errno, "ENODATA", -1),
+        getattr(errno, "ENOTSUP", -1),
+        getattr(errno, "EOPNOTSUPP", -1),
+        getattr(errno, "ENOSYS", -1),
+    }
+    for attribute in ("system.posix_acl_access", "system.posix_acl_default"):
+        try:
+            value = getxattr(directory_fd, attribute)
+        except OSError as error:
+            if error.errno in unsupported:
+                continue
+            return True
+        except (TypeError, ValueError):
+            return True
+        if value:
+            return True
+    return False
+
+
+def _linux_group_is_private_to_user(gid: int, directory_fd: int) -> bool:
+    """Return true only when group membership and ACLs are private to euid."""
+    if _linux_directory_has_extended_acl(directory_fd):
+        return False
     try:
         import grp
         import pwd
@@ -1102,7 +1129,9 @@ class SafeDirectory:
         group_writable = bool(parent_stat.st_mode & stat.S_IWGRP)
         other_writable = bool(parent_stat.st_mode & stat.S_IWOTH)
         private_group = (
-            group_writable and _linux_group_is_private_to_user(parent_stat.st_gid)
+            group_writable and _linux_group_is_private_to_user(
+                parent_stat.st_gid, directory_fd=self._handle
+            )
         )
         if (parent_stat.st_uid != os.geteuid()
                 or other_writable
