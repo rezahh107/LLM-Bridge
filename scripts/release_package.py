@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 from git_runtime import GitRepositoryContext, GitRuntime, GitRuntimeError
 CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
             ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
+VERSION_DOCUMENTS = ("CHANGELOG.md", "RELEASE_NOTES.md")
 
 
 def repository_context(root):
@@ -80,20 +81,28 @@ def check_version(value, contents):
                         if p.get("name") == project["name"] and p.get("source") == {"virtual": "."}]
     if len(project_packages) != 1 or project_packages[0].get("version") != value:
         raise ValueError("uv.lock project version mismatch")
+    changelog = contents["CHANGELOG.md"].decode("utf-8")
+    changelog_match = re.search(r"(?m)^## \[(\d+\.\d+\.\d+)\](?:\s|$)", changelog)
+    if not changelog_match or changelog_match[1] != value:
+        raise ValueError("CHANGELOG.md version mismatch")
+    release_notes = contents["RELEASE_NOTES.md"].decode("utf-8")
+    notes_match = re.search(r"(?m)^# LLM Bridge v(\d+\.\d+\.\d+)\s*$", release_notes)
+    if not notes_match or notes_match[1] != value:
+        raise ValueError("RELEASE_NOTES.md version mismatch")
 
 
-def release_contents(commit, runtime, context):
-    raw = runtime_git(runtime, context, "ls-tree", "-z", commit, "--", *CONTENTS)
+def release_contents(commit, runtime, context, *, members=CONTENTS):
+    raw = runtime_git(runtime, context, "ls-tree", "-z", commit, "--", *members)
     entries = {}
     for entry in raw.split(bytes((0,)))[:-1]:
         fields, path = entry.split(bytes((9,)), 1)
         mode, kind, oid = fields.split()
         if kind == b"blob" and mode in (b"100644", b"100755"):
             entries[path.decode("ascii")] = oid.decode("ascii")
-    for path in CONTENTS:
+    for path in members:
         if path not in entries:
             raise ValueError(f"Missing regular committed release member: {path}")
-    return {path: runtime_git(runtime, context, "cat-file", "blob", entries[path]) for path in CONTENTS}
+    return {path: runtime_git(runtime, context, "cat-file", "blob", entries[path]) for path in members}
 
 
 def build(tag, commit, output, *, runtime=None):
@@ -107,10 +116,13 @@ def build(tag, commit, output, *, runtime=None):
     if checkout_commit(runtime, context) != commit:
         raise ValueError("Checkout commit mismatch")
     contents = release_contents(commit, runtime, context)
+    version_documents = release_contents(
+        commit, runtime, context, members=VERSION_DOCUMENTS
+    )
     value = version(contents)
     if tag != f"v{value}":
         raise ValueError("Tag does not match committed version")
-    check_version(value, contents)
+    check_version(value, {**contents, **version_documents})
     if contents["SOURCE.txt"] != b"$Format:%H$" + bytes((10,)):
         raise ValueError("Unexpected SOURCE.txt source template")
     contents["SOURCE.txt"] = (commit + chr(10)).encode("ascii")
@@ -157,7 +169,10 @@ def main():
         with GitRuntime() as runtime:
             context = repository_context(ROOT)
             commit = checkout_commit(runtime, context)
-            check_version(args.value, release_contents(commit, runtime, context))
+            contents = release_contents(
+                commit, runtime, context, members=(*CONTENTS, *VERSION_DOCUMENTS)
+            )
+            check_version(args.value, contents)
     else:
         if not args.commit or not args.output:
             parser.error("build needs commit and output")

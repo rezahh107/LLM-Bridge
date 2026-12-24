@@ -98,11 +98,12 @@ class Exchange(unittest.TestCase):
         del desired["delete"]
         return desired
 
-    def make(self):
+    def make(self, *, ok=True):
         return self.cli("mission", self.bundle, self.work, "Round", self.output,
                         *(["--delete", "delete"] if not (self.work / "delete").exists() else []),
                         *(["--skip", "__pycache__/junk.pyc"]
-                          if (self.work / "__pycache__/junk.pyc").exists() else []))
+                          if (self.work / "__pycache__/junk.pyc").exists() else []),
+                        ok=ok)
 
     def apply(self):
         return bridge.apply(self.repo, self.output, operational=self.operational)
@@ -301,11 +302,19 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("secret", result.stderr)
         self.assertFalse(self.bundle.exists())
 
-    def assert_mission_generation_from_branch(self, branch):
+    def assert_mission_generation_from_branch(self, branch, *, rejected=False):
         self.git("branch", "-m", branch)
         self.prepare()
         original_tree = tree(self.repo)
         self.changes()
+        if rejected:
+            result = self.make(ok=False)
+            self.assertIn("Switch to a mission branch", result.stderr)
+            self.assertFalse(self.output.exists())
+            self.assertEqual(tree(self.repo), original_tree)
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            return
         self.make()
         manifest, payload = self.load_mission()
         self.assertEqual(manifest["branch"], branch)
@@ -316,11 +325,11 @@ class Exchange(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
-    def test_mission_generation_accepts_main_snapshot(self):
-        self.assert_mission_generation_from_branch("main")
+    def test_mission_generation_rejects_main_snapshot(self):
+        self.assert_mission_generation_from_branch("main", rejected=True)
 
-    def test_mission_generation_accepts_master_snapshot(self):
-        self.assert_mission_generation_from_branch("master")
+    def test_mission_generation_rejects_master_snapshot(self):
+        self.assert_mission_generation_from_branch("master", rejected=True)
 
     def test_git_state_and_recovery_paths_support_linked_worktrees(self):
         work = self.directory / "linked-candidate"
@@ -356,18 +365,20 @@ class Exchange(unittest.TestCase):
         self.assertEqual(value, b"sync-fetch-ok")
         child.assert_called_once()
 
-    def test_main_protection_and_self_apply(self):
+    def test_main_master_protection_and_self_apply(self):
         self.prepare()
         self.changes()
         self.make()
         with self.assertRaises(bridge.Rejected):
             bridge.apply(self.repo, self.output, operational=self.repo)
-        self.git("branch", "-m", "main")
         meta, entries = self.load_mission()
-        self.write_mission(meta | {"branch": "main"}, entries)
-        with self.assertRaisesRegex(bridge.Rejected, "mission branch"):
-            self.apply()
-        self.assertEqual(tree(self.repo), self.base)
+        for branch in ("main", "master"):
+            if self.git("branch", "--show-current").strip() != branch:
+                self.git("branch", "-m", branch)
+            self.write_mission(meta | {"branch": branch}, entries)
+            with self.assertRaisesRegex(bridge.Rejected, "mission branch"):
+                self.apply()
+            self.assertEqual(tree(self.repo), self.base)
 
     def test_rollback_after_delete_and_replace(self):
         self.prepare()
