@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -990,6 +991,53 @@ def confirm_target(repo, path, expected, mode):
     return full
 
 
+@contextmanager
+def pinned_parent(repo, relative):
+    """Hold every parent directory of one entry while that entry is removed.
+
+    POSIX yields a descriptor for a removal relative to the pinned directory.
+    Windows yields None: its handles do not share delete access, so nobody can
+    rename a parent and put a junction in its place while they are open.
+    """
+    parents = path_parts(relative)[:-1]
+    held = []
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateFileW.restype = ctypes.c_void_p
+            kernel.CreateFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                           ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+            kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+            for depth in range(len(parents) + 1):
+                # FILE_LIST_DIRECTORY, shared for read and write, OPEN_EXISTING,
+                # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+                handle = kernel.CreateFileW(str(repo.joinpath(*parents[:depth])), 1, 3, None, 3, 0x02200000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                held.append(handle)
+            yield None
+        else:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            held.append(os.open(repo, flags))
+            for part in parents:
+                held.append(os.open(part, flags, dir_fd=held[-1]))
+            yield held[-1]
+    finally:
+        for handle in reversed(held):
+            kernel.CloseHandle(handle) if os.name == "nt" else os.close(handle)
+
+
+def remove_entry(repo, relative, *, confirm=None):
+    """Remove one checked entry without following a parent that was swapped after the check."""
+    with pinned_parent(repo, relative) as parent:
+        # Without a confirmation the entry is a folder; only an empty one can disappear.
+        full = confirm() if confirm else repo / relative
+        if parent is None:
+            full.unlink() if confirm else full.rmdir()
+        else:
+            (os.unlink if confirm else os.rmdir)(full.name, dir_fd=parent)
+
+
 def save_file(path, data, mode, *, replace, before_publish, on_publish):
     # A complete staging file makes a failed write safe for the existing target.
     fd, name = tempfile.mkstemp(prefix=".llm-bridge-", dir=path.parent)
@@ -1238,7 +1286,8 @@ def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
             full = confirm_target(repo, change.path, change.old, mode)
             started_mutation = True
             if change.new is None:
-                full.unlink()
+                remove_entry(repo, change.path,
+                             confirm=lambda: confirm_target(repo, change.path, change.old, mode))
                 done.append(change)
             else:
                 for parent in reversed(full.parents):
@@ -1275,7 +1324,8 @@ def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
                 if current != change.new or mode != published_modes.get(change.path):
                     raise Rejected(f"Target changed after Bridge wrote it: {change.path!r}.")
                 if change.old is None:
-                    full.unlink()
+                    remove_entry(repo, change.path,
+                                 confirm=lambda: confirm_target(repo, change.path, change.new, mode))
                 else:
                     save_file(full, change.old, modes[change.path], replace=current is not None,
                               before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
@@ -1284,7 +1334,7 @@ def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
                 problems.append(failure_detail(undo_error))
         for parent in reversed(created):
             try:
-                parent.rmdir()
+                remove_entry(repo, parent.relative_to(repo).as_posix())
             except OSError as undo_error:
                 problems.append(failure_detail(undo_error))
         try:

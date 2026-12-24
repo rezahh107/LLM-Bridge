@@ -32,6 +32,7 @@ MANDATORY = (
     "test_candidate_registry",
     "test_journal_store",
     "test_git_metadata.Inventory",
+    "test_findings",
 )
 
 

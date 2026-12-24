@@ -586,10 +586,12 @@ class PatchCandidate:
                 raise VerificationFailed(f"A target changed during transformation: {change.path!r}.")
             self.checkpoint("transform-file")
             if change.new is None:
-                full.unlink()
+                bridge.remove_entry(root, change.path, confirm=lambda: bridge.confirm_target(
+                    root, change.path, current, mode))
                 parent = full.parent
                 while parent != root and not any(parent.iterdir()):
-                    parent.rmdir()  # Git does not represent an empty directory.
+                    # Git does not represent an empty directory.
+                    bridge.remove_entry(root, parent.relative_to(root).as_posix())
                     parent = parent.parent
             else:
                 full.parent.mkdir(parents=True, exist_ok=True)
