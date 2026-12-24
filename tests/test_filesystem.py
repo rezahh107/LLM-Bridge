@@ -9,6 +9,7 @@ import unittest
 
 from filesystem import (
     FileIdentity,
+    FilesystemCapabilityError,
     FilesystemConflict,
     FilesystemIdentityError,
     FilesystemIntegrityError,

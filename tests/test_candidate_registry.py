@@ -562,12 +562,15 @@ class CandidateRegistryTests(unittest.TestCase):
         )
         actor_b.start()
         mutation_effect = []
+        effect_marker = self.candidate_path / "simulated-git-mutation.bin"
         try:
             with registry.assert_git_mutation_allowed() as lease:
                 self.assertEqual(lease.state, CandidateState.REGISTERING)
                 lease_started.set()
                 blocked = results.get(timeout=20)
                 self.assertEqual(blocked, ("actor-b", "blocked-by-git-lease"))
+                self.assertFalse(effect_marker.exists())
+                effect_marker.write_bytes(b"git-effect-completed-under-lease")
                 mutation_effect.append(("git-effect-completed", lease.sequence))
         finally:
             release_lease.set()
@@ -581,6 +584,7 @@ class CandidateRegistryTests(unittest.TestCase):
         results.join_thread()
         self.assertEqual(actor_b.exitcode, 0, "Actor B did not complete cleanly.")
         self.assertEqual(mutation_effect, [("git-effect-completed", registering.sequence)])
+        self.assertEqual(effect_marker.read_bytes(), b"git-effect-completed-under-lease")
         self.assertEqual(committed, ("actor-b", "review-required", registering.sequence + 1))
         self.assertEqual(registry.current().state, CandidateState.REVIEW_REQUIRED)
 
