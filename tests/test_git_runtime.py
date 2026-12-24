@@ -550,9 +550,12 @@ class GitRuntimeTests(unittest.TestCase):
         self.addCleanup(runtime.close)
         work = self.root / "linked-worktree"
         oracle(self.repo, "worktree", "add", "--quiet", "-b", "runtime-candidate", str(work), "HEAD")
-        context = GitRepositoryContext.from_worktree(work)
         marker = work / ".git"
         self.assertTrue(marker.is_file())
+        initial_git_dir = Path(oracle(work, "rev-parse", "--absolute-git-dir")).resolve()
+        backlink = initial_git_dir / "gitdir"
+        backlink.write_text(os.path.relpath(marker, initial_git_dir), encoding="utf-8")
+        context = GitRepositoryContext.from_worktree(work)
         self.assertNotEqual(context.git_dir, marker)
         self.assertEqual(context.work_tree, work)
         resolved = oracle(work, "rev-parse", "--absolute-git-dir")
@@ -569,6 +572,16 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertTrue((odb / oid[:2] / oid[2:]).is_file())
         self.assertFalse((context.git_dir / "objects" / oid[:2] / oid[2:]).exists())
 
+    def test_git_239_is_rejected_by_contract_minimum(self):
+        probe = type("Probe", (), {
+            "returncode": 0,
+            "stdout": b"git version 2.39.5",
+            "stderr": b"",
+        })()
+        with patch("git_runtime.subprocess.run", return_value=probe):
+            with self.assertRaisesRegex(GitRuntimeError, "Git 2.40.0"):
+                GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+
     def test_git_235_is_rejected_by_contract_minimum(self):
         probe = type("Probe", (), {
             "returncode": 0,
@@ -576,18 +589,18 @@ class GitRuntimeTests(unittest.TestCase):
             "stderr": b"",
         })()
         with patch("git_runtime.subprocess.run", return_value=probe):
-            with self.assertRaisesRegex(GitRuntimeError, "Git 2.36.0"):
+            with self.assertRaisesRegex(GitRuntimeError, "Git 2.40.0"):
                 GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
 
-    def test_git_236_is_accepted_by_contract_minimum(self):
+    def test_git_240_is_accepted_by_contract_minimum(self):
         probe = type("Probe", (), {
             "returncode": 0,
-            "stdout": b"git version 2.36.0",
+            "stdout": b"git version 2.40.0",
             "stderr": b"",
         })()
         with patch("git_runtime.subprocess.run", return_value=probe):
             runtime = GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
-        self.assertEqual(runtime.git_version, "2.36.0")
+        self.assertEqual(runtime.git_version, "2.40.0")
 
 
 if __name__ == "__main__":

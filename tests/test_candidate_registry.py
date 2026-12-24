@@ -8,6 +8,9 @@ import tempfile
 import threading
 import unittest
 
+import candidate_registry as registry_module
+from unittest.mock import patch
+
 from candidate_registry import (
     CandidateRegistry,
     CandidateState,
@@ -98,15 +101,17 @@ def _attempt_review_required_during_git_lease(
     store_path: str,
     candidate_id: str,
     expected_sequence: int,
+    registry_ready_event,
     lease_started_event,
     release_event,
     result_queue,
 ):
     registry = None
     try:
+        registry = CandidateRegistry.open(store_path, candidate_id)
+        registry_ready_event.set()
         if not lease_started_event.wait(timeout=20):
             raise TimeoutError("Timed out waiting for Actor A to start the Git mutation lease.")
-        registry = CandidateRegistry.open(store_path, candidate_id)
         try:
             registry.transition(
                 CandidateState.REVIEW_REQUIRED,
@@ -124,8 +129,8 @@ def _attempt_review_required_during_git_lease(
         snapshot = registry.transition(
             CandidateState.REVIEW_REQUIRED,
             event="REVIEW_REQUIRED_AFTER_GIT",
-            expected_sequence=expected_sequence,
-            expected_state=CandidateState.REGISTERING,
+            expected_sequence=expected_sequence + 1,
+            expected_state=CandidateState.REGISTERED,
         )
         result_queue.put(("actor-b", "review-required", snapshot.sequence))
     except BaseException as error:
@@ -430,6 +435,26 @@ class CandidateRegistryTests(unittest.TestCase):
             registry.transition(CandidateState.OWNER_OWNED, event="AUTOMATIC_HANDOFF")
         self.assertEqual(registry.current().state, CandidateState.READY_FOR_OWNER_REVIEW)
 
+    def test_replay_rejects_owner_owned_without_explicit_open_event(self):
+        registry = self.create()
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(
+            CandidateState.REGISTERING, event="REGISTERING_INTENT_DURABLE", data=self.registering()
+        )
+        registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+        registry.transition(CandidateState.APPLYING, event="APPLY_STARTED")
+        registry.transition(CandidateState.READY_FOR_OWNER_REVIEW, event="CANDIDATE_READY")
+        registry.transition(CandidateState.OWNER_OWNED, event="OWNER_OPENED_CANDIDATE")
+        path = self.store / "candidate-001" / "record-00000000000000000006.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["event"] = "AUTOMATIC_HANDOFF"
+        record["record_sha256"] = registry_module._record_digest(record)
+        with self.assertRaisesRegex(RegistryCorrupt, "OWNER_OPENED_CANDIDATE"):
+            registry._validate_record(
+                record, sequence=6, previous_sha=record["previous_record_sha256"],
+                previous_state=CandidateState.READY_FOR_OWNER_REVIEW,
+            )
+
     def test_candidate_id_is_portable_for_git_and_windows_filesystems(self):
         for invalid in ("UPPERCASE", "a..b", "candidate.lock", "CON", "bad@{id"):
             with self.subTest(candidate_id=invalid):
@@ -537,6 +562,71 @@ class CandidateRegistryTests(unittest.TestCase):
         )
         self.assertEqual(committed.sequence, 1)
 
+    def test_open_reports_registry_busy_while_writer_transaction_is_active(self):
+        registry = self.create()
+        context = multiprocessing.get_context("spawn")
+        acquired = context.Event()
+        release = context.Event()
+        results = context.Queue()
+        actor = context.Process(
+            target=_hold_writer_lock_in_process,
+            args=(str(self.store), "candidate-001", acquired, release, results),
+        )
+        actor.start()
+        try:
+            self.assertTrue(acquired.wait(timeout=20), "Actor A did not acquire the writer lock.")
+            with self.assertRaises(RegistryBusy):
+                CandidateRegistry.open(self.store, "candidate-001")
+        finally:
+            release.set()
+            actor.join(timeout=20)
+            if actor.is_alive():
+                actor.terminate()
+                actor.join(timeout=5)
+        self.assertEqual(actor.exitcode, 0)
+        self.assertEqual(results.get(timeout=5), ("holder", "released"))
+
+    def test_open_reports_busy_during_initial_record_publication(self):
+        entered = threading.Event()
+        release = threading.Event()
+        result = {}
+        original = CandidateRegistry._append_record
+
+        def pause_initial_record(registry, **kwargs):
+            if kwargs.get("sequence") == 0:
+                entered.set()
+                if not release.wait(timeout=20):
+                    raise TimeoutError("Timed out holding initial record publication.")
+            return original(registry, **kwargs)
+
+        def create_registry():
+            registry = None
+            try:
+                registry = CandidateRegistry.create(
+                    self.store, "candidate-create-race",
+                    request={"mission_id": "create-race"},
+                )
+                registry.close()
+                result["created"] = True
+            except BaseException as error:
+                result["error"] = error
+            finally:
+                if registry is not None:
+                    registry.close()
+
+        with patch.object(CandidateRegistry, "_append_record", pause_initial_record):
+            creator = threading.Thread(target=create_registry)
+            creator.start()
+            self.assertTrue(entered.wait(timeout=20), "Creator did not enter initial record publication.")
+            try:
+                with self.assertRaises(RegistryBusy):
+                    CandidateRegistry.open(self.store, "candidate-create-race")
+            finally:
+                release.set()
+                creator.join(timeout=20)
+        self.assertFalse(creator.is_alive())
+        self.assertTrue(result.get("created"), repr(result.get("error")))
+
     def test_review_required_transition_cannot_cross_a_git_mutation_lease(self):
         registry = self.create()
         registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
@@ -550,6 +640,7 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertEqual(registering.sequence, 2)
 
         context = multiprocessing.get_context("spawn")
+        registry_ready = context.Event()
         lease_started = context.Event()
         release_lease = context.Event()
         results = context.Queue()
@@ -557,10 +648,11 @@ class CandidateRegistryTests(unittest.TestCase):
             target=_attempt_review_required_during_git_lease,
             args=(
                 str(self.store), "candidate-001", registering.sequence,
-                lease_started, release_lease, results,
+                registry_ready, lease_started, release_lease, results,
             ),
         )
         actor_b.start()
+        self.assertTrue(registry_ready.wait(timeout=20), "Actor B did not open the registry before the lease.")
         mutation_effect = []
         effect_marker = self.candidate_path / "simulated-git-mutation.bin"
         try:
@@ -572,6 +664,13 @@ class CandidateRegistryTests(unittest.TestCase):
                 self.assertFalse(effect_marker.exists())
                 effect_marker.write_bytes(b"git-effect-completed-under-lease")
                 mutation_effect.append(("git-effect-completed", lease.sequence))
+                registered = registry.transition(
+                    CandidateState.REGISTERED,
+                    event="WORKTREE_REGISTERED",
+                    expected_sequence=registering.sequence,
+                    expected_state=CandidateState.REGISTERING,
+                )
+                self.assertEqual(registered.sequence, registering.sequence + 1)
         finally:
             release_lease.set()
             actor_b.join(timeout=20)

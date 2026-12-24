@@ -14,7 +14,9 @@ from filesystem import (
     FilesystemIdentityError,
     FilesystemIntegrityError,
     SafeDirectory,
+    SafeFile,
     atomic_write_no_replace,
+    same_filesystem_mount,
 )
 
 
@@ -91,13 +93,68 @@ class FilesystemTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux parent write policy only.")
     def test_create_directory_exclusive_fails_closed_for_group_writable_parent(self):
+        from unittest.mock import patch
+
         shared = self.path / "shared-writable-parent"
         shared.mkdir(mode=0o700)
         shared.chmod(0o770)
         with SafeDirectory.open(shared) as parent:
-            with self.assertRaisesRegex(FilesystemCapabilityError, "not writable by group or others"):
-                parent.create_directory_exclusive("must-not-exist")
+            with patch("filesystem._linux_group_is_private_to_user", return_value=False):
+                with self.assertRaisesRegex(FilesystemCapabilityError, "group-write is allowed only"):
+                    parent.create_directory_exclusive("must-not-exist")
         self.assertFalse((shared / "must-not-exist").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux UPG directory policy only.")
+    def test_create_directory_exclusive_accepts_verified_private_upg_parent(self):
+        import filesystem
+
+        gid = os.stat(self.path).st_gid
+        if not filesystem._linux_group_is_private_to_user(gid):
+            self.skipTest("The hosted account does not have a demonstrably single-user primary group.")
+        self.path.chmod(0o775)
+        with SafeDirectory.open(self.path) as parent:
+            with parent.create_directory_exclusive("private-upg-child") as child:
+                self.assertEqual(child.identity.kind, "directory")
+        self.assertTrue((self.path / "private-upg-child").is_dir())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount traversal qualification only.")
+    def test_absolute_open_can_resolve_a_mountpoint_but_child_open_cannot_cross_it(self):
+        target = Path("/dev/shm")
+        if not target.is_dir():
+            self.skipTest("/dev/shm is unavailable on this Linux runner.")
+        with SafeDirectory.open("/") as root, SafeDirectory.open("/dev") as dev:
+            with SafeDirectory.open(target) as opened:
+                self.assertEqual(opened.filesystem_name, "tmpfs")
+                if not same_filesystem_mount(dev.identity, opened.identity):
+                    with self.assertRaisesRegex(FilesystemCapabilityError, "Cross-volume"):
+                        dev.open_directory("shm")
+            if not same_filesystem_mount(root.identity, dev.identity):
+                with self.assertRaisesRegex(FilesystemCapabilityError, "Cross-volume"):
+                    root.open_directory("dev")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux overlayfs identity semantics only.")
+    def test_mount_comparison_does_not_weaken_overlay_copy_up_object_identity(self):
+        lower = FileIdentity("linux", "0:42:9001", "123", "456", "file", 1, 1)
+        upper = FileIdentity("linux", "0:58:9001", "123", "456", "file", 1, 1)
+        self.assertTrue(same_filesystem_mount(lower, upper))
+        self.assertFalse(lower.same_object(upper))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux FD leak qualification only.")
+    def test_failed_safe_file_and_directory_authentication_close_fd(self):
+        hardlink = self.path / "hardlink-target"
+        hardlink.write_bytes(b"payload")
+        os.link(hardlink, self.path / "hardlink-alias")
+        fd = os.open(self.path / "hardlink-alias", os.O_RDONLY)
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(FilesystemIntegrityError):
+            SafeFile(self.root, "hardlink-alias", fd)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+        fd = os.open(hardlink, os.O_RDONLY)
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(FilesystemIntegrityError):
+            SafeDirectory._from_handle(fd, str(hardlink))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
@@ -380,10 +437,15 @@ class FilesystemTests(unittest.TestCase):
         target = self.path / "junction-target"
         target.mkdir()
         junction = self.path / "junction-link"
-        command = f'mklink /J "{junction}" "{target}"'
-        result = subprocess.run(["cmd.exe", "/c", command], capture_output=True, text=True)
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(target)],
+            capture_output=True, text=True, check=False,
+        )
         if result.returncode != 0:
-            self.skipTest("The Windows runner could not create an NTFS junction.")
+            self.fail(
+                "mklink /J failed; Junction qualification must not be skipped. "
+                f"returncode={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
+            )
         with self.assertRaises(FilesystemIntegrityError):
             self.root.open_directory("junction-link")
 
@@ -398,11 +460,16 @@ class FilesystemTests(unittest.TestCase):
         os.rename(self.path / "parent", moved)
 
         junction = self.path / "parent"
-        command = f'mklink /J "{junction}" "{outside}"'
-        result = subprocess.run(["cmd.exe", "/c", command], capture_output=True, text=True)
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True, text=True, check=False,
+        )
         if result.returncode != 0:
             os.rename(moved, self.path / "parent")
-            self.skipTest("The Windows runner could not create an NTFS junction.")
+            self.fail(
+                "mklink /J failed; Junction race qualification must not be skipped. "
+                f"returncode={result.returncode}; stdout={result.stdout!r}; stderr={result.stderr!r}"
+            )
         with self.assertRaises(FilesystemIdentityError):
             pinned.assert_path_binding()
 

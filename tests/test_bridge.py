@@ -872,7 +872,7 @@ class Exchange(unittest.TestCase):
         self.prepare()
         attributes = self.repo / ".git/info/attributes"
         attributes.parent.mkdir(exist_ok=True)
-        attributes.write_text("new.txt filter=bridge-test\\n", encoding="utf-8")
+        attributes.write_text("new.txt filter=bridge-test\n", encoding="utf-8")
         self.git("config", "filter.bridge-test.clean", "false")
         self.git("config", "filter.bridge-test.required", "true")
         put(self.work, "new.txt", b"content")
@@ -980,6 +980,37 @@ class Exchange(unittest.TestCase):
         self.assertIn("RuntimeError", report)
         self.assertIn("PermissionError errno=13", report)
         self.assertNotIn("private-secret", report)
+
+    def test_runtime_git_failure_keeps_owner_mapping_and_safe_correlation(self):
+        self.prepare()
+        self.git("remote", "remove", "origin")
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.git(self.repo, "remote", "get-url", "origin", runtime=runtime)
+        detail = bridge.failure_detail(caught.exception)
+        self.assertIn("origin remote", detail)
+        self.assertIn("operation_id=", detail)
+        self.assertIn("failure_kind=nonzero-exit", detail)
+        self.assertIn("git_runtime.py:execute:", detail)
+        self.assertNotIn("No such remote", detail)
+        self.assertNotIn("stderr", detail.lower())
+
+    def test_detached_head_runtime_error_maps_to_owner_guidance(self):
+        self.git("checkout", "--detach", "HEAD")
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.git(self.repo, "symbolic-ref", "--short", "HEAD", runtime=runtime)
+        self.assertIn("named mission branch", str(caught.exception))
+        self.assertIn("operation_id=", str(caught.exception))
+        self.assertIn("failure_kind=nonzero-exit", str(caught.exception))
+
+    def test_ignored_creates_controlled_runtime_when_not_injected(self):
+        self.prepare()
+        (self.repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        self.assertEqual(
+            bridge.ignored(self.repo, ["ignored.txt", "tracked.txt"], work=self.repo),
+            {"ignored.txt"},
+        )
 
     def test_reader_writer_share_entry_and_metadata_boundaries(self):
         content = {"فارسی/empty": b"", "blob": b"\x00\xff"}
