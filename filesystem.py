@@ -658,19 +658,30 @@ def _win_root_handle(path: str) -> tuple[int, str]:
         raise
 
 
+# NTFS bounds a file's attribute list, so 4 MiB is well above any real result.
+# Reaching the limit still fails closed instead of growing without end.
+_WIN_STREAM_BUFFER_INITIAL = 64 * 1024
+_WIN_STREAM_BUFFER_LIMIT = 4 * 1024 * 1024
+
+
 def _win_stream_names(handle: int) -> list[str]:
     """Enumerate named data streams from the already-open file handle."""
     api = _win_api()
     kernel = api["kernel"]
     wt = api["wintypes"]
     layout = api["FileStreamInfo"]
-    buffer_size = 64 * 1024
-    buffer = ctypes.create_string_buffer(buffer_size)
-    ok = kernel.GetFileInformationByHandleEx(
-        wt.HANDLE(handle), 7, buffer, buffer_size  # FileStreamInfo
-    )
-    if not ok:
+    buffer_size = _WIN_STREAM_BUFFER_INITIAL
+    while True:
+        buffer = ctypes.create_string_buffer(buffer_size)
+        if kernel.GetFileInformationByHandleEx(
+            wt.HANDLE(handle), 7, buffer, buffer_size  # FileStreamInfo
+        ):
+            break
         code = ctypes.get_last_error()
+        if code == 234 and buffer_size < _WIN_STREAM_BUFFER_LIMIT:  # ERROR_MORE_DATA
+            # The result is incomplete, so discard it and ask again with more room.
+            buffer_size = min(buffer_size * 4, _WIN_STREAM_BUFFER_LIMIT)
+            continue
         raise FilesystemCapabilityError(
             f"Windows handle-based stream enumeration failed (WinError {code})."
         )
