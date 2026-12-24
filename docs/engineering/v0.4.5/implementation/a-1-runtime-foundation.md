@@ -1,8 +1,8 @@
 # A-1 Runtime Foundation
 
-**Status: PARTIAL — source implementation advanced; runtime qualification NOT PERFORMED.**
+**Status: IMPLEMENTED. Execution evidence is in the [qualification matrix](../verification/qualification-matrix.md).**
 
-This record describes the committed source implementation on `feat/v0.4.5-hybrid-candidate-lifecycle`. It does not claim that the current source has passed execution or platform qualification.
+This record describes the first A-1 implementation on `feat/v0.4.5-hybrid-candidate-lifecycle`. Its `NOT RUN` entries belong to that snapshot. Process-tree containment, which it lists as outside its scope, was added later in `linux_runtime.py` and `windows_runtime.py`.
 
 ## Implemented source controls
 

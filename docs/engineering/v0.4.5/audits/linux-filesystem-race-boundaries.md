@@ -44,7 +44,15 @@ The backend now:
 
 The deterministic file and directory regression tests replace the checked source name exactly after the identity check and before `renameat2`. Each test requires a surfaced identity failure and verifies that the pinned original and replacement bytes remain intact.
 
-## 4. Candidate Registry Git-mutation lease
+## 4. Removal below a checked parent
+
+`unlinkat` is atomic, but it takes a name and not a file descriptor. `bridge.remove_entry` opens every parent directory without following links, confirms the exact content through the path, and then removes the name relative to the pinned parent. A parent that is swapped for a link after the confirmation therefore cannot send the removal outside the repository. On Windows, the parent handles do not share delete access, so the swap itself fails.
+
+**Remaining boundary:** another process can still replace the *last* component between the confirmation and the removal or replacement. That edit is lost. Bridge does not claim an atomic compare-and-remove. Editors must stay paused during Direct Apply. A Candidate avoids this case, because Bridge never changes the Owner's files there.
+
+`tests/test_findings.py` swaps the parent at exactly this point for a deletion, a replacement, an addition and a rollback removal.
+
+## 5. Candidate Registry Git-mutation lease
 
 `CandidateRegistry.open()` now acquires the exclusive cross-process writer lock before reading/replaying the journal; a concurrent healthy initialization or transition is reported as `RegistryBusy`, not misclassified as recovery damage. `assert_git_mutation_allowed()` reads and validates the latest durable state while holding that same writer lock, then holds it through the caller's complete sensitive Git effect.
 

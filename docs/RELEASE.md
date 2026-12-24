@@ -9,7 +9,7 @@ The only active release version authority is `pyproject.toml`. `bridge.py`, `uv.
 
 Published tags and assets are immutable in this process. Do not retry publication blindly after an ambiguous failure. Inspect GitHub Releases, tag, workflow log and assets first. If a release is defective, keep the evidence, stop promotion, publish a corrected next version; do not silently replace the existing asset.
 
-The checksum file provides a file-integrity check, not an independent authenticity/signature proof. The current release process has no SBOM or external registry, since runtime dependencies are empty and the only channel is GitHub Releases. After publication, Windows local Owner acceptance (Explorer download/extract/launch and a real repository round) remains distinct from runner tests.
+The checksum file provides a file-integrity check, not an independent authenticity/signature proof. The current release process has no SBOM or external registry, since runtime dependencies are empty and the only channel is GitHub Releases. After publication, Windows local Owner acceptance (Explorer download/extract/launch and a real repository round) remains distinct from runner tests. `python tests/qualify_github_desktop.py owner <extracted folder>` checks the Candidate handoff with the installed GitHub Desktop.
 
 ## Windows quick start (فارسی)
 
