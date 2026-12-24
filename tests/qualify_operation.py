@@ -75,6 +75,7 @@ def gui_operation(gui, path=None, *, apply=False, sync=False, button=None):
 def candidate_rounds(lab, owner, repo, gui):
     """From main, both product paths give a separate checkout and change nothing else."""
     git(repo, "switch", "-q", "-c", "main")
+    git(repo, "remote", "set-url", "origin", "https://example.invalid/owner/repo.git")
     base = {name: data for name, data in read_files(repo).items() if not name.startswith("private/")}
     before = (read_files(repo), git(repo, "rev-parse", "HEAD"), (repo / ".git/index").read_bytes())
     snap, work, mission = (lab / "candidate" / name for name in ("snapshot.zip", "work", "mission.zip"))
@@ -84,7 +85,13 @@ def candidate_rounds(lab, owner, repo, gui):
     (work / "note").write_bytes(b"from a Candidate\n")
     cli(owner, "mission", snap, work, "Candidate round", mission)
     expected = base | {"note": b"from a Candidate\n"}
+    # An ignored private file would silently be missing from a standalone repository.
+    refusal = cli(owner, "patch-candidate", repo, mission, code=3)
+    assert "ignored local files" in refusal and "private/" in refusal
     for command, label in (("apply", "Folder "), ("patch-candidate", "You own this repository: ")):
+        if command == "patch-candidate":
+            (repo / "private").rename(lab / "candidate/private")
+            before = (read_files(repo), *before[1:])
         if gui and command == "apply":
             report = gui_operation(gui, mission, apply=True)
         elif gui:
