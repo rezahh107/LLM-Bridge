@@ -1,4 +1,5 @@
 """Release identity, integrity, and failure tests using disposable Git commits."""
+import ast
 import hashlib
 import importlib.util
 import re
@@ -26,7 +27,10 @@ class ReleasePackage(unittest.TestCase):
         self.directory = Path(temp.name).resolve()
         self.repo = self.directory / "fixture"
         self.repo.mkdir()
-        for name in ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
+        for name in ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "filesystem.py",
+                     "journal_store.py", "candidate_registry.py", "linux_runtime.py",
+                     "windows_runtime.py", "git_metadata.py", "source_snapshot.py", "verification.py",
+                     "mission_candidate.py", "patch_candidate.py", "pyproject.toml", "uv.lock",
                      ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt",
                      "CHANGELOG.md", "RELEASE_NOTES.md"):
             data = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT)
@@ -226,6 +230,32 @@ class ReleasePackage(unittest.TestCase):
                         mutated.writestr(name, data)
                 self.checksum(bad)
                 self.verify(bad, reason)
+
+    def test_package_has_every_imported_module_and_nothing_private(self):
+        """Compare with the real import graph, so a new module cannot be forgotten."""
+        committed = set(subprocess.check_output(
+            ["git", "ls-tree", "--name-only", "HEAD"], cwd=ROOT, text=True).split())
+        needed, pending = set(), ["app.py"]
+        while pending:
+            name = pending.pop()
+            if name in needed:
+                continue
+            needed.add(name)
+            source = subprocess.check_output(
+                ["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT).decode("utf-8")
+            modules = set(re.findall(r'candidate_module\("(\w+)"\)', source))
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Import):
+                    modules.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    modules.add(node.module)
+            pending += [f"{module}.py" for module in modules if f"{module}.py" in committed]
+        with zipfile.ZipFile(self.build()) as archive:
+            names = {name.split("/", 1)[1] for name in archive.namelist()}
+        self.assertEqual({name for name in names if name.endswith(".py")}, needed)
+        self.assertEqual(names - needed, {
+            "Launch.cmd", "pyproject.toml", "uv.lock", ".python-version", "README.md",
+            "SPECIALIST.md", "LICENSE", "SOURCE.txt"})
 
     def test_missing_member_rejected_by_both_boundaries(self):
         archive = self.build()

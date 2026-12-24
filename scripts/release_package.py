@@ -15,7 +15,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from git_runtime import GitRepositoryContext, GitRuntime, GitRuntimeError
-CONTENTS = ("Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "pyproject.toml", "uv.lock",
+# Every module that the packaged product imports. Name them; never copy "*.py".
+RUNTIME_MODULES = (
+    "app.py", "bridge.py", "git_runtime.py", "filesystem.py", "journal_store.py",
+    "candidate_registry.py", "linux_runtime.py", "windows_runtime.py", "git_metadata.py",
+    "source_snapshot.py", "verification.py", "mission_candidate.py", "patch_candidate.py",
+)
+CONTENTS = ("Launch.cmd", *RUNTIME_MODULES, "pyproject.toml", "uv.lock",
             ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
 VERSION_DOCUMENTS = ("CHANGELOG.md", "RELEASE_NOTES.md")
 
