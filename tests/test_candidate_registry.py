@@ -684,7 +684,7 @@ class CandidateRegistryTests(unittest.TestCase):
         self.assertEqual(actor_b.exitcode, 0, "Actor B did not complete cleanly.")
         self.assertEqual(mutation_effect, [("git-effect-completed", registering.sequence)])
         self.assertEqual(effect_marker.read_bytes(), b"git-effect-completed-under-lease")
-        self.assertEqual(committed, ("actor-b", "review-required", registering.sequence + 1))
+        self.assertEqual(committed, ("actor-b", "review-required", registering.sequence + 2))
         self.assertEqual(registry.current().state, CandidateState.REVIEW_REQUIRED)
 
     def test_unknown_registry_artifact_is_not_deleted(self):

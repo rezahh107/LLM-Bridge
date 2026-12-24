@@ -156,6 +156,45 @@ class FilesystemTests(unittest.TestCase):
             SafeDirectory._from_handle(fd, str(hardlink))
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
+    @unittest.skipUnless(os.name == "nt", "Windows native-handle release qualification only.")
+    def test_windows_authentication_failures_close_owned_handles(self):
+        import ctypes
+        from ctypes import wintypes
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import filesystem
+
+        kernel = SimpleNamespace(
+            CreateFileW=Mock(return_value=12345),
+            CloseHandle=Mock(return_value=1),
+        )
+        api = {"kernel": kernel, "wintypes": wintypes}
+
+        with patch.object(filesystem, "_win_api", return_value=api), patch.object(
+            filesystem, "_win_identity", return_value=object()
+        ), patch.object(
+            filesystem, "_win_filesystem_name", side_effect=FilesystemCapabilityError("injected fs query failure")
+        ):
+            with self.assertRaises(FilesystemCapabilityError):
+                filesystem._win_root_handle("C:\\temp")
+        self.assertEqual(kernel.CloseHandle.call_count, 1)
+
+        kernel.CloseHandle.reset_mock()
+        with patch.object(filesystem, "_win_api", return_value=api), patch.object(
+            filesystem, "_win_identity", side_effect=FilesystemIntegrityError("injected directory identity failure")
+        ):
+            with self.assertRaises(FilesystemIntegrityError):
+                SafeDirectory._from_handle(23456, "C:\\temp")
+        self.assertEqual(kernel.CloseHandle.call_count, 1)
+
+        kernel.CloseHandle.reset_mock()
+        with patch.object(filesystem, "_win_api", return_value=api), patch.object(
+            filesystem, "_win_identity", side_effect=FilesystemIntegrityError("injected file identity failure")
+        ):
+            with self.assertRaises(FilesystemIntegrityError):
+                SafeFile(self.root, "untrusted.bin", 34567)
+        self.assertEqual(kernel.CloseHandle.call_count, 1)
+
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
         self.assertTrue(self.root.identity.file_id)

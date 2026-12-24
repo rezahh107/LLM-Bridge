@@ -863,8 +863,10 @@ class Exchange(unittest.TestCase):
         self.make()
         before = tree(self.repo)
         with bridge.GitRuntime() as runtime:
-            with self.assertRaisesRegex(bridge.Rejected, "Planned Git Attributes"):
+            with self.assertRaisesRegex(bridge.Rejected, "content filter") as caught:
                 bridge.apply(self.repo, self.output, operational=self.operational, runtime=runtime)
+        self.assertIn("operation_id=", str(caught.exception))
+        self.assertIn("failure_kind=content-filter", str(caught.exception))
         self.assertEqual(tree(self.repo), before)
         self.assertFalse((self.repo / ".gitattributes").exists())
 

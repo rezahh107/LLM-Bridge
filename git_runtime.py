@@ -624,7 +624,14 @@ class GitRuntime:
                                     attribute.decode("ascii", "replace")))
         if unsupported:
             details = ", ".join(f"{path}:{attribute}" for path, attribute in sorted(set(unsupported)))
-            raise GitRuntimeError(f"Unsupported Git Attributes require review before object hashing: {details}")
+            failure_code = (
+                "content-filter" if any(attribute == "filter" for _, attribute in unsupported)
+                else "unsupported-attributes"
+            )
+            raise GitRuntimeError(
+                f"Unsupported Git Attributes require review before object hashing: {details}",
+                record=checked.record, failure_code=failure_code,
+            )
 
     def close(self):
         """Remove the private Runtime environment after all operations have finished."""

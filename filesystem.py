@@ -211,6 +211,9 @@ def _linux_statx(fd: int) -> tuple[str, str, int]:
         raise FilesystemCapabilityError(
             "The filesystem does not expose birth time and mount identity; durable identity cannot be proven."
         )
+    # Device identity remains part of the durable object identity. Mount-only
+    # equivalence is handled separately by same_filesystem_mount(); a copy-up
+    # that changes backing-device identity therefore cannot compare as same_object.
     volume = f"{result.dev_major}:{result.dev_minor}:{result.mnt_id}"
     generation_ns = result.btime.tv_sec * 1_000_000_000 + result.btime.tv_nsec
     return volume, str(result.ino), generation_ns
@@ -227,7 +230,11 @@ def same_filesystem_mount(left: FileIdentity, right: FileIdentity) -> bool:
     if left.platform != right.platform:
         return False
     if left.platform == "linux":
-        return left.volume_id.rsplit(":", 1)[-1] == right.volume_id.rsplit(":", 1)[-1]
+        left_parts = left.volume_id.split(":")
+        right_parts = right.volume_id.split(":")
+        if len(left_parts) != 3 or len(right_parts) != 3:
+            return left.volume_id == right.volume_id
+        return left_parts[2] == right_parts[2]
     return left.volume_id == right.volume_id
 
 

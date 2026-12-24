@@ -85,7 +85,7 @@ def diagnostic(error):
             if error.record is not None:
                 fields.extend((
                     f"operation_id={error.record.operation_id}",
-                    f"failure_kind={error.record.failure_kind or 'unknown'}",
+                    f"failure_kind={error.failure_code or error.record.failure_kind or 'unknown'}",
                 ))
             elif error.failure_code:
                 fields.append(f"failure_kind={error.failure_code}")
@@ -227,7 +227,7 @@ def _runtime_git_failure(command, error):
     if record is not None:
         reason += (
             f" (operation_id={record.operation_id}, "
-            f"failure_kind={record.failure_kind or 'unknown'})."
+            f"failure_kind={error.failure_code or record.failure_kind or 'unknown'})."
         )
     return reason
 
