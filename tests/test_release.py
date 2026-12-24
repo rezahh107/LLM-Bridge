@@ -105,7 +105,7 @@ class ReleasePackage(unittest.TestCase):
         self.assertEqual(project_packages[0]["version"], "0.4.4")
         self.assertIn('VERSION = "0.4.4"', bridge_source)
         self.assertTrue(readme.startswith("# LLM Bridge v0.4.4" + chr(10)))
-        self.assertRegex(changelog, r"(?m)^## [0.4.4](?:s|$)")
+        self.assertTrue(any(line.startswith("## [0.4.4]") for line in changelog.splitlines()))
         self.assertTrue(release_notes.startswith("# LLM Bridge v0.4.4" + chr(10)))
 
     def test_check_version_rejects_misaligned_version_documents(self):
