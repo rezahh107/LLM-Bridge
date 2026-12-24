@@ -81,14 +81,25 @@ def diagnostic(error):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", kind):
             kind = "Exception"
         fields = [kind]
+        if isinstance(error, GitRuntimeError):
+            if error.record is not None:
+                fields.extend((
+                    f"operation_id={error.record.operation_id}",
+                    f"failure_kind={error.record.failure_kind or 'unknown'}",
+                ))
+            elif error.failure_code:
+                fields.append(f"failure_kind={error.failure_code}")
         if isinstance(error, OSError):
             for name in ("errno", "winerror"):
                 code = getattr(error, name, None)
                 if type(code) is int:
                     fields.append(f"{name}={code}")
+        runtime_file = str(Path(__file__).with_name("git_runtime.py"))
         frames = [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
                   for frame in traceback.extract_tb(error.__traceback__)
-                  if frame.filename in (str(Path(__file__)), str(Path(__file__).with_name("app.py")))]
+                  if frame.filename in (
+                      str(Path(__file__)), str(Path(__file__).with_name("app.py")), runtime_file
+                  )]
         if frames:
             fields.append("at " + " → ".join(frames[-4:]))
         details.append(" ".join(fields))
@@ -98,6 +109,8 @@ def diagnostic(error):
 
 def failure_detail(error):
     if isinstance(error, Rejected):
+        if isinstance(error.__cause__, GitRuntimeError):
+            return f"{error} {diagnostic(error.__cause__)}"
         return str(error)
     return diagnostic(error)
 
@@ -199,6 +212,26 @@ def git_executable():
     raise Rejected("Git is required. Install Git for Windows or GitHub Desktop.")
 
 
+def _runtime_git_failure(command, error):
+    reason = {
+        "detached-head": "Switch to a named mission branch in GitHub Desktop.",
+        "missing-origin": "The checkout needs an origin remote. Configure origin in GitHub Desktop.",
+        "content-filter": "A configured Git content filter failed. Ask the specialist to review the repository attributes.",
+        "line-ending-policy": "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes.",
+    }.get(error.failure_code)
+    if reason is None and "filter" in str(error).lower():
+        reason = "The repository uses a Git content filter that Bridge cannot safely apply."
+    if reason is None:
+        reason = f"Git {command} failed under the controlled Runtime. Check the selected checkout in GitHub Desktop."
+    record = error.record
+    if record is not None:
+        reason += (
+            f" (operation_id={record.operation_id}, "
+            f"failure_kind={record.failure_kind or 'unknown'})."
+        )
+    return reason
+
+
 def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False,
         runtime=None, profile="read-only", repository_context=None, config_overrides=(),
         expected_postconditions=()):
@@ -212,7 +245,7 @@ def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, nonin
                 repository_context=repository_context,
             )
         except GitRuntimeError as error:
-            raise Rejected(f"Git {args[0]} failed under the controlled Runtime: {error}") from error
+            raise Rejected(_runtime_git_failure(args[0], error)) from error
         return result.stdout
 
     if not str(profile).startswith("sync-"):
@@ -263,27 +296,23 @@ def nul(data):
 def ignored(repo, paths, *, work=None, runtime=None):
     if not paths:
         return set()
+    if runtime is None:
+        with GitRuntime() as owned_runtime:
+            return ignored(repo, paths, work=work, runtime=owned_runtime)
     payload = "\0".join([*paths, ""]).encode()
-    if runtime is not None:
-        context = None
-        overrides = ()
-        if work is not None:
-            context = GitRepositoryContext(resolve_git_directory(repo), work)
-            overrides = (
-                ConfigOverride("core.excludesFile", os.devnull, "Bridge temporary ignore isolation"),
-                ConfigOverride("core.ignoreCase", "false", "Bridge temporary ignore semantics"),
-            )
-        return set(nul(git(
-            repo, "check-ignore", "--no-index", "-z", "--stdin",
-            input_data=payload, allowed=(0, 1), runtime=runtime,
-            repository_context=context, config_overrides=overrides,
-        )))
-    args = ["check-ignore", "--no-index", "-z", "--stdin"]
+    context = None
+    overrides = ()
     if work is not None:
-        args.insert(0, f"--work-tree={work}")
-        args.insert(0, f"--git-dir={resolve_git_directory(repo)}")
-        args[:0] = ["-c", f"core.excludesFile={os.devnull}", "-c", "core.ignoreCase=false"]
-    return set(nul(git(repo, *args, input_data=payload, allowed=(0, 1))))
+        context = GitRepositoryContext(resolve_git_directory(repo), work)
+        overrides = (
+            ConfigOverride("core.excludesFile", os.devnull, "Bridge temporary ignore isolation"),
+            ConfigOverride("core.ignoreCase", "false", "Bridge temporary ignore semantics"),
+        )
+    return set(nul(git(
+        repo, "check-ignore", "--no-index", "-z", "--stdin",
+        input_data=payload, allowed=(0, 1), runtime=runtime,
+        repository_context=context, config_overrides=overrides,
+    )))
 
 
 def identity(document):
@@ -336,7 +365,7 @@ def git_state(repo, *, clean, runtime=None, profile="read-only"):
             try:
                 runtime.preflight_attributes(paths, cwd=repo)
             except GitRuntimeError as error:
-                raise Rejected(f"Tracked Git Attributes are not supported: {error}") from error
+                raise Rejected(_runtime_git_failure("attributes", error)) from error
         if run("status", "--porcelain=v1", "-z", "--untracked-files=all",
                "--ignore-submodules=none"):
             raise Rejected("Repository has uncommitted changes. Preserve them in GitHub Desktop first.")
@@ -964,7 +993,7 @@ def preflight_expected_attributes(repo, expected, runtime):
                 repository_context=GitRepositoryContext(resolve_git_directory(repo), worktree),
             )
         except GitRuntimeError as error:
-            raise Rejected(f"Planned Git Attributes are not supported: {error}") from error
+            raise Rejected(_runtime_git_failure("attributes", error)) from error
 
 
 def git_blob(data, algorithm):

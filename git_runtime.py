@@ -18,9 +18,31 @@ from uuid import uuid4
 
 
 class GitRuntimeError(RuntimeError):
-    def __init__(self, message: str, *, record: OperationRecord | None = None):
+    def __init__(
+        self, message: str, *, record: OperationRecord | None = None,
+        failure_code: str | None = None,
+    ):
         super().__init__(message)
         self.record = record
+        self.failure_code = failure_code
+
+
+def _classify_git_failure(command: str, stderr: bytes) -> str | None:
+    """Return a small allowlisted UX code; never retain or expose raw stderr."""
+    detail = stderr.lower()
+    if b"filter" in detail:
+        return "content-filter"
+    if b"would be replaced by" in detail or b"safecrlf" in detail:
+        return "line-ending-policy"
+    if command == "symbolic-ref" or b"not currently on a branch" in detail:
+        return "detached-head"
+    if command == "remote" and (b"no such remote" in detail or b"unknown remote" in detail):
+        return "missing-origin"
+    if command == "fetch" and (
+        b"no such remote" in detail or b"does not appear to be a git repository" in detail
+    ):
+        return "missing-origin"
+    return None
 
 
 @dataclass(frozen=True)
@@ -168,7 +190,10 @@ def resolve_git_directory(work_tree: str | Path) -> Path:
         if backlink.is_symlink() or not backlink.is_file():
             raise ValueError("The linked-worktree Git directory has no regular backlink.")
         target = backlink.read_text(encoding="utf-8").strip()
-        if not target or Path(target).resolve() != marker.resolve():
+        backlink_target = Path(target) if target else Path()
+        if (not target
+                or (backlink_target if backlink_target.is_absolute()
+                    else git_dir / backlink_target).resolve() != marker.resolve()):
             raise ValueError("The linked-worktree Git pointer and backlink do not agree.")
         return git_dir
     except (OSError, UnicodeError) as error:
@@ -469,8 +494,8 @@ class GitRuntime:
             if probe.returncode or not match:
                 raise GitRuntimeError("Git returned an unrecognized version.")
             version = tuple(map(int, match.groups()))
-            if version < (2, 36, 0):
-                raise GitRuntimeError("Git 2.36.0+ is required by the Bridge Git Runtime contract.")
+            if version < (2, 40, 0):
+                raise GitRuntimeError("Git 2.40.0+ is required by the Bridge Git Runtime contract.")
             self.git_version = ".".join(map(str, version))
         except (OSError, subprocess.TimeoutExpired, GitRuntimeError):
             self._runtime_temp.cleanup()
@@ -873,7 +898,8 @@ class GitRuntime:
         record = make_record(spawn, effective, results, failure_kind)
         self.operation_records.append(record)
         if failure_kind is not None:
+            failure_code = _classify_git_failure(args[0], spawn.stderr)
             raise GitRuntimeError(
                 f"Git command {args[0]!r} failed ({failure_kind}, operation_id={record.operation_id}).",
-                record=record)
+                record=record, failure_code=failure_code)
         return ExecutionResult(spawn.stdout, spawn.stderr, record)

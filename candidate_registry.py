@@ -7,7 +7,7 @@ preserved and reported as recovery-required.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import threading
 from typing import Iterator
 from uuid import uuid4
 
@@ -27,6 +28,7 @@ from filesystem import (
     FilesystemIntegrityError,
     SafeDirectory,
     atomic_write_no_replace,
+    same_filesystem_mount,
     sha256_bytes,
 )
 
@@ -279,7 +281,7 @@ def _validate_registering_data(
                 with SafeDirectory.open(path) as candidate:
                     if not candidate.identity.same_object(identities["candidate_path_identity"]):
                         raise CandidateRegistryError("Candidate path identity changed before REGISTERING.")
-                    if candidate.identity.volume_id != parent.identity.volume_id:
+                    if not same_filesystem_mount(candidate.identity, parent.identity):
                         raise CandidateRegistryError("Candidate path and parent must be on the same volume.")
                     if candidate.list_names():
                         raise CandidateRegistryError(
@@ -328,6 +330,7 @@ class CandidateRegistry:
         self.directory_identity = directory_identity
         self.lock_identity = lock_identity
         self._closed = False
+        self._lease_local = threading.local()
 
     @classmethod
     def create(
@@ -403,42 +406,75 @@ class CandidateRegistry:
             raise
         registry = None
         try:
-            names = directory.list_names()
-            if any(name.startswith(".pending-") for name in names):
+            names_before_lock = directory.list_names()
+            if "writer.lock" not in names_before_lock:
+                if not names_before_lock:
+                    raise RegistryBusy(
+                        "Candidate registry initialization has not published its writer lock yet; retry open."
+                    )
                 raise RegistryRecoveryRequired(
-                    "Incomplete publication artifacts exist; preserve them for manual recovery."
+                    "Candidate registry writer lock is missing; preserve all artifacts for recovery."
                 )
-            first_name = "record-00000000000000000000.json"
-            if first_name not in names:
-                raise RegistryRecoveryRequired("Registry has no durable initial Candidate state record.")
-            with directory.open_file(first_name) as first_file:
-                first_bytes = first_file.read_all(MAX_RECORD_BYTES)
-                first_actual_identity = first_file.identity
-            first = _decode_record(first_bytes)
-            if not _file_identity_matches(first.get("record_identity"), first_actual_identity):
-                raise RegistryCorrupt("Initial record File ID/generation does not match its journal evidence.")
-            if first.get("candidate_id") != candidate_id:
-                raise RegistryCorrupt("Registry directory and Candidate ID disagree.")
-            store_identity = store.identity
-            directory_identity = directory.identity
-            if not _identity_dict_matches(first.get("store_identity"), store_identity):
-                raise RegistryCorrupt("Bridge store directory identity changed.")
-            if not _identity_dict_matches(first.get("registry_directory_identity"), directory_identity):
-                raise RegistryCorrupt("Candidate registry directory identity changed.")
-            lock_identity = FileIdentity.from_dict({
-                **first["writer_lock_identity"],
-                "size": 0,
-                "change_time_ns": 0,
-            })
-            if first.get("schema_version") != SCHEMA_VERSION or first.get("state") != CandidateState.REQUESTED.value:
-                raise RegistryCorrupt("Registry must begin with a Mission REQUESTED record.")
+            with directory.open_file("writer.lock", read_write=True) as live_lock:
+                if live_lock.read_all(max_bytes=256) != LOCK_CONTENT:
+                    raise RegistryCorrupt("Writer lock file content is invalid.")
+                live_lock_identity = live_lock.identity
+
             registry = cls(
-                store, directory, candidate_id, first["generation_id"],
-                store_identity, directory_identity, lock_identity,
+                store, directory, candidate_id, "",
+                store.identity, directory.identity, live_lock_identity,
             )
-            registry._verify_lock_file()
-            records = registry._read_records()
-            registry._verify_live_candidate_path(records[-1])
+            with registry._writer_guard():
+                names = directory.list_names()
+                if any(name.startswith(".pending-") for name in names):
+                    raise RegistryRecoveryRequired(
+                        "Incomplete publication artifacts exist; preserve them for manual recovery."
+                    )
+                first_name = "record-00000000000000000000.json"
+                if first_name not in names:
+                    if set(names) == {"writer.lock"}:
+                        raise RegistryBusy(
+                            "Candidate registry initialization has not committed its initial record yet; retry open."
+                        )
+                    raise RegistryRecoveryRequired(
+                        "Registry has no durable initial Candidate state record."
+                    )
+                with directory.open_file(first_name) as first_file:
+                    first_bytes = first_file.read_all(MAX_RECORD_BYTES)
+                    first_actual_identity = first_file.identity
+                first = _decode_record(first_bytes)
+                if not _file_identity_matches(first.get("record_identity"), first_actual_identity):
+                    raise RegistryCorrupt(
+                        "Initial record File ID/generation does not match its journal evidence."
+                    )
+                if first.get("candidate_id") != candidate_id:
+                    raise RegistryCorrupt("Registry directory and Candidate ID disagree.")
+                if not _identity_dict_matches(first.get("store_identity"), registry.store_identity):
+                    raise RegistryCorrupt("Bridge store directory identity changed.")
+                if not _identity_dict_matches(
+                    first.get("registry_directory_identity"), registry.directory_identity
+                ):
+                    raise RegistryCorrupt("Candidate registry directory identity changed.")
+                try:
+                    durable_lock_identity = FileIdentity.from_dict({
+                        **first["writer_lock_identity"],
+                        "size": 0,
+                        "change_time_ns": 0,
+                    })
+                except (TypeError, KeyError, FilesystemError) as error:
+                    raise RegistryCorrupt("Initial writer-lock identity evidence is malformed.") from error
+                if not durable_lock_identity.same_object(live_lock_identity):
+                    raise RegistryCorrupt("Initial writer-lock identity does not match the live lock file.")
+                if (first.get("schema_version") != SCHEMA_VERSION
+                        or first.get("state") != CandidateState.REQUESTED.value):
+                    raise RegistryCorrupt("Registry must begin with a Mission REQUESTED record.")
+                generation_id = first.get("generation_id")
+                if not isinstance(generation_id, str) or not generation_id:
+                    raise RegistryCorrupt("Initial Candidate generation identity is invalid.")
+                registry.generation_id = generation_id
+                registry.lock_identity = durable_lock_identity
+                records = registry._read_records()
+                registry._verify_live_candidate_path(records[-1])
             return registry
         except BaseException:
             if registry is not None:
@@ -610,7 +646,7 @@ class CandidateRegistry:
                         raise RegistryRecoveryRequired(
                             "Candidate directory identity changed; preserve all Candidate data."
                         )
-                    if candidate.identity.volume_id != parent.identity.volume_id:
+                    if not same_filesystem_mount(candidate.identity, parent.identity):
                         raise RegistryRecoveryRequired(
                             "Candidate moved across volumes; automatic recovery is prohibited."
                         )
@@ -741,6 +777,10 @@ class CandidateRegistry:
                 raise RegistryCorrupt(f"Journal {key} does not match the pinned directory/lock.")
         if not isinstance(record["event"], str) or not record["event"]:
             raise RegistryCorrupt("Journal event is invalid.")
+        if state is CandidateState.OWNER_OWNED and record["event"] != "OWNER_OPENED_CANDIDATE":
+            raise RegistryCorrupt(
+                "Mission OWNER_OWNED journal records require the OWNER_OPENED_CANDIDATE event."
+            )
         if not isinstance(record["timestamp_utc"], str) or not record["timestamp_utc"].endswith("+00:00"):
             raise RegistryCorrupt("Journal timestamp is not an explicit UTC timestamp.")
         if not isinstance(record["data"], dict):
@@ -780,7 +820,8 @@ class CandidateRegistry:
         payload = {} if data is None else data
         if not isinstance(payload, dict):
             raise CandidateRegistryError("Transition data must be a JSON object.")
-        with self._writer_guard():
+        guard = nullcontext() if getattr(self._lease_local, "active", False) else self._writer_guard()
+        with guard:
             records = self._read_records()
             latest = records[-1]
             self._verify_live_candidate_path(latest)
@@ -846,6 +887,8 @@ class CandidateRegistry:
         RegistryBusy until the effect completes and the context releases the lock.
         """
         self._ensure_open()
+        if getattr(self._lease_local, "active", False):
+            raise CandidateRegistryError("Nested Mission Git-mutation leases are not supported.")
         with self._writer_guard():
             records = self._read_records()
             snapshot = records[-1]
@@ -854,7 +897,11 @@ class CandidateRegistry:
                 raise InvalidTransition(
                     "Mission Git mutation is forbidden before durable REGISTERING."
                 )
-            yield snapshot
+            self._lease_local.active = True
+            try:
+                yield snapshot
+            finally:
+                self._lease_local.active = False
 
     def recover(self) -> CandidateSnapshot:
         """Reconstruct the latest state without modifying or cleaning any artifact."""

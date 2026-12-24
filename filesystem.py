@@ -216,6 +216,44 @@ def _linux_statx(fd: int) -> tuple[str, str, int]:
     return volume, str(result.ino), generation_ns
 
 
+def same_filesystem_mount(left: FileIdentity, right: FileIdentity) -> bool:
+    """Compare mount boundaries without weakening native object identity.
+
+    Linux volume_id retains device major/minor plus statx mnt_id. The mount ID
+    is the namespace boundary for handle-relative operations; device numbers
+    remain in FileIdentity.same_object() so overlayfs copy-up cannot silently
+    turn a different backing-layer object into the previously pinned object.
+    """
+    if left.platform != right.platform:
+        return False
+    if left.platform == "linux":
+        return left.volume_id.rsplit(":", 1)[-1] == right.volume_id.rsplit(":", 1)[-1]
+    return left.volume_id == right.volume_id
+
+
+def _linux_group_is_private_to_user(gid: int) -> bool:
+    """Return true only when the group is demonstrably exclusive to euid."""
+    try:
+        import grp
+        import pwd
+
+        owner = pwd.getpwuid(os.geteuid())
+        group = grp.getgrgid(gid)
+        if gid not in os.getgrouplist(owner.pw_name, owner.pw_gid):
+            return False
+        members = set(group.gr_mem)
+        for account in pwd.getpwall():
+            try:
+                account_groups = os.getgrouplist(account.pw_name, account.pw_gid)
+            except (OSError, KeyError):
+                return False
+            if gid in account_groups:
+                members.add(account.pw_name)
+        return members <= {owner.pw_name}
+    except (ImportError, KeyError, OSError, AttributeError):
+        return False
+
+
 def _linux_identity(fd: int) -> FileIdentity:
     info = os.fstat(fd)
     if stat.S_ISDIR(info.st_mode):
@@ -573,14 +611,17 @@ def _win_root_handle(path: str) -> tuple[int, str]:
     invalid = ctypes.c_void_p(-1).value
     if handle == invalid:
         raise _win_last_error("CreateFileW(volume root)")
-    identity = _win_identity(int(handle))
-    fs_name = _win_filesystem_name(int(handle))
-    if fs_name != "NTFS":
-        kernel.CloseHandle(handle)
-        raise FilesystemCapabilityError(
-            f"Windows Candidate state requires local NTFS; detected {fs_name!r}."
-        )
-    return int(handle), root
+    try:
+        _win_identity(int(handle))
+        fs_name = _win_filesystem_name(int(handle))
+        if fs_name != "NTFS":
+            raise FilesystemCapabilityError(
+                f"Windows Candidate state requires local NTFS; detected {fs_name!r}."
+            )
+        return int(handle), root
+    except BaseException:
+        kernel.CloseHandle(wt.HANDLE(handle))
+        raise
 
 
 def _win_stream_names(handle: int) -> list[str]:
@@ -678,13 +719,16 @@ class SafeFile:
 
     def __init__(self, parent: "SafeDirectory", name: str, handle: int):
         self.parent = parent
-        self.name = validate_component(name)
         self._handle = handle
         self._closed = False
-        self.identity = self._query_identity()
-        if self.identity.kind != "file":
+        try:
+            self.name = validate_component(name)
+            self.identity = self._query_identity()
+            if self.identity.kind != "file":
+                raise FilesystemIntegrityError("Expected a regular file.")
+        except BaseException:
             self.close()
-            raise FilesystemIntegrityError("Expected a regular file.")
+            raise
 
     def _query_identity(self) -> FileIdentity:
         if self._closed:
@@ -879,7 +923,6 @@ class SafeDirectory:
         self.filesystem_name = fs_name
         self._closed = False
         if identity.kind != "directory":
-            self.close()
             raise FilesystemIntegrityError("Expected a real directory.")
 
     @classmethod
@@ -889,9 +932,7 @@ class SafeDirectory:
         absolute = os.path.abspath(os.fspath(path))
         if os.name == "nt":
             root_handle, root_path = _win_root_handle(absolute)
-            current = cls(
-                root_handle, root_path, _win_identity(root_handle), "NTFS"
-            )
+            current = cls._from_handle(root_handle, root_path)
             try:
                 drive, tail = os.path.splitdrive(absolute)
                 components = [part for part in tail.split("\\") if part]
@@ -909,11 +950,11 @@ class SafeDirectory:
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
         flags |= getattr(os, "O_NOFOLLOW", 0)
         fd = os.open("/", flags)
-        current = cls(fd, "/", _linux_identity(fd), _linux_filesystem_name(fd))
+        current = cls._from_handle(fd, "/")
         try:
             for component in [part for part in absolute.split("/") if part]:
                 validate_component(component)
-                child = current.open_directory(component)
+                child = current._open_directory_for_path(component)
                 current.close()
                 current = child
             current.path_hint = absolute
@@ -931,19 +972,26 @@ class SafeDirectory:
         parent_identity: FileIdentity | None = None,
         delete_access: bool = False,
     ) -> "SafeDirectory":
-        if os.name == "nt":
-            identity = _win_identity(handle)
-            fs_name = _win_filesystem_name(handle)
-            if fs_name != "NTFS":
-                _win_api()["kernel"].CloseHandle(_win_api()["wintypes"].HANDLE(handle))
-                raise FilesystemCapabilityError("The directory is not on NTFS.")
-        else:
-            identity = _linux_identity(handle)
-            fs_name = _linux_filesystem_name(handle)
-        return cls(
-            handle, path_hint, identity, fs_name,
-            parent_identity=parent_identity, delete_access=delete_access,
-        )
+        try:
+            if os.name == "nt":
+                identity = _win_identity(handle)
+                fs_name = _win_filesystem_name(handle)
+                if fs_name != "NTFS":
+                    raise FilesystemCapabilityError("The directory is not on NTFS.")
+            else:
+                identity = _linux_identity(handle)
+                fs_name = _linux_filesystem_name(handle)
+            return cls(
+                handle, path_hint, identity, fs_name,
+                parent_identity=parent_identity, delete_access=delete_access,
+            )
+        except BaseException:
+            if os.name == "nt":
+                api = _win_api()
+                api["kernel"].CloseHandle(api["wintypes"].HANDLE(handle))
+            else:
+                os.close(handle)
+            raise
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -975,10 +1023,23 @@ class SafeDirectory:
             ) from error
 
     def open_directory(self, name: str, *, for_rename: bool = False) -> "SafeDirectory":
+        return self._open_directory_component(
+            name, for_rename=for_rename, allow_mount_transition=False
+        )
+
+    def _open_directory_for_path(self, name: str) -> "SafeDirectory":
+        """Open one no-follow path component while resolving an absolute root path."""
+        return self._open_directory_component(
+            name, for_rename=False, allow_mount_transition=True
+        )
+
+    def _open_directory_component(
+        self, name: str, *, for_rename: bool, allow_mount_transition: bool
+    ) -> "SafeDirectory":
         self.assert_identity()
         name = validate_component(name)
-        if type(for_rename) is not bool:
-            raise TypeError("for_rename must be a boolean.")
+        if type(for_rename) is not bool or type(allow_mount_transition) is not bool:
+            raise TypeError("Directory open flags must be booleans.")
         if os.name == "nt":
             handle = _win_nt_create_relative(
                 self._handle, name, directory=True, create=False, delete=for_rename
@@ -996,7 +1057,8 @@ class SafeDirectory:
         child = SafeDirectory._from_handle(
             handle, child_hint, parent_identity=self.identity, delete_access=for_rename
         )
-        if os.name != "nt" and child.identity.volume_id != self.identity.volume_id:
+        if (os.name != "nt" and not allow_mount_transition
+                and not same_filesystem_mount(child.identity, self.identity)):
             child.close()
             raise FilesystemCapabilityError("Cross-volume directory traversal is unsupported.")
         return child
@@ -1023,19 +1085,25 @@ class SafeDirectory:
         if os.name == "nt":
             handle = _win_nt_create_relative(self._handle, name, directory=True, create=True)
             child = SafeDirectory._from_handle(handle, child_hint, parent_identity=self.identity)
-            if child.identity.volume_id != self.identity.volume_id:
+            if not same_filesystem_mount(child.identity, self.identity):
                 child.close()
                 raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
             self.flush()
             return child
 
         parent_stat = os.fstat(self._handle)
+        group_writable = bool(parent_stat.st_mode & stat.S_IWGRP)
+        other_writable = bool(parent_stat.st_mode & stat.S_IWOTH)
+        private_group = (
+            group_writable and _linux_group_is_private_to_user(parent_stat.st_gid)
+        )
         if (parent_stat.st_uid != os.geteuid()
-                or parent_stat.st_mode & 0o022):
+                or other_writable
+                or group_writable and not private_group):
             raise FilesystemCapabilityError(
-                "Linux exclusive directory creation requires a parent owned by the "
-                "effective UID and not writable by group or others; a shared writable "
-                "parent cannot close the mkdirat-to-first-pin race."
+                "Linux exclusive directory creation requires an euid-owned parent "
+                "without other-write permission; group-write is allowed only for a "
+                "group verified to be private to the effective UID (UPG)."
             )
         try:
             os.mkdir(name, mode=0o700, dir_fd=self._handle)
@@ -1109,7 +1177,7 @@ class SafeDirectory:
                 raise FilesystemIdentityError(
                     "The created directory name no longer identifies the first pinned object."
                 )
-            if child.identity.volume_id != self.identity.volume_id:
+            if not same_filesystem_mount(child.identity, self.identity):
                 raise FilesystemCapabilityError("Cross-volume directory creation is unsupported.")
             self.flush()
             result = child
@@ -1143,7 +1211,7 @@ class SafeDirectory:
                     raise FilesystemIntegrityError("Symlink or non-regular component rejected.") from error
                 raise
         file = SafeFile(self, name, handle)
-        if file.identity.volume_id != self.identity.volume_id:
+        if not same_filesystem_mount(file.identity, self.identity):
             file.close()
             raise FilesystemCapabilityError("Cross-volume file access is unsupported.")
         return file
@@ -1161,7 +1229,7 @@ class SafeDirectory:
             except FileExistsError as error:
                 raise FilesystemConflict(f"Create-only file already exists: {name!r}.") from error
         file = SafeFile(self, name, handle)
-        if file.identity.volume_id != self.identity.volume_id:
+        if not same_filesystem_mount(file.identity, self.identity):
             file.close()
             raise FilesystemCapabilityError("Cross-volume file creation is unsupported.")
         return file
@@ -1271,8 +1339,8 @@ class SafeDirectory:
         source_identity = source.assert_identity()
         if source_identity.kind != "directory":
             raise FilesystemIntegrityError("Source handle does not identify a directory.")
-        if (source_identity.volume_id != self.identity.volume_id
-                or source_identity.volume_id != target_parent.identity.volume_id):
+        if (not same_filesystem_mount(source_identity, self.identity)
+                or not same_filesystem_mount(source_identity, target_parent.identity)):
             raise FilesystemCapabilityError("Directory rename must remain on one filesystem volume.")
         target_name = validate_component(target_name)
         if os.name == "nt":
