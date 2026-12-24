@@ -1,6 +1,6 @@
 # LLM Bridge v0.4.4
 
-LLM Bridge transfers a clean Git checkout to a specialist without GitHub access. The specialist returns a Protocol 3 mission ZIP and Bridge applies its verified file changes locally. You review and commit those changes in GitHub Desktop.
+LLM Bridge transfers a clean Git checkout to a specialist without GitHub access. The specialist returns a Protocol 3 mission ZIP. Bridge applies its verified file changes locally, or prepares them in a separate Candidate folder. You review and commit those changes in GitHub Desktop.
 
 ## Windows setup
 
@@ -11,10 +11,31 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 
 ## Run a round
 
-1. In GitHub Desktop, switch to a dedicated mission branch with a commit and an `origin` remote. Commit or otherwise preserve your existing changes before using Bridge.
+1. In GitHub Desktop, open a repository with at least one commit, on any branch. Commit or otherwise preserve your existing changes before using Bridge.
 2. In Bridge, choose **Select repository**, optionally **Sync repository**, then **Capture for specialist**. Save the ZIP outside the repository. Review the tracked files before sharing. Send the one ZIP with the change you want and any relevant decisions or acceptance criteria. The ZIP contains the snapshot with tracked project guidance, the standalone tool and its [specialist instructions](SPECIALIST.md).
-3. Select **Apply mission** and choose the returned ZIP. Leave editors and other Git operations paused while Bridge works. When Bridge reports success, review the actual changes in GitHub Desktop. **Copy commit message** copies the suggested text for GitHub Desktop. **Copy result** copies the operation, base identity, changed paths and warnings for your specialist.
+3. Select **Apply mission** and choose the returned ZIP. On `main` or `master`, Bridge leaves your checkout unchanged and prepares a [Mission Candidate](#candidates). On any other branch, it changes your checkout directly. Leave editors and other Git operations paused while Bridge works. When Bridge reports success, review the actual changes in GitHub Desktop. **Copy commit message** copies the suggested text for GitHub Desktop. **Copy result** copies the operation, base identity, changed paths and warnings for your specialist.
 4. Commit the reviewed result in GitHub Desktop and push when appropriate. For the next round, capture a fresh snapshot after the commit. Share relevant test results and decisions with the specialist.
+
+## Candidates
+
+A Candidate is a separate folder with the finished changes. Your own checkout keeps its files, branch and index. Bridge never commits, pushes or merges a Candidate.
+
+| | Mission Candidate | Patch Candidate |
+| --- | --- | --- |
+| Start it with | **Apply mission** on `main` or `master` | **Prepare Patch Candidate** on any branch |
+| What you get | A linked worktree of your repository on a new branch `bridge/mission-candidate/<id>` | An independent repository on a new branch `bridge/patch-candidate/<id>` |
+| Shared with your repository | Commits and branches | Nothing |
+| Use it when | You want to continue in the same repository | You want a copy that later Git work in your repository cannot affect |
+
+1. When Bridge reports the Candidate as ready, choose **Open Candidate folder**. For a Mission Candidate, this also records that you own it now. Bridge asks GitHub Desktop to open a Patch Candidate. If that does not happen, use **File → Add local repository** in GitHub Desktop with the reported folder.
+2. Review the changes, commit them in GitHub Desktop and publish the branch if you want a pull request.
+3. When you no longer need a Mission Candidate, remove it with `git worktree remove <folder>`. You can delete the folder of a Patch Candidate. Bridge never deletes either one.
+
+After an interruption, choose **Recover Candidates**. Bridge continues only where its records prove that this is safe. Otherwise it reports the Candidate for review and keeps every file. Pause other Git tools in the repository until the result appears.
+
+A Patch Candidate stops if your repository contains ignored local files other than known caches, because the independent copy would not contain them. A repository without a network `origin` also works. Then the Patch Candidate has no remote, and Bridge says so. Bridge keeps Candidates and its records in `%LOCALAPPDATA%\LLM-Bridge` on Windows and in `~/.local/state/llm-bridge` on Linux. Candidates need NTFS on Windows, or ext4, XFS or Btrfs on Linux.
+
+The same operations exist on the command line: `bridge.py patch-candidate <repo> <mission.zip>`, `bridge.py open-candidate <id>` and `bridge.py recover-candidates`.
 
 ## Repository sync
 
@@ -30,7 +51,7 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 - **Cleanup pending** means the result was verified and the active recovery slot still needs cleanup. Close other tools using the repository, then retry Capture in Bridge before committing. Once Capture reports uncommitted changes, review and commit the applied changes and capture again.
 - **Review required** means recovery could not be verified or Bridge could not record its verification. Keep the checkout and its private backup and share the report before committing or retrying. Bridge withholds the suggested commit message while continuation is blocked.
 
-The Apply CLI returns exit code 0 for an applied result with continuation ready and 6 for an applied result with continuation blocked. Rollback and partial operation keep their existing exit codes 5 and 4.
+The Apply CLI returns exit code 0 for an applied result with continuation ready and 6 for an applied result with continuation blocked. `patch-candidate` returns 0 for a completed handoff and 6 for a handoff that needs review. Rollback and partial operation keep their existing exit codes 5 and 4.
 
 Send an ignore-rule change in its own mission before sending additions that need the rule change. Changed files requiring an external Git content filter or a non-line-ending transformation are outside the verified local workflow. A raw-only edit that Git would erase during staging is rejected.
 
@@ -41,7 +62,9 @@ Bridge supports ordinary local checkouts on filesystems that support hard links,
 Run the same real-Git test suite locally and in CI.
 
 ```sh
-uv run --locked python -m unittest discover -s tests -v
+uv run --locked python tests/run_suite.py
 ```
 
-Each CI job builds and verifies the operational ZIP against its commit, then completes two rounds using the independently extracted Handoff tool and actual Git commits. The Windows job exercises Sync (including worker-start failure, dirty rejection and fast-forward), Capture, Apply and Clipboard in the unpacked Tk interface with controlled file selection, checks the launcher with uv-managed Python, and uses GitHub Desktop's Git binary with standalone Git absent from PATH. Explorer interaction and real collaboration remain Owner acceptance activities.
+This runs every test in parallel and fails on any skip that does not belong to the other operating system.
+
+Each CI job builds and verifies the operational ZIP against its commit, then completes two rounds using the independently extracted Handoff tool and actual Git commits. The Windows job exercises Sync (including worker-start failure, dirty rejection and fast-forward), Capture, Apply and Clipboard in the unpacked Tk interface with controlled file selection, checks the launcher with uv-managed Python, uses GitHub Desktop's Git binary with standalone Git absent from PATH, runs the native NTFS and Job Object checks, and starts the real GitHub Desktop application with a Patch Candidate. Both jobs run the two Candidate lifecycles from the operational ZIP, including process deaths. CI cannot see the Desktop window. For that, run `python tests/qualify_github_desktop.py owner <extracted folder>` on Windows. Explorer interaction and real collaboration remain Owner acceptance activities.
