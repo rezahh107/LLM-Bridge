@@ -8,7 +8,7 @@ This record describes the committed source implementation on `feat/v0.4.5-hybrid
 
 ### Git executable and process environment
 
-- The Runtime rejects Git versions below **2.36.0**.
+- The Runtime rejects Git versions below **2.40.0** (required by the `git check-attr --source=` Sync preflight contract).
 - Non-Sync Runtime operations receive a private per-Runtime `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, and temporary directory.
 - Child `PATH` is rebuilt from the selected Git executable directory, trusted adjacent Git-for-Windows runtime binaries when present, and Windows `System32`; the caller's general PATH is not inherited for these operations.
 - Windows `HOMEDRIVE` and `HOMEPATH` are aligned with the controlled home.
@@ -66,7 +66,7 @@ Spawn failure, non-zero exit, timeout, configuration-audit failure, configuratio
 
 Added/updated tests in `tests/test_git_runtime.py` cover:
 
-- Git 2.35 rejection and Git 2.36 acceptance.
+- Git 2.39 rejection and Git 2.40 acceptance.
 - Controlled HOME/XDG/TMP/PATH and effective environment evidence.
 - Preservation of the existing Sync Fetch HOME/PATH/SSH selection.
 - Include non-loading and forbidden filter/driver/credential/SSH/remote-helper configuration.
