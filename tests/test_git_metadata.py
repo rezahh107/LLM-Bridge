@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -236,7 +237,7 @@ class Recorded(MetadataCase):
         from linux_runtime import CONTAINMENT_VARIABLE, boot_identity
         with self.storage.directory("journals") as parent, JournalStore.create(
                 parent, "TEST", "t", "OPENED", {}, durability=self.storage.durability) as journal:
-            token = "ab" * 16
+            token = secrets.token_hex(16)
             journal.append("GIT_OPERATION_INTENT", {"operation": "X"})
             journal.append("GIT_PROCESS", {"operation": "X", "record": "PROCESS_CREATE_INTENT", "fields": {
                 "containment": token, "boot": boot_identity(), "supervisor": "test"}})

@@ -111,7 +111,9 @@ def contained_processes(token: str) -> list[int] | None:
     process of another program (ssh-agent, a browser) is therefore not part of it.
     A process that deliberately hides from its own user is out of scope.
     """
-    helper = os.path.basename(os.path.realpath(sys.executable))[:15]
+    # The kernel shows the name used at the start, such as the link of a virtual
+    # environment. The earlier Bridge may have used another name than this one.
+    helpers = {os.path.basename(path)[:15] for path in (sys.executable, os.path.realpath(sys.executable))}
     marker = f"{CONTAINMENT_VARIABLE}={token}".encode("ascii")
     found, uncertain = [], False
     for name in os.listdir("/proc"):
@@ -124,7 +126,7 @@ def contained_processes(token: str) -> list[int] | None:
                 program = stream.read().strip()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        related = program.startswith("git") or program == helper
+        related = program.startswith(("git", "python")) or program in helpers
         environment = _environment(name, 1 if related else 0)
         if environment is None:
             uncertain = uncertain or related
