@@ -1,9 +1,8 @@
 """Owner interface for LLM Bridge."""
-import os
+from functools import partial
 from pathlib import Path
 import queue
 import re
-import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -22,6 +21,7 @@ class App:
         self.commit_message = ""
         self.results = queue.Queue()
         self.busy = False
+        self.candidate = None  # Worker that opens the reported Candidate folder.
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         window.minsize(760, 400)
         window.protocol("WM_DELETE_WINDOW", self.close)
@@ -37,6 +37,8 @@ class App:
             ("Sync repository", self.sync),
             ("Capture for specialist", self.capture),
             ("Apply mission", self.receive),
+            ("Prepare Patch Candidate", self.patch),
+            ("Recover Candidates", self.recover),
         ):
             button = ttk.Button(row, text=label, command=action)
             button.pack(side="left", padx=(0, 8))
@@ -48,14 +50,18 @@ class App:
         self.folder = ttk.Button(footer, text="Open capture folder", command=self.open_output,
                                  state="disabled")
         self.folder.pack(side="left", padx=(0, 8))
+        self.open_candidate = ttk.Button(footer, text="Open Candidate folder",
+                                         command=lambda: self.launch(self.candidate), state="disabled")
+        self.open_candidate.pack(side="left", padx=(0, 8))
         self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
                                state="disabled")
         self.copy.pack(side="left", padx=(0, 8))
         self.copy_commit = ttk.Button(footer, text="Copy commit message",
                                       command=lambda: self.copy_text(self.commit_message), state="disabled")
         self.copy_commit.pack(side="left")
-        self.show("Select a repository on a dedicated mission branch (not main or master). "
-                  "Commit or preserve existing changes in GitHub Desktop before capture or apply.")
+        self.show("Select a repository on any branch. A mission for main or master is prepared in a "
+                  "separate Candidate folder, so your checkout stays unchanged. Commit or preserve "
+                  "existing changes in GitHub Desktop before capture or apply.")
         window.after(100, self.poll)
 
     def close(self):
@@ -103,13 +109,22 @@ class App:
             self.launch(self.capture_result, self.repo, Path(selected))
 
     def receive(self):
+        self.use_mission(self.apply_result)
+
+    def patch(self):
+        self.use_mission(self.patch_result)
+
+    def use_mission(self, operation):
         if self.repo is None:
             self.select()
         if self.repo is None:
             return
         selected = filedialog.askopenfilename(title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")])
         if selected:
-            self.launch(self.apply_result, self.repo, Path(selected))
+            self.launch(operation, self.repo, Path(selected))
+
+    def recover(self):
+        self.launch(self.recover_result)
 
     @staticmethod
     def capture_result(repo, output):
@@ -133,7 +148,7 @@ class App:
     @staticmethod
     def apply_result(repo, path):
         notices, identity = [], {}
-        commit = ""
+        commit, candidate = "", None
         try:
             with bridge.GitRuntime() as runtime:
                 applied = bridge.apply(repo, path, notify=notices.append,
@@ -141,10 +156,12 @@ class App:
         except bridge.ApplyFailed as error:
             result = str(error)
         except bridge.Rejected as error:
-            result = f"Rejected: {error}"
+            result = rejection(error)
         except Exception as error:
             result = uncertain_failure(error)
         else:
+            if applied.candidate is not None and applied.readiness is bridge.Readiness.READY:
+                candidate = partial(App.open_mission_result, applied.candidate.candidate_id)
             paths = "\n".join(f"{'A' if c.old is None else 'D' if c.new is None else 'M'} {c.path}"
                               for c in applied.changes)
             result = applied.summary() + "\n\n" + paths
@@ -152,12 +169,64 @@ class App:
                 commit = applied.commit_message
                 result += f"\n\nSuggested commit message\n{commit}"
         context = operation_context("Apply", repo, path, identity)
-        return with_notices(result + "\n\n" + context, notices), commit, None
+        return with_notices(result + "\n\n" + context, notices), commit, None, candidate
+
+    @staticmethod
+    def patch_result(repo, path):
+        identity, commit, candidate = {}, "", None
+        try:
+            with bridge.GitRuntime() as runtime:
+                report = bridge.candidate_module("patch_candidate").prepare(
+                    repo, path, describe=identity.update, runtime=runtime)
+        except bridge.Rejected as error:
+            result = rejection(error)
+        except Exception as error:
+            result = uncertain_failure(error)
+        else:
+            result = report.summary() + "\n\n" + "\n".join(f"{op} {name}" for op, name in report.changes)
+            if report.path.is_dir():
+                candidate = partial(App.open_patch_result, report.candidate_id)
+                commit = report.commit_message
+                result += f"\n\nSuggested commit message\n{commit}"
+        context = operation_context("Patch Candidate", repo, path, identity)
+        return result + "\n\n" + context, commit, None, candidate
+
+    @staticmethod
+    def open_mission_result(candidate_id):
+        """Ownership is recorded before the folder opens, and a failed open keeps it."""
+        return open_result(candidate_id, App.open_mission_result, lambda runtime: bridge.candidate_module(
+            "mission_candidate").open_candidate(candidate_id, runtime=runtime, opener=bridge.open_folder))
+
+    @staticmethod
+    def open_patch_result(candidate_id):
+        def operation(runtime):
+            report = bridge.candidate_module("patch_candidate").resume(candidate_id, runtime=runtime)
+            problem = ""
+            try:
+                bridge.open_folder(report.path)
+            except Exception as error:
+                problem = f"The folder could not be opened. Open it yourself: {report.path} ({type(error).__name__})"
+            return report, problem
+        return open_result(candidate_id, App.open_patch_result, operation)
+
+    @staticmethod
+    def recover_result():
+        try:
+            with bridge.GitRuntime() as runtime:
+                results = bridge.recover_candidates(runtime=runtime)
+        except bridge.Rejected as error:
+            report = rejection(error)
+        except Exception as error:
+            report = uncertain_failure(error)
+        else:
+            report = "\n\n".join(text for _, text in results) or "No Candidate is recorded."
+        return f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nRecover Candidates", "", None
 
     def clear_result(self):
         self.output = None
         self.clip = self.commit_message = ""
-        for button in (self.folder, self.copy, self.copy_commit):
+        self.candidate = None
+        for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
             button.configure(state="disabled")
 
     def launch(self, operation, *args):
@@ -182,7 +251,7 @@ class App:
 
     def poll(self):
         try:
-            report, self.commit_message, output = self.results.get_nowait()
+            report, self.commit_message, output, *candidate = self.results.get_nowait()
         except queue.Empty:
             pass
         else:
@@ -194,6 +263,9 @@ class App:
             if output is not None:
                 self.output = output
                 self.folder.configure(state="normal")
+            if candidate and candidate[0] is not None:
+                self.candidate = candidate[0]
+                self.open_candidate.configure(state="normal")
             for button in [*self.buttons, self.copy]:
                 button.configure(state="normal")
         self.window.after(100, self.poll)
@@ -213,12 +285,31 @@ class App:
 
     def open_output(self):
         try:
-            if os.name == "nt":
-                os.startfile(self.output)
-            else:
-                subprocess.Popen(["xdg-open", str(self.output)])
+            bridge.open_folder(self.output)
         except OSError as error:
             messagebox.showerror("Could not open folder", bridge.diagnostic(error))
+
+
+def rejection(error):
+    # A stopped Candidate reports its own state; nothing was simply refused.
+    return str(error) if getattr(error, "candidate_id", None) else f"Rejected: {error}"
+
+
+def open_result(candidate_id, action, operation):
+    commit = ""
+    try:
+        with bridge.GitRuntime() as runtime:
+            report, problem = operation(runtime)
+    except bridge.Rejected as error:
+        result = rejection(error)
+    except Exception as error:
+        result = uncertain_failure(error)
+    else:
+        commit = report.commit_message
+        result = report.summary() + (f"\n{problem}" if problem else "")
+        result += f"\n\nSuggested commit message\n{commit}"
+    result += f"\n\nLLM Bridge {bridge.VERSION}{source_label()}\nOpen Candidate · {candidate_id}"
+    return result, commit, None, partial(action, candidate_id)
 
 
 def operation_context(action, repo, path, identity):

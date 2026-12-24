@@ -176,7 +176,8 @@ class Sync(unittest.TestCase):
         self.assertIn('Upstream other:refs/heads/main', bridge.sync_repository(self.local))
         meta = bridge.snapshot(self.local, self.local.parent / 'capture.zip')
         self.assertEqual(meta['head'], new)
-        self.assertEqual(meta['origin'], unrelated)
+        # v0.4.5 Mission J: a local origin is no usable network remote.
+        self.assertEqual(meta['origin'], '')
 
     def test_remote_rewind_preserves_local_commit(self):
         new = self.advance()

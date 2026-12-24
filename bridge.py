@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -94,12 +95,9 @@ def diagnostic(error):
                 code = getattr(error, name, None)
                 if type(code) is int:
                     fields.append(f"{name}={code}")
-        runtime_file = str(Path(__file__).with_name("git_runtime.py"))
         frames = [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
                   for frame in traceback.extract_tb(error.__traceback__)
-                  if frame.filename in (
-                      str(Path(__file__)), str(Path(__file__).with_name("app.py")), runtime_file
-                  )]
+                  if Path(frame.filename).parent == Path(__file__).parent]
         if frames:
             fields.append("at " + " → ".join(frames[-4:]))
         details.append(" ".join(fields))
@@ -108,7 +106,7 @@ def diagnostic(error):
 
 
 def failure_detail(error):
-    if isinstance(error, Rejected):
+    if isinstance(error, Rejected) or getattr(error, "owner_message", False):
         if isinstance(error.__cause__, GitRuntimeError):
             return f"{error} {diagnostic(error.__cause__)}"
         return str(error)
@@ -323,11 +321,62 @@ def ignored(repo, paths, *, work=None, runtime=None):
     )))
 
 
+def network_url(url):
+    """Accept only an unambiguous, credential-free HTTPS or SSH URL."""
+    if not url or any(ord(c) <= 32 or ord(c) == 127 for c in url) or any(c in url for c in "\\?#"):
+        return False
+    host = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
+    # scp-like syntax needs a user, so "C:/path" and "host:path" stay ambiguous.
+    return any(re.fullmatch(pattern, url, re.IGNORECASE) for pattern in (
+        rf"https://{host}(?::\d+)?/\S+", rf"ssh://(?:[a-z0-9._-]+@)?{host}(?::\d+)?/\S+",
+        rf"[a-z0-9._][a-z0-9._-]*@{host}:(?!//)[^\s:]+"))
+
+
+def protected_branch(name):
+    """main and master, in any letter case, are never changed by a mission."""
+    return name.casefold() in {"main", "master"}
+
+
+def configured_origins(repo, *, runtime):
+    return nul(git(repo, "config", "--get-all", "--null", "remote.origin.url",
+                   allowed=(0, 1), runtime=runtime))
+
+
+def snapshot_origin(repo, *, runtime):
+    """Return the one usable network origin, or an empty string without guessing."""
+    urls = configured_origins(repo, runtime=runtime)
+    if len(urls) != 1:
+        return ""
+    if network_url(urls[0]):
+        # Protocol 3 refuses every "://user@" form, even without a password. The
+        # Candidate still receives such an SSH remote directly from the source.
+        return "" if re.search(r"://[^/]*@", urls[0]) else urls[0]
+    # identity() rejects embedded credentials instead of silently dropping them.
+    return urls[0] if may_hold_credentials(urls[0]) else ""
+
+
+def may_hold_credentials(origin):
+    return bool(re.search(r"://[^/]*@", origin) and not network_url(origin)
+                or re.match(r"[^/@:\s]+:[^/@\s]+@", origin))
+
+
+def require_mission_identity(repo, meta, manifest, *, runtime):
+    expected = identity(manifest)
+    if meta == expected:
+        return
+    # An older snapshot recorded any configured origin, including a local one.
+    if (meta["origin"] == "" and dict(expected, origin="") == meta
+            and configured_origins(repo, runtime=runtime)[:1] == [expected["origin"]]):
+        return
+    raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
+
+
 def identity(document):
     keys = ("repo", "origin", "head", "branch")
     if (not isinstance(document, dict) or type(document.get("version")) is not int
             or document["version"] != 3
-            or any(not isinstance(document.get(k), str) or not document[k].strip()
+            or any(not isinstance(document.get(k), str)
+                   or not document[k].strip() and (k != "origin" or document[k])
                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in document[k])
                    for k in keys)):
         raise Rejected("A valid Protocol 3 identity is required.")
@@ -354,8 +403,11 @@ def git_state(repo, *, clean, runtime=None, profile="read-only"):
         raise Rejected("Select the Git repository root.")
     if any((git_dir / name).exists() for name in IN_PROGRESS):
         raise Rejected("Finish the Git operation in progress first.")
-    meta = identity(dict(version=3, repo=repo.name,
-                         origin=run("remote", "get-url", "origin").decode().rstrip("\r\n"),
+    if str(profile).startswith("sync-"):
+        origin = run("remote", "get-url", "origin").decode().rstrip("\r\n")
+    else:
+        origin = snapshot_origin(repo, runtime=runtime)
+    meta = identity(dict(version=3, repo=repo.name, origin=origin,
                          head=run("rev-parse", "HEAD").decode().strip(),
                          branch=run("symbolic-ref", "--short", "HEAD").decode().strip()))
     if any(not entry.startswith("H ") for entry in nul(run("ls-files", "-v", "-z"))):
@@ -632,6 +684,51 @@ def sync_repository(repo, *, notify=None):
     return f"Synced by fast-forward.\n{context}\nNew HEAD {fetched}"
 
 
+def candidate_module(name):
+    """Load a Candidate module. The specialist's copy of Bridge has none."""
+    own = Path(__file__).resolve().with_name(name + ".py")
+    if not own.is_file():
+        raise Rejected("Candidates need the Owner's complete Bridge installation.")
+    module = importlib.import_module(name)
+    if Path(module.__file__).resolve() != own:
+        raise Rejected(f"Another program provides {name}. Start Bridge with Launch.cmd.")
+    return module
+
+
+def open_folder(path):
+    """Ask the desktop to show one folder. The request is not proof of a window."""
+    if os.name == "nt":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def recover_candidates(*, runtime, storage=None):
+    """Reconcile every unfinished Candidate and report all that are still present.
+
+    Interrupted work continues only where durable evidence proves that it is
+    safe. Anything else is reported for review and stays unchanged.
+    """
+    missions, patches = candidate_module("mission_candidate"), candidate_module("patch_candidate")
+    results = []
+    for name in missions.list_candidates(storage):
+        try:
+            report = missions.recover(name, runtime=runtime, storage=storage, retry=True)
+            if report.state.value != "CREATION_FAILED":
+                results.append((name, report.summary()))
+        except Exception as error:
+            results.append((name, f"Mission Candidate {name} could not be read. {failure_detail(error)}"))
+    for name in patches.list_candidates(storage):
+        try:
+            report = patches.resume(name, runtime=runtime, storage=storage)
+            if report.state.value != "OWNER_REMOVED":
+                results.append((name, report.summary()))
+        except Exception as error:
+            text = failure_detail(error)
+            results.append((name, text if name in text else f"Patch Candidate {name}: {text}"))
+    return results
+
+
 def capture_handoff(repo, output, *, notify=None, describe=None, runtime=None):
     """Bundle the unchanged Protocol 3 snapshot with the stable specialist tools."""
     if runtime is None:
@@ -724,8 +821,6 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
             return mission(snapshot_path, work, commit, output, delete=delete,
                            include=include, skip=skip, runtime=owned_runtime)
     meta, base = load_snapshot(snapshot_path)
-    if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Switch to a mission branch in GitHub Desktop.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)
@@ -833,8 +928,11 @@ class ApplyResult:
     changes: list[Change]
     commit_message: str
     readiness: Readiness
+    candidate: object | None = None  # MissionReport when main or master was selected.
 
     def summary(self):
+        if self.candidate is not None:
+            return self.candidate.summary()
         return (f"Applied and verified {len(self.changes)} changes. "
                 + self.readiness.guidance(applied=True))
 
@@ -1048,11 +1146,13 @@ def verify_commit_effect(repo, index, expected, updated, before_filters, *, runt
     return normalized
 
 
-def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None):
+def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None,
+          storage=None):
+    """Apply directly to a mission branch, or prepare a Candidate for main/master."""
     if runtime is None:
         with GitRuntime() as owned_runtime:
             return apply(repo, mission_path, operational=operational, notify=notify,
-                         describe=describe, runtime=owned_runtime)
+                         describe=describe, runtime=owned_runtime, storage=storage)
     repo = directory(repo)
     operational = Path(operational or Path(__file__).parent).resolve()
     if operational.is_relative_to(repo) or repo.is_relative_to(operational):
@@ -1062,10 +1162,28 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
     meta, index, paths = git_state(repo, clean=True, runtime=runtime)
     if describe is not None:
         describe({key: meta[key] for key in ("repo", "branch", "head")})
-    if meta != identity(manifest):
-        raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
-    if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Switch to a mission branch in GitHub Desktop.")
+    require_mission_identity(repo, meta, manifest, runtime=runtime)
+    if protected_branch(meta["branch"]):
+        return candidate_module("mission_candidate").prepare(
+            repo, mission_path, runtime=runtime, storage=storage, notify=notify,
+            operational=operational)
+    return apply_changes(repo, manifest, payload, (meta, index, paths), notify=notify, runtime=runtime)
+
+
+def require_mutable_checkout(state):
+    """Refuse every tracked-file mutation of a checkout on main or master.
+
+    This guards the mutation itself, so no caller can bypass it by choosing
+    another entry point.
+    """
+    if protected_branch(state[0]["branch"]):
+        raise Rejected("Bridge never changes files on main or master directly.")
+
+
+def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
+    """Run the one tracked-file transaction used by Direct Apply and Mission Candidates."""
+    meta, index, paths = state
+    require_mutable_checkout(state)
     verify_index_bytes(repo, index, runtime=runtime)
     base = read_tree(repo, paths)
     plan = plan_changes(manifest, payload, base)
@@ -1112,7 +1230,9 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
                 or read_tree(repo, paths) != base or ignored(repo, additions, runtime=runtime)):
             raise Rejected("Repository changed during validation.")
         for change in sorted(plan, key=lambda row: row.new is not None):
-            if git_state(repo, clean=False, runtime=runtime) != (meta, index, paths):
+            current_state = git_state(repo, clean=False, runtime=runtime)
+            require_mutable_checkout(current_state)
+            if current_state != (meta, index, paths):
                 raise Rejected("Git state changed during application.")
             mode = modes[change.path]
             full = confirm_target(repo, change.path, change.old, mode)
@@ -1200,7 +1320,8 @@ def main():
     for name, arguments in (
         ("handoff", ("repo", "output")), ("snapshot", ("repo", "output")), ("unpack", ("snapshot_path", "work")),
         ("mission", ("snapshot_path", "work", "commit", "output")),
-        ("apply", ("repo", "mission_path")),
+        ("apply", ("repo", "mission_path")), ("patch-candidate", ("repo", "mission_path")),
+        ("open-candidate", ("candidate_id",)), ("recover-candidates", ()),
     ):
         command = commands.add_parser(name)
         for argument in arguments:
@@ -1230,6 +1351,23 @@ def main():
             for path in skipped:
                 print("Skipped new ignored/cache file:", path)
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
+        elif command == "patch-candidate":
+            with GitRuntime() as runtime:
+                report = candidate_module("patch_candidate").prepare(**options, runtime=runtime)
+            print(report.summary())
+            print("Suggested commit message:", report.commit_message)
+            return 6 if report.review_required else 0
+        elif command == "open-candidate":
+            with GitRuntime() as runtime:
+                report, problem = candidate_module("mission_candidate").open_candidate(
+                    **options, runtime=runtime, opener=open_folder)
+            print(report.summary())
+            if problem:
+                print(problem)
+        elif command == "recover-candidates":
+            with GitRuntime() as runtime:
+                results = recover_candidates(runtime=runtime)
+            print("\n\n".join(text for _, text in results) or "No Candidate is recorded.")
         else:
             base_identity = {}
             with GitRuntime() as runtime:
@@ -1251,4 +1389,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Candidate modules import "bridge"; run that same module, not a second copy.
+    from bridge import main as run
+    sys.exit(run())
