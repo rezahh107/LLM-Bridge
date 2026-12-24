@@ -145,16 +145,16 @@ class FilesystemTests(unittest.TestCase):
         hardlink.write_bytes(b"payload")
         os.link(hardlink, self.path / "hardlink-alias")
         fd = os.open(self.path / "hardlink-alias", os.O_RDONLY)
-        before = len(os.listdir("/proc/self/fd"))
         with self.assertRaises(FilesystemIntegrityError):
             SafeFile(self.root, "hardlink-alias", fd)
-        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
 
         fd = os.open(hardlink, os.O_RDONLY)
-        before = len(os.listdir("/proc/self/fd"))
         with self.assertRaises(FilesystemIntegrityError):
             SafeDirectory._from_handle(fd, str(hardlink))
-        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
 
     @unittest.skipUnless(os.name == "nt", "Windows native-handle release qualification only.")
     def test_windows_authentication_failures_close_owned_handles(self):

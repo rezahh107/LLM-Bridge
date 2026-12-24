@@ -213,12 +213,20 @@ def git_executable():
 
 
 def _runtime_git_failure(command, error):
-    reason = {
-        "detached-head": "Switch to a named mission branch in GitHub Desktop.",
-        "missing-origin": "The checkout needs an origin remote. Configure origin in GitHub Desktop.",
-        "content-filter": "A configured Git content filter failed. Ask the specialist to review the repository attributes.",
-        "line-ending-policy": "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes.",
-    }.get(error.failure_code)
+    record = error.record
+    if record is not None and record.failure_kind == "config-policy":
+        # _validate_effective_configuration reports only rejected key names and
+        # source scopes, never configured values or raw stderr. Preserve this
+        # precise safe Owner diagnosis rather than replacing it with a generic
+        # content-filter message.
+        reason = str(error).split(" (operation_id=", 1)[0]
+    else:
+        reason = {
+            "detached-head": "Switch to a named mission branch in GitHub Desktop.",
+            "missing-origin": "The checkout needs an origin remote. Configure origin in GitHub Desktop.",
+            "content-filter": "A configured Git content filter failed. Ask the specialist to review the repository attributes.",
+            "line-ending-policy": "Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes.",
+        }.get(error.failure_code)
     if reason is None and "filter" in str(error).lower():
         reason = "The repository uses a Git content filter that Bridge cannot safely apply."
     if reason is None:

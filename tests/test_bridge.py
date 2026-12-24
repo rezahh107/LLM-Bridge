@@ -992,7 +992,7 @@ class Exchange(unittest.TestCase):
         detail = bridge.failure_detail(caught.exception)
         self.assertIn("origin remote", detail)
         self.assertIn("operation_id=", detail)
-        self.assertIn("failure_kind=nonzero-exit", detail)
+        self.assertIn("failure_kind=missing-origin", detail)
         self.assertIn("git_runtime.py:execute:", detail)
         self.assertNotIn("No such remote", detail)
         self.assertNotIn("stderr", detail.lower())
@@ -1004,7 +1004,7 @@ class Exchange(unittest.TestCase):
                 bridge.git(self.repo, "symbolic-ref", "--short", "HEAD", runtime=runtime)
         self.assertIn("named mission branch", str(caught.exception))
         self.assertIn("operation_id=", str(caught.exception))
-        self.assertIn("failure_kind=nonzero-exit", str(caught.exception))
+        self.assertIn("failure_kind=detached-head", str(caught.exception))
 
     def test_ignored_creates_controlled_runtime_when_not_injected(self):
         self.prepare()

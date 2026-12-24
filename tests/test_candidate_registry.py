@@ -76,7 +76,11 @@ def _attempt_registry_write_in_process(
 ):
     registry = None
     try:
-        registry = CandidateRegistry.open(store_path, candidate_id)
+        try:
+            registry = CandidateRegistry.open(store_path, candidate_id)
+        except RegistryBusy:
+            result_queue.put(("contender", "busy"))
+            return
         try:
             snapshot = registry.transition(
                 CandidateState.CREATING,

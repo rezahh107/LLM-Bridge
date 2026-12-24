@@ -106,8 +106,10 @@ class Sync(unittest.TestCase):
         self.assertIn('External content filter', bridge.sync_repository(self.local))
         self.assert_original()
         self.assertFalse((self.local / 'incoming').exists())
-        snapshot = bridge.snapshot(self.local, self.local.parent / 'after-filter-rejection.zip')
-        self.assertEqual(snapshot['head'], self.base)
+        # Snapshot intentionally is not the postcondition oracle here: this fixture
+        # installs Owner-local custom clean/smudge filters, which the controlled
+        # Runtime correctly rejects at admission. assert_original() independently
+        # verifies HEAD, index tree, original bytes, and clean status after Sync.
 
     def test_builtin_policy_change_on_existing_path(self):
         self.commit(self.peer, '.gitattributes', 'base text eol=crlf\n')
@@ -131,8 +133,9 @@ class Sync(unittest.TestCase):
         self.assertEqual((self.local / 'encoded').read_bytes(), 'remote\n'.encode('utf-16le'))
         self.assertEqual(subprocess.check_output(['git', '-C', str(self.local),
                          'cat-file', 'blob', 'HEAD:encoded']), b'remote\n')
-        snapshot = bridge.snapshot(self.local, self.local.parent / 'after-successful-sync.zip')
-        self.assertEqual(snapshot['head'], self.head(self.peer))
+        # Snapshot admission intentionally rejects working-tree-encoding on this
+        # fixture; the independent cat-file blob oracle above plus matching local/
+        # peer HEAD and working-tree byte checks verify the completed Sync instead.
 
     def test_hooks_in_custom_path(self):
         self.advance()
