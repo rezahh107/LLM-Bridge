@@ -95,7 +95,7 @@ class ReleasePackage(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
 
-    def test_current_v044_version_mirrors_are_converged(self):
+    def test_current_v045_version_mirrors_are_converged(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
         bridge_source = (ROOT / "bridge.py").read_text(encoding="utf-8")
@@ -104,13 +104,13 @@ class ReleasePackage(unittest.TestCase):
         release_notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
         project_packages = [p for p in lock["package"]
                             if p.get("name") == project["name"] and p.get("source") == {"virtual": "."}]
-        self.assertEqual(project["version"], "0.4.4")
+        self.assertEqual(project["version"], "0.4.5")
         self.assertEqual(len(project_packages), 1)
-        self.assertEqual(project_packages[0]["version"], "0.4.4")
-        self.assertIn('VERSION = "0.4.4"', bridge_source)
-        self.assertTrue(readme.startswith("# LLM Bridge v0.4.4" + chr(10)))
-        self.assertTrue(any(line.startswith("## [0.4.4]") for line in changelog.splitlines()))
-        self.assertTrue(release_notes.startswith("# LLM Bridge v0.4.4" + chr(10)))
+        self.assertEqual(project_packages[0]["version"], "0.4.5")
+        self.assertIn('VERSION = "0.4.5"', bridge_source)
+        self.assertTrue(readme.startswith("# LLM Bridge v0.4.5" + chr(10)))
+        self.assertTrue(any(line.startswith("## [0.4.5]") for line in changelog.splitlines()))
+        self.assertTrue(release_notes.startswith("# LLM Bridge v0.4.5" + chr(10)))
 
     def test_check_version_rejects_misaligned_version_documents(self):
         self.set_version("0.9.17")
