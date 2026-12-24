@@ -54,7 +54,7 @@ class App:
         self.copy_commit = ttk.Button(footer, text="Copy commit message",
                                       command=lambda: self.copy_text(self.commit_message), state="disabled")
         self.copy_commit.pack(side="left")
-        self.show("Select a repository on a dedicated mission branch. "
+        self.show("Select a repository on a dedicated mission branch (not main or master). "
                   "Commit or preserve existing changes in GitHub Desktop before capture or apply.")
         window.after(100, self.poll)
 

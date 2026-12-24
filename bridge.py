@@ -24,7 +24,7 @@ from git_runtime import (
     GitRuntimeError, RepositoryEnvironment, resolve_git_directory,
 )
 
-VERSION = "0.4.5"
+VERSION = "0.4.4"
 LIMIT = 256 * 1024 * 1024
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024
@@ -724,6 +724,8 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
             return mission(snapshot_path, work, commit, output, delete=delete,
                            include=include, skip=skip, runtime=owned_runtime)
     meta, base = load_snapshot(snapshot_path)
+    if meta["branch"].casefold() in {"main", "master"}:
+        raise Rejected("Switch to a mission branch in GitHub Desktop.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)
