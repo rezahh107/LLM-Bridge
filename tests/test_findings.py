@@ -11,19 +11,10 @@ import unittest
 from unittest.mock import patch
 
 import bridge
-from candidate_fixtures import CandidateCase, GIT, _ENV, git, tree
+from candidate_fixtures import CandidateCase, GIT, _ENV, git, link_directory, remove_tree, tree
 from candidate_registry import CandidateState
 from mission_candidate import prepare as prepare_mission
 from patch_candidate import PatchState, prepare as prepare_patch
-
-
-def link_directory(link: Path, destination: Path) -> None:
-    """A symlink, or the unprivileged NTFS junction on Windows."""
-    if os.name == "nt":
-        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(destination)],
-                       check=True, stdout=subprocess.DEVNULL)
-    else:
-        os.symlink(destination, link, target_is_directory=True)
 
 
 class ParentSwap(CandidateCase):
@@ -97,7 +88,6 @@ class ParentSwap(CandidateCase):
         self.attack("add", number=3, fail_later=True)
 
     def reset_paths(self):
-        from candidate_fixtures import remove_tree
         folder = self.repo / "folder"
         if self.outcome == "swapped":
             os.rmdir(folder) if os.name == "nt" else os.unlink(folder)
@@ -183,7 +173,6 @@ class ConcurrentActors(CandidateCase):
             for stage in stages:
                 with self.subTest(kind=kind, stage=stage):
                     if (self.root / "state").exists():
-                        from candidate_fixtures import remove_tree
                         remove_tree(self.root / "state")
                     self.reinitialize()
                     yield kind, prepare, stage, finished

@@ -8,7 +8,7 @@ import time
 import unittest
 
 import git_metadata
-from candidate_fixtures import CandidateCase, GIT, _ENV, git
+from candidate_fixtures import _ENV, CandidateCase, GIT, git, link_directory
 from filesystem import SafeDirectory
 from git_metadata import (
     CLONE, CREATE_BRANCH, EntryStatus as E, INSTALL_MARKER, MetadataDrift, MetadataExpectation,
@@ -80,6 +80,12 @@ class Inventory(MetadataCase):
             with self.assertRaisesRegex(MetadataDrift, "hidden"):
                 self.inventory()
             path.unlink()
+
+    def test_linked_directory_is_refused(self):
+        """A symlink, or a real NTFS junction on Windows."""
+        link_directory(self.repo / ".git/hidden", self.root)
+        with self.assertRaisesRegex(MetadataDrift, "hidden"):
+            self.inventory()
 
     def test_permitted_effect_is_completed_and_any_other_is_unexpected(self):
         before = self.inventory()

@@ -239,7 +239,8 @@ class GitMutationLease:
         if remaining <= 0:
             raise LeaseExpired(
                 "The Git-mutation lease deadline passed; no further Git operation may start.")
-        return remaining
+        # A coarse clock and rounding must not add even a fraction to the bound.
+        return min(remaining, self.timeout_seconds)
 
     def execute(self, runtime, args, *, timeout_seconds: float | None = None, **options):
         """Run one Git operation with a deadline that never exceeds the lease."""

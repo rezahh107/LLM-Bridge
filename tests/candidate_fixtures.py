@@ -52,6 +52,15 @@ def remove_tree(path):
     shutil.rmtree(path, onexc=retry)
 
 
+def link_directory(link: Path, destination: Path) -> None:
+    """A symlink, or the unprivileged NTFS junction on Windows."""
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(destination)],
+                       check=True, stdout=subprocess.DEVNULL)
+    else:
+        os.symlink(destination, link, target_is_directory=True)
+
+
 class CandidateCase(unittest.TestCase):
     """A clean Owner repository on main, and one matching Protocol 3 mission."""
 

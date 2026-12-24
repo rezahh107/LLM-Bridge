@@ -5,7 +5,7 @@ import os
 import unittest
 
 import verification
-from candidate_fixtures import CandidateCase, Crash, git, tree
+from candidate_fixtures import CandidateCase, Crash, git, link_directory, tree
 from journal_store import JournalStore
 from verification import (
     ExpectedFile, VerificationFailed, compute_expected_tree, manifest_sha256, recover_expected_tree,
@@ -166,6 +166,13 @@ class WorkingTree(TreeCase):
                 change()
                 with self.assertRaisesRegex(VerificationFailed, pattern):
                     verify_worktree(self.repo, self.expected)
+
+    def test_linked_directory_with_the_same_content_fails(self):
+        """A symlink, or a real NTFS junction on Windows."""
+        (self.repo / "folder").rename(self.root / "real")
+        link_directory(self.repo / "folder", self.root / "real")
+        with self.assertRaises(VerificationFailed):
+            verify_worktree(self.repo, self.expected)
 
     @unittest.skipUnless(os.name == "posix", "POSIX modes and unprivileged symlinks.")
     def test_modes_links_and_special_files_fail(self):

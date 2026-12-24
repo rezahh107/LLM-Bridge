@@ -258,15 +258,32 @@ class NativeJob(unittest.TestCase):
         self.assertEqual((self.root / "late").read_text(), "x")
 
     def test_breakaway_is_refused(self):
-        result = self.run_code("""
+        # JO-R08: the attempt fails, or no process exists outside the Job. Windows
+        # does the latter when an outer job of the caller permits breakaway.
+        # A child outside would neither delay the drain nor end with the Job.
+        escape = """
             import subprocess, sys
             try:
-                subprocess.Popen([sys.executable, "-c", "pass"], creationflags=0x01000000).wait()
-                print("escaped")
+                subprocess.Popen([sys.executable, "-I", "-c", "import sys, time; time.sleep(2); "
+                                  "open(sys.argv[1], 'x').close()", {target!r}],
+                                 creationflags=0x01000000, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                print("created")
             except PermissionError:
                 print("refused")
-        """)
-        self.assertEqual(result.stdout.split(), [b"refused"])
+            sys.stdout.flush()
+            {after}
+        """
+        waited, ended = self.root / "waited", self.root / "ended"
+        result = self.run_code(escape.format(target=str(waited), after="sys.exit(0)"))
+        self.assertTrue(result.process_tree_drained)
+        self.assertIn(result.stdout.split(), ([b"created"], [b"refused"]))
+        self.assertEqual(waited.exists(), result.stdout.split() == [b"created"],
+                         "The drain did not wait for the breakaway child.")
+        result = self.run_code(escape.format(target=str(ended), after="import time; time.sleep(60)"), timeout=1.5)
+        self.assertEqual((result.failure_kind, result.process_tree_drained), ("timeout", True))
+        time.sleep(3)
+        self.assertFalse(ended.exists(), "A breakaway child survived the end of the Job.")
 
     def test_timeout_ends_every_process_and_records_the_proof(self):
         started = time.monotonic()

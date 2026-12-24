@@ -18,6 +18,7 @@ import unittest
 
 TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS.parent), str(TESTS)]
+from run_suite import POSIX_ONLY
 
 # Named tests: removing or renaming one of them must be a visible failure.
 MANDATORY = (
@@ -32,6 +33,8 @@ MANDATORY = (
     "test_candidate_registry",
     "test_journal_store",
     "test_git_metadata.Inventory",
+    "test_patch_candidate.Integrity.test_linked_marker_directory_is_rejected",
+    "test_verification.WorkingTree.test_linked_directory_with_the_same_content_fails",
     "test_findings",
 )
 
@@ -62,8 +65,7 @@ def main() -> int:
         raise SystemExit(f"The test volume is {filesystem}, not NTFS. Nothing was qualified.")
     suite = unittest.defaultTestLoader.loadTestsFromNames(MANDATORY)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    skipped = [(test, reason) for test, reason in result.skipped
-               if reason != "tmpfs is a Linux-only capability check."]
+    skipped = [(test, reason) for test, reason in result.skipped if reason not in POSIX_ONLY]
     for test, reason in skipped:
         print(f"MANDATORY TEST SKIPPED: {test}: {reason}")
     if not result.wasSuccessful() or skipped:

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import bridge
 import patch_candidate
-from candidate_fixtures import CandidateCase, Crash, git, remove_tree, tree
+from candidate_fixtures import CandidateCase, Crash, git, link_directory, remove_tree, tree
 from filesystem import FilesystemError
 from git_metadata import MetadataDrift
 from journal_store import JournalStore
@@ -397,6 +397,14 @@ class Integrity(PatchCase):
 
     def test_ignored_generated_file_is_detected(self):
         self.tampered(lambda: (self.staging / "keep.pyc").write_bytes(b"x"), "extra")
+
+    def test_linked_marker_directory_is_rejected(self):
+        """A symlink, or a real NTFS junction on Windows."""
+        def link():
+            folder = (self.staging / MARKER).parent
+            folder.rename(self.root / "marker-directory")
+            link_directory(folder, self.root / "marker-directory")
+        self.tampered(link)
 
     @unittest.skipUnless(os.name == "posix", "Creating links on Windows needs a privilege; NTFS suite covers it.")
     def test_marker_symlink_is_rejected(self):

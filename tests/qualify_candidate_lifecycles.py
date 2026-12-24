@@ -150,6 +150,7 @@ def owner_facts(repo: Path):
 
 
 def commit_locally(path: Path, expected: dict[str, bytes], base_commit: str) -> str:
+    """Commit like the Owner and compare every committed blob with exact bytes."""
     git(path, "add", "-A")
     git(path, "commit", "-qm", "Qualify Candidate")
     head = git(path, "rev-parse", "HEAD").decode().strip()
@@ -282,11 +283,14 @@ def exact_baseline(lab: Lab, reference: Path) -> None:
     base = files(repo)
     mission, expected = lab.mission(repo, base, {"docs/candidate-qualification.txt": b"baseline\n"}, ())
     before = owner_facts(repo)
+    # The checkout may have CRLF where a blob has LF. So compare the commit with the real blobs.
+    blobs = {name: git(repo, "cat-file", "blob", f"{BASELINE}:{name}") for name in base}
+    blobs["docs/candidate-qualification.txt"] = b"baseline\n"
     for command in ("apply", "patch-candidate"):
         report = lab.cli(command, repo, mission)
         path = Path(field(r"(?:Folder|You own this repository:) (.+)", report))
         assert files(path) == expected and owner_facts(repo) == before
-        commit = commit_locally(path, expected, BASELINE)
+        commit = commit_locally(path, blobs, BASELINE)
         print(f"Exact baseline {BASELINE} ({command}): {len(expected)} files verified; local commit {commit}")
 
 
