@@ -152,7 +152,7 @@ jobs:
               Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
             exit $exit
           }
-      - name: Exchange using the published GitHub Desktop Git without PATH Git
+      - name: Hand over, review and commit in the published GitHub Desktop without PATH Git
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |

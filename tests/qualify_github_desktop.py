@@ -3,10 +3,10 @@
     python tests/qualify_github_desktop.py package NUPKG STABLE SHA256
     python tests/qualify_github_desktop.py owner STABLE
 
-"package" unpacks the published Desktop release into a disposable profile,
-opens a real Patch Candidate through its own CLI, confirms that the Desktop
-application itself started, and commits with its bundled Git. It cannot look at
-the window. So it never claims that Desktop recognized the repository.
+"package" unpacks the published Desktop release into a disposable profile and
+operates its real window: Bridge hands over a real Patch Candidate, the window
+must show its folder, branch and changes, and the commit is made in the window.
+Independent Git reads then check that commit.
 
 "owner" uses the installed Desktop. The Owner adds the Candidate and commits in
 the window. Then the script checks that commit with independent Git reads.
@@ -131,7 +131,49 @@ def fresh_snapshot(executable: Path, home: Path, path: Path, expected: dict[str,
     assert bridge.load_snapshot(home / "fresh.zip")[1] == expected
 
 
+def first_start(window) -> None:
+    """Pass the welcome screens like a new user without an account."""
+    window.click("a.skip-button", "Skip this step")
+    window.type("#__TextBox_Name", "Bridge Qualification")
+    window.type("#__TextBox_Email", "bridge@example.invalid")
+    window.click("button[type=submit]", "Finish")
+    window.wait("document.body.innerText.includes(\"Let's get started!\")", "its start page")
+
+
+def review_and_commit(window, path: Path, branch: str, changes: dict[str, str], message: str) -> None:
+    """Add the Candidate, check what Desktop itself shows, and commit in its window."""
+    shown = window.wait("(document.querySelector('dialog[open] #__TextBox_Local_path') || {}).value",
+                        "the folder that Bridge handed over")
+    assert os.path.normcase(shown) == os.path.normcase(str(path)), (shown, path)
+    window.click_until("dialog[open] button[type=submit]", "Add repository",
+                       "!document.querySelector('dialog[open]')", "the added repository")
+    label = f"Commit {len(changes)} files to {branch}"
+    window.wait(f"(document.querySelector('.commit-button') || {{innerText: ''}}).innerText.trim() === "
+                f"{json.dumps(label)}", f"the button {label!r}")
+    seen = window.read("""({
+        repository: document.querySelectorAll('.toolbar-button')[
+            [...document.querySelectorAll('.toolbar-button')].findIndex(e => e.innerText.includes('Current repository'))
+        ].innerText,
+        branch: document.querySelector('.branch-toolbar-button').innerText,
+        files: [...document.querySelectorAll('.changes-list-container .file')].map(e => e.innerText)})""")
+    assert seen["repository"].split() == ["Current", "repository", path.name], seen
+    assert seen["branch"].split() == ["Current", "branch", branch], seen
+    # Desktop describes each row as "<path> <status> included".
+    rows = {" ".join(row.split()[1:]) for row in seen["files"]}
+    assert rows == {f"{name} {status} included" for name, status in changes.items()}, seen
+    print(f"DESKTOP_WINDOW_RECOGNIZED repository={path.name} branch={branch} changes={sorted(rows)}", flush=True)
+    summary, _, description = message.strip().partition("\n")
+    window.type(".commit-message-component input[type=text]", summary)
+    if description.strip():
+        window.type("#commit-message-description", description.strip())
+    window.click(".commit-button", label)
+    window.wait("document.body.innerText.includes('No local changes')", "a clean repository after the commit")
+    # The branch stays unpublished until the Owner decides otherwise.
+    assert "Publish" in window.read("document.querySelector('.push-pull-button').innerText")
+
+
 def package(nupkg: Path, digest: str) -> None:
+    from desktop_window import Window, free_port
     from patch_candidate import DesktopCli, LaunchStatus, find_desktop, launch_desktop
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
@@ -139,30 +181,36 @@ def package(nupkg: Path, digest: str) -> None:
         installed = unpack(nupkg, digest, home)
         for name in ("LOCALAPPDATA", "APPDATA"):  # Desktop must not touch the real profile.
             os.environ[name] = str(home)
+        os.environ["GIT_CONFIG_GLOBAL"] = str(home / "gitconfig")
         desktop = find_desktop()
         assert desktop is not None and desktop.executable == installed / "GitHubDesktop.exe"
         bundled = installed / "resources/app/git/cmd/git.exe"
         print(f"GitHub Desktop {VERSION}, package {digest}; Windows {platform.version()}; "
               f"{git(bundled, home, '--version').decode().strip()}", flush=True)
         assert running(installed) == []
+        window = None
         try:
+            port = free_port()
+            # Name resolution is off: this copy cannot update itself, report usage or publish.
+            subprocess.Popen([str(desktop.executable), f"--remote-debugging-port={port}",
+                              "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            window = Window(port)
+            first_start(window)
+            # Bridge itself starts Desktop's own CLI, which hands the folder to this window.
             repo, report = make_candidate(home, bundled, desktop)
             assert report.launch is LaunchStatus.REQUESTED, report.launch
-            deadline = time.monotonic() + 60
-            while not (processes := running(installed)):
-                assert time.monotonic() < deadline, "The Desktop application did not start."
-                time.sleep(1)
-            time.sleep(5)  # It must stay, not only appear.
-            assert (processes := running(installed)), "The Desktop application ended at once."
-            print(f"DESKTOP_APPLICATION_STARTED processes={len(processes)}", flush=True)
             branch = git(bundled, report.path, "symbolic-ref", "--short", "HEAD").decode().strip()
             assert branch == f"bridge/patch-candidate/{report.candidate_id}", branch
             assert files(report.path) == OUTPUT
-            git(bundled, report.path, "add", "-A")
-            git(bundled, report.path, "commit", "-qm", report.commit_message)
+            review_and_commit(window, report.path, branch, {"added.txt": "New", "note.txt": "Modified"},
+                              report.commit_message)
             head = verify_commit(bundled, home, repo, report.path, OUTPUT)
+            written = git(bundled, report.path, "log", "-1", "--format=%an <%ae>%n%B").decode().split()
+            assert written == ["Bridge", "Qualification", "<bridge@example.invalid>",
+                               *report.commit_message.split()], written
             fresh_snapshot(bundled, home, report.path, OUTPUT)
-            print(f"Bundled Git commit {head} on {branch}; content exact, clean, nothing pushed; "
+            print(f"DESKTOP_WINDOW_COMMIT {head} on {branch}; content exact, clean, nothing pushed; "
                   "fresh Snapshot verified")
             before = (files(report.path), head)
             broken = DesktopCli(installed / "missing.exe", desktop.script)
@@ -170,10 +218,12 @@ def package(nupkg: Path, digest: str) -> None:
             assert (files(report.path), git(bundled, report.path, "rev-parse", "HEAD").decode().strip()) == before
             print("A failed launch leaves the handoff unchanged")
         finally:
+            if window is not None:
+                window.close()
             for pid in running(installed):  # Only the processes of this disposable copy.
                 subprocess.run(["taskkill.exe", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    print("DESKTOP_RECOGNITION_NOT_PROVEN: the Owner must run the 'owner' mode on an interactive Windows desktop.")
+    print("DESKTOP_QUALIFIED")
 
 
 def owner() -> None:
@@ -214,7 +264,7 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     if os.name != "nt":
         raise SystemExit("GitHub Desktop qualification needs real Windows. Nothing was run.")
-    sys.path.insert(0, str(arguments.stable.resolve()))
+    sys.path.insert(0, str(arguments.stable.resolve()))  # The product under test comes first.
     if arguments.mode == "package":
         package(arguments.nupkg.resolve(), arguments.digest)
     else:
