@@ -10,7 +10,9 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
+import linux_runtime
 from linux_runtime import LinuxProcessTreeSupervisor, process_start_ticks
 
 ORDER = ["PROCESS_CREATE_INTENT", "ROOT_CREATED_SUSPENDED", "ROOT_RESUME_INTENT",
@@ -123,6 +125,52 @@ class LinuxProcessTreeTests(unittest.TestCase):
         self.assertEqual((result.failure_kind, result.error_type), ("spawn", "FileNotFoundError"))
         self.assertIsNone(result.exit_code)
         self.assertNotIn("ROOT_RESUMED", [name for name, _ in result.containment_records])
+
+    def recover_beside(self, source):
+        """Scan as an ordinary user while a process with this source exists."""
+        code = textwrap.dedent("""
+            import ctypes, os, subprocess, sys
+            sys.path.insert(0, os.getcwd())
+            from linux_runtime import contained_processes
+            child = subprocess.Popen([sys.executable, "-c", sys.argv[1]], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE)
+            child.stdout.read(1)
+            assert os.geteuid() != 0
+            print(contained_processes("cd" * 16))
+            child.communicate(b"x")
+        """)
+        # Root can read every process, so the check needs another user.
+        identity = {"user": 65534, "group": 65534, "extra_groups": []} if os.geteuid() == 0 else {}
+        result = subprocess.run([sys.executable, "-B", "-c", code, textwrap.dedent(source)],
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                                timeout=30, **identity)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    HIDDEN = "import ctypes, os, sys, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); os.write(1, b'.'); "
+
+    def test_a_moment_of_unreadable_startup_is_not_an_unknown_process(self):
+        self.assertEqual(self.recover_beside(
+            self.HIDDEN + "time.sleep(0.3); ctypes.CDLL(None).prctl(4, 1, 0, 0, 0); sys.stdin.read()"), "[]")
+
+    def test_a_process_that_stays_unreadable_is_unknown(self):
+        # Refused only inside this process: a really hidden one would also make
+        # every recovery test unknown that runs at the same time.
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        refused = f"/proc/{child.pid}/environ"
+
+        def guarded(path, *args, **kwargs):
+            if path == refused:
+                raise PermissionError(13, "test: unreadable", path)
+            return open(path, *args, **kwargs)
+        try:
+            with patch.object(linux_runtime, "open", guarded, create=True):
+                self.assertIsNone(linux_runtime.contained_processes("cd" * 16))
+        finally:
+            child.communicate(b"\n")
+
+    def test_an_ended_but_unreaped_process_is_not_unknown(self):
+        self.assertEqual(self.recover_beside(self.HIDDEN + "os._exit(0)"), "[]")
 
     def test_bridge_death_ends_the_contained_tree(self):
         launcher = self.root / "launcher.py"

@@ -72,6 +72,37 @@ def boot_identity() -> str | None:
         return None
 
 
+def _has_ended(name: str) -> bool:
+    """A missing or zombie process runs no code any more."""
+    try:
+        with open(f"/proc/{name}/stat", encoding="ascii", errors="replace") as stream:
+            text = stream.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return text[text.rfind(")") + 2:][:1] in {"Z", "X"}
+
+
+def _environment(name: str, patience: float) -> list[bytes] | None:
+    """Read the environment of an own process, or None if it stays unreadable.
+
+    Linux refuses the read for a moment while a program starts. Only a refusal
+    that lasts leaves the process unknown.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            with open(f"/proc/{name}/environ", "rb") as stream:
+                return stream.read().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            return []
+        except OSError:
+            if _has_ended(name):
+                return []
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.01)
+
+
 def contained_processes(token: str) -> list[int] | None:
     """Find live processes of one contained operation by its inherited token.
 
@@ -89,18 +120,16 @@ def contained_processes(token: str) -> list[int] | None:
         try:
             if os.stat(f"/proc/{name}").st_uid != os.geteuid():
                 continue
-            with open(f"/proc/{name}/environ", "rb") as stream:
-                if marker in stream.read().split(b"\0"):
-                    found.append(int(name))
+            with open(f"/proc/{name}/comm", encoding="utf-8", errors="replace") as stream:
+                program = stream.read().strip()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError:
-            try:
-                with open(f"/proc/{name}/comm", encoding="utf-8", errors="replace") as stream:
-                    program = stream.read().strip()
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            uncertain = uncertain or program.startswith("git") or program == helper
+        related = program.startswith("git") or program == helper
+        environment = _environment(name, 1 if related else 0)
+        if environment is None:
+            uncertain = uncertain or related
+        elif marker in environment:
+            found.append(int(name))
     return found or (None if uncertain else [])
 
 
