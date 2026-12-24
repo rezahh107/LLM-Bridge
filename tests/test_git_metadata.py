@@ -109,15 +109,18 @@ class Inventory(MetadataCase):
             foreign = compare_inventories(before, during, WRITE_CONFIG, active=True)
             self.assertEqual(foreign["index.lock"], E.UNEXPECTED)
         finally:
+            if os.name == "nt":  # git.exe can be a wrapper; end the real Git below it too.
+                subprocess.run(["taskkill.exe", "/F", "/T", "/PID", str(child.pid)], check=False,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             child.kill()
             child.wait()
             child.stdin.close()
-        if lock.exists():  # POSIX SIGKILL and Windows termination leave the lock.
-            after = compare_inventories(before, self.inventory(), POPULATE_INDEX)
-            self.assertEqual(after["index.lock"], E.INTERRUPTED_ARTIFACT)
-            with self.assertRaises(MetadataDrift):
-                require_reconciled(before, self.inventory(), POPULATE_INDEX)
-            self.assertTrue(lock.exists())
+        self.assertTrue(lock.exists(), "A killed Git must leave its lock.")
+        after = compare_inventories(before, self.inventory(), POPULATE_INDEX)
+        self.assertEqual(after["index.lock"], E.INTERRUPTED_ARTIFACT)
+        with self.assertRaises(MetadataDrift):
+            require_reconciled(before, self.inventory(), POPULATE_INDEX)
+        self.assertTrue(lock.exists())
 
     def test_leftover_object_temporaries_are_not_completed_work(self):
         before = self.inventory()
