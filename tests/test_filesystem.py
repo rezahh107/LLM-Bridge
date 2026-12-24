@@ -117,6 +117,19 @@ class FilesystemTests(unittest.TestCase):
                 self.assertEqual(child.identity.kind, "directory")
         self.assertTrue((self.path / "private-upg-child").is_dir())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux UPG directory policy only.")
+    def test_create_directory_exclusive_rejects_other_write_even_with_private_group(self):
+        from unittest.mock import patch
+
+        parent_path = self.path / "other-writable-parent"
+        parent_path.mkdir(mode=0o700)
+        parent_path.chmod(0o777)
+        with SafeDirectory.open(parent_path) as parent:
+            with patch("filesystem._linux_group_is_private_to_user", return_value=True):
+                with self.assertRaisesRegex(FilesystemCapabilityError, "without other-write permission"):
+                    parent.create_directory_exclusive("must-not-exist")
+        self.assertFalse((parent_path / "must-not-exist").exists())
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount traversal qualification only.")
     def test_absolute_open_can_resolve_a_mountpoint_but_child_open_cannot_cross_it(self):
         target = Path("/dev/shm")

@@ -134,8 +134,13 @@ class Sync(unittest.TestCase):
         self.assertEqual(subprocess.check_output(['git', '-C', str(self.local),
                          'cat-file', 'blob', 'HEAD:encoded']), b'remote\n')
         # Snapshot admission intentionally rejects working-tree-encoding on this
-        # fixture; the independent cat-file blob oracle above plus matching local/
-        # peer HEAD and working-tree byte checks verify the completed Sync instead.
+        # fixture; independent blob, HEAD, index-tree and clean-status oracles
+        # verify the completed Sync instead.
+        self.assertEqual(
+            self.git(self.local, 'write-tree'),
+            self.git(self.local, 'rev-parse', 'HEAD^{tree}'),
+        )
+        self.assertEqual(self.git(self.local, 'status', '--porcelain'), '')
 
     def test_hooks_in_custom_path(self):
         self.advance()
