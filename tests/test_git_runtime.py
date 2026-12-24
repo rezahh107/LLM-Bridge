@@ -45,7 +45,9 @@ class GitRuntimeTests(unittest.TestCase):
         oracle(self.repo, "commit", "--quiet", "-m", "fixture")
 
     def runtime(self, env=None):
-        return GitRuntime(executable=GIT, environment_source=env or dict(os.environ))
+        runtime = GitRuntime(executable=GIT, environment_source=env or dict(os.environ))
+        self.addCleanup(runtime.close)
+        return runtime
 
     def test_allowlist_drops_unapproved_and_repository_routing_variables(self):
         source = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root),
