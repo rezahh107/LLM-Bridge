@@ -14,11 +14,22 @@ The implementation now:
 4. Reopens the requested name with `O_PATH | O_NOFOLLOW` and compares its native identity to the first pinned identity before returning the operational directory capability.
 5. Raises `FilesystemIdentityError` and preserves all entries if a replacement is observed after the first pin.
 
-**Unavoidable boundary:** a hostile rename/replacement completed after `mkdirat` but before the first `O_PATH` lookup cannot be distinguished from the original directory using these syscalls: `mkdirat` supplied no inode handle or identity token to compare. The implementation does not claim to close that pre-first-pin interval. To fail closed for the cross-UID case, creation is rejected unless the parent is owned by the effective UID and has no group/other write bits. The later second-lookup race is closed by deriving the usable descriptor from the first pin and revalidating the name before returning. A malicious process with the same effective UID and write access remains inside this syscall-level limitation; the Linux API does not expose an atomic mkdir-and-return-fd primitive.
+**Unavoidable boundary:** a hostile rename/replacement completed after `mkdirat` but before the first `O_PATH` lookup cannot be distinguished from the original directory using these syscalls: `mkdirat` supplied no inode handle or identity token to compare. The implementation does not claim to close that pre-first-pin interval. Creation is admitted only when the parent is owned by the effective UID and has no other-write permission. Group-write is accepted only when the parent group is positively verified as private to the effective UID (the single-user UPG case, including a legitimate `0o775` parent); if account/group membership cannot be verified, creation fails closed. The later second-lookup race is closed by deriving the usable descriptor from the first pin and revalidating the name before returning. A malicious process with the same effective UID remains inside this syscall-level limitation; the Linux API does not expose an atomic mkdir-and-return-fd primitive.
 
 The deterministic regression test injects a replacement after the first pin. It proves that the returned capability is not silently rebound to the replacement, that the operation fails closed, and that both the moved original and replacement data are preserved.
 
-## 2. File and directory no-replace rename
+## 2. Mount traversal and overlayfs identity
+
+Resolving an absolute directory path from `/` is allowed to cross mountpoints on the way to the requested root. Every component is still opened with `O_NOFOLLOW`; a symlink is never an allowed shortcut. This path-resolution exception is private to `SafeDirectory.open()`. A later `open_directory()` from an already-pinned directory continues to reject a child on a different mount.
+
+Linux `FileIdentity.volume_id` retains `statx` device major/minor and `mnt_id`. The two comparisons intentionally answer different questions:
+
+- `same_filesystem_mount()` compares Linux `mnt_id` to decide whether a handle-relative operation crosses a mount boundary. This permits overlayfs files/directories whose backing `st_dev` differs while remaining in the same mount.
+- `FileIdentity.same_object()` continues to compare the complete volume identity, file ID/inode, and birth-time generation. It is not weakened to mount-only equality. If overlayfs copy-up changes the backing-device identity or object generation, the new object does not compare as the previously pinned object; identity verification fails closed.
+
+The regressions verify that absolute mountpoint resolution succeeds, that a normal `open_directory()` cannot cross that mount boundary, and that same-`mnt_id` identities with different device numbers are mount-equivalent but not the same object.
+
+## 3. File and directory no-replace rename
 
 Linux `renameat2(olddirfd, oldpath, newdirfd, newpath, RENAME_NOREPLACE)` is atomic with respect to the destination: an existing `newpath` is not replaced. Its source argument remains a pathname; the syscall does not accept the pinned source file/directory descriptor as the rename operand.
 
@@ -33,11 +44,11 @@ The backend now:
 
 The deterministic file and directory regression tests replace the checked source name exactly after the identity check and before `renameat2`. Each test requires a surfaced identity failure and verifies that the pinned original and replacement bytes remain intact.
 
-## 3. Candidate Registry Git-mutation lease
+## 4. Candidate Registry Git-mutation lease
 
-`CandidateRegistry.assert_git_mutation_allowed()` is now a context manager. It reads and validates the latest durable state while holding the exclusive cross-process writer lock, then holds that lock through the caller's complete sensitive Git effect.
+`CandidateRegistry.open()` now acquires the exclusive cross-process writer lock before reading/replaying the journal; a concurrent healthy initialization or transition is reported as `RegistryBusy`, not misclassified as recovery damage. `assert_git_mutation_allowed()` reads and validates the latest durable state while holding that same writer lock, then holds it through the caller's complete sensitive Git effect.
 
-A competing registry transition such as `REGISTERING -> REVIEW_REQUIRED` receives `RegistryBusy` while the lease is active. Once the lease is released, the competing transition can proceed. Callers must execute the whole Git mutation inside:
+The owning thread may commit the durable post-effect state (for example, `REGISTERING -> REGISTERED`) inside the active lease without releasing and reacquiring the lock. A competing actor attempting `REGISTERING -> REVIEW_REQUIRED` still receives `RegistryBusy` until that commit and the Git effect are complete. The competing actor may proceed only after the lease is released. Callers must execute the whole Git mutation and its durable result transition inside:
 
 ```python
 with registry.assert_git_mutation_allowed() as snapshot:
