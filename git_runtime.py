@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Protocol, Sequence
 from uuid import uuid4
 
 
@@ -112,6 +113,8 @@ class OperationProfile:
     metadata_effects: tuple[str, ...] = ()
     base_overrides: tuple[ConfigOverride, ...] = ()
     preserve_ssh_environment: bool = False
+    # Mutating Candidate operations require a proven-empty process tree.
+    process_tree_containment: bool = False
 
     @property
     def policy_id(self) -> str:
@@ -234,6 +237,8 @@ _NON_SYNC_OVERRIDES = (
     ConfigOverride("core.untrackedCache", "false", "Bridge deterministic status policy"),
 )
 _FORBIDDEN_NON_SYNC_CONFIG = (
+    # A repository fsmonitor value can name a program that Git executes.
+    re.compile(r"^core\.fsmonitor$", re.I),
     re.compile(r"^include(?:if\..*)?\.path$", re.I),
     re.compile(r"^filter\.", re.I),
     re.compile(r"^diff\.external$", re.I),
@@ -241,6 +246,36 @@ _FORBIDDEN_NON_SYNC_CONFIG = (
     re.compile(r"^merge\..*\.driver$", re.I),
     re.compile(r"^(?:core\.(?:attributesfile|worktree|hookspath|sshcommand|askpass|pager)|credential\.|url\..*\.insteadof$|extensions\.worktreeconfig$|protocol\..*\.allow$|remote\..*\.(?:uploadpack|receivepack|vcs)$)", re.I),
 )
+# A caller may request these values, but the runtime invariant appended after
+# every request always replaces them; repository scopes remain forbidden.
+_NEUTRALIZED_REQUEST_KEYS = frozenset({"core.fsmonitor"})
+_CONFIG_QUERIES = {"--get": 1, "--get-all": 1, "--get-regexp": 1, "--list": 0}
+_CONFIG_FLAGS = frozenset({"--null", "-z", "--show-origin", "--show-scope",
+                           "--local", "--no-includes", "--name-only"})
+_CONFIG_KEY = re.compile(r"[A-Za-z][A-Za-z0-9-]*(?:\.[^\x00-\x1f\x7f]+)?\.[A-Za-z][A-Za-z0-9-]*")
+
+
+def _validate_config_query(args: Sequence[str]) -> None:
+    """Accept one read action, known output flags and exactly its operands.
+
+    Git permutes options, so a write action, another file source or a second
+    action could otherwise follow an accepted first argument.
+    """
+    if len(args) < 2 or args[1] not in _CONFIG_QUERIES:
+        raise GitRuntimeError("Only read-only git config queries are allowed.")
+    trailing = args[2:]
+    operands = [value for value in trailing if value not in _CONFIG_FLAGS]
+    flags = [value for value in trailing if value in _CONFIG_FLAGS]
+    if (len(set(flags)) != len(flags) or tuple(trailing) != (*flags, *operands)
+            or any(value.startswith("-") for value in operands)
+            or len(operands) != _CONFIG_QUERIES[args[1]]):
+        raise GitRuntimeError("Unsupported trailing arguments for a read-only git config query.")
+    if args[1] in {"--get", "--get-all"} and not _CONFIG_KEY.fullmatch(operands[0]):
+        raise GitRuntimeError("A git config query requires one complete configuration key.")
+    if args[1] == "--get-regexp" and (not operands[0] or any(ord(c) < 32 for c in operands[0])):
+        raise GitRuntimeError("A git config name pattern must be a single non-empty line.")
+
+
 PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "read-only": OperationProfile(
         "read-only", frozenset({"--version", "version", "rev-parse", "remote", "symbolic-ref",
@@ -280,8 +315,11 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _now() -> str:
+def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+_now = utc_now
 
 
 def _lookup(env: Mapping[str, str], key: str) -> str | None:
@@ -406,6 +444,12 @@ def _config_entries(raw: bytes):
             f"<redacted sha256:{digest}>" if redacted else value, digest, redacted))
     return tuple(out)
 
+# (record name, sorted evidence fields)
+ContainmentRecord = tuple[str, tuple[tuple[str, object], ...]]
+# Called with each lifecycle record before the next sensitive process step.
+LifecycleObserver = Callable[[str, dict[str, object]], None]
+
+
 @dataclass(frozen=True)
 class ConfigOverrideEvidence:
     key: str
@@ -443,6 +487,11 @@ class OperationRecord:
     stderr_sha256: str = ""
     root_process_reaped: bool | None = None
     pipe_drain_complete: bool | None = None
+    supervisor: str = ""
+    # True only with positive evidence; None means that nothing was claimed.
+    process_tree_drained: bool | None = None
+    # Ordered lifecycle evidence, including the Windows Job Object records.
+    containment_records: tuple[ContainmentRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -457,6 +506,9 @@ class SpawnResult:
     error_type: str | None = None
     root_process_reaped: bool | None = None
     pipe_drain_complete: bool | None = None
+    supervisor: str = ""
+    process_tree_drained: bool | None = None
+    containment_records: tuple[ContainmentRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -466,10 +518,87 @@ class ExecutionResult:
     record: OperationRecord
 
 
+class ProcessSupervisor(Protocol):
+    """Launch one process and report only what was actually observed about it.
+
+    A supervisor that contains descendants calls ``observer`` with every lifecycle
+    record before it performs the next sensitive step; an observer that raises
+    therefore prevents that step.
+    """
+
+    name: str
+
+    def run(self, argv: Sequence[str], *, cwd, env: Mapping[str, str],
+            input_data: bytes | None, timeout: float,
+            observer: LifecycleObserver | None = None) -> SpawnResult: ...
+
+
+class DirectProcessSupervisor:
+    """Existing root-process execution; it makes no claim about descendants."""
+
+    name = "direct-root-process-v1"
+
+    def run(self, argv, *, cwd, env, input_data, timeout, observer=None):
+        started = _now()
+        try:
+            proc = subprocess.Popen(argv, cwd=str(cwd) if cwd is not None else None, env=dict(env),
+                stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        except OSError as error:
+            return SpawnResult(b"", b"", None, None, started, _now(), "spawn", type(error).__name__,
+                               supervisor=self.name)
+        identity = ProcessIdentity(proc.pid, sys.platform, started, *_native_process_identity(proc.pid))
+        try:
+            stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=1)
+                drain_complete = True
+            except subprocess.TimeoutExpired as drain_error:
+                stdout = drain_error.output or b""
+                stderr = drain_error.stderr or b""
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                drain_complete = False
+            return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
+                               "timeout", None, proc.poll() is not None, drain_complete,
+                               supervisor=self.name)
+        return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
+                           None, None, proc.poll() is not None, True, supervisor=self.name)
+
+
+_DIRECT_SUPERVISOR = DirectProcessSupervisor()
+
+
+def process_tree_supervisor() -> ProcessSupervisor:
+    """Return the native containment backend, or fail closed without one."""
+    if sys.platform.startswith("linux"):
+        from linux_runtime import LinuxProcessTreeSupervisor
+        return LinuxProcessTreeSupervisor()
+    if os.name == "nt":
+        from windows_runtime import WindowsJobSupervisor
+        return WindowsJobSupervisor()
+    raise GitRuntimeError("Process-tree containment is supported on Linux and Windows only.")
+
+
 class GitRuntime:
     def __init__(self, *, executable: str | None = None,
                  environment_source: Mapping[str, str] | None = None,
-                 environment_policy: EnvironmentPolicy = EnvironmentPolicy()):
+                 environment_policy: EnvironmentPolicy = EnvironmentPolicy(),
+                 process_supervisor: ProcessSupervisor | None = None,
+                 containment_supervisor: ProcessSupervisor | None = None):
+        self._process_supervisor = process_supervisor
+        self._containment_supervisor = containment_supervisor
         self.source = dict(os.environ if environment_source is None else environment_source)
         self.policy = environment_policy
         self.operation_records = []
@@ -527,7 +656,8 @@ class GitRuntime:
         requested = tuple(requested)
         if profile.name.startswith("sync-"):
             return (*profile.base_overrides, *requested)
-        if any(pattern.search(item.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG for item in requested):
+        if any(pattern.search(item.key) for pattern in _FORBIDDEN_NON_SYNC_CONFIG for item in requested
+               if item.key.lower() not in _NEUTRALIZED_REQUEST_KEYS):
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         non_sync_overrides = _NON_SYNC_OVERRIDES
         if profile.name == "object-write":
@@ -661,8 +791,8 @@ class GitRuntime:
                a.startswith(("--config-env=", "--git-dir", "--work-tree", "--separate-git-dir"))
                for a in args):
             raise GitRuntimeError("Git global options and repository routing must use typed Runtime arguments.")
-        if args[0] == "config" and (len(args) < 2 or args[1] not in {"--get", "--get-all", "--get-regexp", "--list"}):
-            raise GitRuntimeError("Only read-only git config queries are allowed.")
+        if args[0] == "config":
+            _validate_config_query(args)
         if args[0] == "remote" and (len(args) < 2 or args[1] != "get-url"):
             raise GitRuntimeError("Only read-only git remote get-url is allowed by this profile.")
         if args[0] == "symbolic-ref" and tuple(args[1:]) != ("--short", "HEAD"):
@@ -713,40 +843,15 @@ class GitRuntime:
 
     @staticmethod
     def _spawn(argv, *, cwd, env, input_data, timeout):
-        started = _now()
-        try:
-            proc = subprocess.Popen(argv, cwd=str(cwd) if cwd is not None else None, env=dict(env),
-                stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
-        except OSError as error:
-            return SpawnResult(b"", b"", None, None, started, _now(), "spawn", type(error).__name__)
-        identity = ProcessIdentity(proc.pid, sys.platform, started, *_native_process_identity(proc.pid))
-        try:
-            stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                stdout, stderr = proc.communicate(timeout=1)
-                drain_complete = True
-            except subprocess.TimeoutExpired as drain_error:
-                stdout = drain_error.output or b""
-                stderr = drain_error.stderr or b""
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        stream.close()
-                try:
-                    proc.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-                drain_complete = False
-            return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
-                               "timeout", None, proc.poll() is not None, drain_complete)
-        return SpawnResult(stdout, stderr, proc.returncode, identity, started, _now(),
-                           None, None, proc.poll() is not None, True)
+        """Run one process with the direct supervisor (root process only)."""
+        return _DIRECT_SUPERVISOR.run(
+            argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+    def _supervise(self, argv, *, cwd, env, input_data, timeout):
+        if self._process_supervisor is None:
+            return self._spawn(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+        return self._process_supervisor.run(
+            argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
 
     def inspect_effective_configuration(self, *, cwd=None, profile="read-only",
                                         overrides=(), repository_environment=RepositoryEnvironment()):
@@ -759,7 +864,7 @@ class GitRuntime:
         env, _ = self._build_environment(p, repository_environment)
         all_overrides = self._effective_overrides(p, overrides)
         argv = self._argv_prefix(cwd, all_overrides, p)
-        audit = self._spawn([*argv, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
+        audit = self._supervise([*argv, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
                              cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
         if audit.failure_kind or audit.exit_code != 0:
             raise GitRuntimeError(f"Effective configuration audit failed ({audit.failure_kind or audit.exit_code}).")
@@ -769,9 +874,20 @@ class GitRuntime:
 
     def execute(self, args: Sequence[str], *, cwd=None, profile="read-only", input_data=None,
                 allowed_exit_codes=(0,), overrides=(), expected_postconditions=(),
-                repository_environment=RepositoryEnvironment(), repository_context=None):
+                repository_environment=RepositoryEnvironment(), repository_context=None,
+                timeout_seconds=None, lifecycle_observer=None):
         p = self._profile(profile)
         self._validate_command(args, p)
+        if timeout_seconds is None:
+            timeout = p.timeout_seconds
+        elif (type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0):
+            raise GitRuntimeError("An explicit Git timeout must be a positive finite number.")
+        else:
+            timeout = min(timeout_seconds, p.timeout_seconds)
+        if lifecycle_observer is not None and not p.process_tree_containment:
+            raise GitRuntimeError("Lifecycle evidence requires a process-tree containment profile.")
+        operation_id = str(uuid4())
         if any(type(code) is not int for code in allowed_exit_codes):
             raise GitRuntimeError("Allowed exit codes must be integers.")
         if any(not isinstance(x, ConfigOverride) for x in overrides):
@@ -847,7 +963,7 @@ class GitRuntime:
                 else:
                     i += 1
             return OperationRecord(
-                str(uuid4()), p.policy_id, self.policy.policy_id, self.git_version, self.executable,
+                operation_id, p.policy_id, self.policy.policy_id, self.git_version, self.executable,
                 tuple(safe_argv), _sha(json.dumps(argv, ensure_ascii=False, separators=(",", ":")).encode()),
                 str(cwd) if cwd else None, spawn.started_at_utc, spawn.finished_at_utc,
                 spawn.process_identity, tuple(sorted(env)), tuple(sorted(env_evidence.items())),
@@ -855,10 +971,11 @@ class GitRuntime:
                 conditions, tuple(results), spawn.exit_code,
                 failure_kind or spawn.failure_kind,
                 spawn.error_type, _sha(spawn.stderr),
-                spawn.root_process_reaped, spawn.pipe_drain_complete)
+                spawn.root_process_reaped, spawn.pipe_drain_complete,
+                spawn.supervisor, spawn.process_tree_drained, spawn.containment_records)
 
-        audit = self._spawn([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
-                            cwd=cwd, env=env, input_data=None, timeout=p.timeout_seconds)
+        audit = self._supervise([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
+                            cwd=cwd, env=env, input_data=None, timeout=timeout)
         if audit.failure_kind or audit.exit_code != 0:
             audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
             record = make_record(audit, (), audit_results, audit.failure_kind or "config-audit")
@@ -883,7 +1000,17 @@ class GitRuntime:
             self._preflight_attributes(input_data, cwd=cwd, repository_environment=repository_environment,
                                        repository_context=repository_context)
 
-        spawn = self._spawn(argv, cwd=cwd, env=env, input_data=input_data, timeout=p.timeout_seconds)
+        if p.process_tree_containment:
+            if self._containment_supervisor is None:
+                self._containment_supervisor = process_tree_supervisor()
+            observer = None
+            if lifecycle_observer is not None:
+                def observer(name, fields):
+                    lifecycle_observer(name, {**fields, "operation_id": operation_id})
+            spawn = self._containment_supervisor.run(
+                argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout, observer=observer)
+        else:
+            spawn = self._supervise(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
         results = []
         for c in conditions:
             if c.kind == "exit_code":

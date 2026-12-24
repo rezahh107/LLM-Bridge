@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from git_runtime import (
-    ConfigOverride, EnvironmentPolicy, ExpectedPostcondition, GitRepositoryContext,
+    ConfigOverride, DirectProcessSupervisor, EnvironmentPolicy, ExpectedPostcondition, GitRepositoryContext,
     GitRuntime, GitRuntimeError, PROFILES, RepositoryEnvironment, build_environment,
 )
 
@@ -604,6 +604,108 @@ class GitRuntimeTests(unittest.TestCase):
             runtime = GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
         self.addCleanup(runtime.close)
         self.assertEqual(runtime.git_version, "2.40.0")
+
+
+    def test_read_only_config_queries_accept_only_complete_known_forms(self):
+        runtime = self.runtime()
+        for args in (
+            ("config", "--get", "user.name"),
+            ("config", "--get-all", "--local", "user.name"),
+            ("config", "--get-regexp", "--null", "--no-includes", r"^user\."),
+            ("config", "--list", "--null", "--show-origin", "--show-scope"),
+        ):
+            with self.subTest(accepted=args):
+                self.assertTrue(runtime.execute(args, cwd=self.repo).stdout)
+
+    def test_read_only_config_queries_reject_adversarial_trailing_arguments(self):
+        runtime = self.runtime()
+        config = self.repo / ".git" / "config"
+        before = config.read_bytes()
+        outside = self.root / "outside.config"
+        for args in (
+            ("config",), ("config", "user.name", "changed"),
+            ("config", "--get"), ("config", "--list", "user.name"),
+            ("config", "--get", "user.name", "value-pattern"),
+            ("config", "--get", "user.name", "--unset"),
+            ("config", "--get", "--unset", "user.name"),
+            ("config", "--get", "--add", "user.name"),
+            ("config", "--list", "--edit"), ("config", "--list", "-e"),
+            ("config", "--list", "--file=" + str(outside)),
+            ("config", "--list", "-f", str(outside)),
+            ("config", "--list", "--blob=HEAD:config"),
+            ("config", "--list", "--global"), ("config", "--list", "--system"),
+            ("config", "--list", "--includes"),
+            ("config", "--list", "--null", "--null"),
+            ("config", "--get", "user.name", "--null"),
+            ("config", "--get", "--default=x", "user.name"),
+            ("config", "--get", "user"), ("config", "--get", "user.na me"),
+            ("config", "--get-regexp", ""), ("config", "--get-regexp", "a\nb"),
+        ):
+            with self.subTest(rejected=args):
+                with patch.object(GitRuntime, "_spawn", side_effect=AssertionError("Git must not start")):
+                    with self.assertRaises(GitRuntimeError):
+                        runtime.execute(args, cwd=self.repo)
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_repository_fsmonitor_is_rejected_and_never_executed(self):
+        sentinel = self.root / "fsmonitor-ran"
+        hook = self.root / "monitor.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{sentinel}'\n", encoding="utf-8")
+        hook.chmod(0o755)
+        runtime = self.runtime()
+        for value in (str(hook), "true", "false"):
+            with self.subTest(value=value):
+                oracle(self.repo, "config", "core.fsmonitor", value)
+                with self.assertRaisesRegex(GitRuntimeError, "core.fsmonitor") as caught:
+                    runtime.execute(("status",), cwd=self.repo)
+                self.assertEqual(caught.exception.record.failure_kind, "config-policy")
+                self.assertNotIn(str(hook), str(caught.exception))
+        self.assertFalse(sentinel.exists())
+        oracle(self.repo, "config", "--unset-all", "core.fsmonitor")
+        self.assertEqual(runtime.execute(("status", "--porcelain"), cwd=self.repo).stdout, b"")
+
+    def test_sync_profiles_keep_accepting_a_repository_fsmonitor_setting(self):
+        oracle(self.repo, "config", "core.fsmonitor", "true")
+        entries = self.runtime().inspect_effective_configuration(cwd=self.repo, profile="sync-fetch")
+        self.assertTrue(any(e.key == "core.fsmonitor" and e.scope == "local" for e in entries))
+
+    def test_injected_supervisor_receives_every_operation_and_its_evidence_is_kept(self):
+        calls = []
+
+        class Recording:
+            name = "recording"
+
+            def run(self, argv, *, cwd, env, input_data, timeout, observer=None):
+                calls.append((tuple(argv), timeout))
+                return DirectProcessSupervisor().run(
+                    argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+        with GitRuntime(executable=GIT, environment_source=dict(os.environ),
+                        process_supervisor=Recording()) as runtime:
+            result = runtime.execute(("rev-parse", "HEAD"), cwd=self.repo, timeout_seconds=7)
+        self.assertEqual([argv[-1] for argv, _ in calls], ["--list", "HEAD"])
+        self.assertEqual({timeout for _, timeout in calls}, {7})
+        self.assertEqual(result.record.supervisor, "direct-root-process-v1")
+        self.assertIsNone(result.record.process_tree_drained)
+        self.assertEqual(result.record.containment_records, ())
+
+    def test_explicit_timeout_is_bounded_by_the_profile_and_validated(self):
+        runtime = self.runtime()
+        seen = []
+        original = GitRuntime._spawn
+
+        def observe(argv, *, cwd, env, input_data, timeout):
+            seen.append(timeout)
+            return original(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+        with patch.object(GitRuntime, "_spawn", side_effect=observe):
+            runtime.execute(("rev-parse", "HEAD"), cwd=self.repo, timeout_seconds=100_000)
+        self.assertEqual(set(seen), {PROFILES["read-only"].timeout_seconds})
+        for invalid in (0, -1, float("nan"), float("inf"), "5", True):
+            with self.subTest(timeout=invalid), self.assertRaises(GitRuntimeError):
+                runtime.execute(("rev-parse", "HEAD"), cwd=self.repo, timeout_seconds=invalid)
+        with self.assertRaisesRegex(GitRuntimeError, "containment profile"):
+            runtime.execute(("rev-parse", "HEAD"), cwd=self.repo, lifecycle_observer=lambda *_: None)
 
 
 if __name__ == "__main__":
