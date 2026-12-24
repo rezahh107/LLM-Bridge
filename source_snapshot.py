@@ -1,0 +1,381 @@
+"""Immutable Source identity, temporary pin and self-contained Source bundle.
+
+A Candidate source is one exact commit and tree. The branch name is provenance
+only and is never resolved again. The bundle carries the complete history of
+the pinned commit, so later branch changes or garbage collection in the Owner's
+repository cannot affect a Patch Candidate. The Owner's files, index and
+branches are never changed; the only temporary effect is one Bridge-owned pin
+reference, removed only while it still names the exact recorded commit.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from enum import Enum
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+
+import bridge
+from bridge import Rejected
+from filesystem import FileIdentity, FilesystemError, SafeDirectory
+from git_metadata import GitEffectUnproven, last_operation_completion, run_recorded
+from git_runtime import PIN_PREFIX, GitRuntime, GitRuntimeError, resolve_git_directory
+from journal_store import (
+    CandidateStorage, JournalError, JournalStore, identity_matches, stable_identity,
+)
+
+JOURNAL_TYPE = "SOURCE_SNAPSHOT"
+BUNDLE_NAME = "source.bundle"
+STAGED_BUNDLE_NAME = "source.bundle.partial"
+
+
+class SnapshotStatus(str, Enum):
+    """Recovered situation of a Source snapshot; not a Candidate state."""
+
+    BUNDLE_READY = "BUNDLE_READY"
+    NOT_PERSISTED = "NOT_PERSISTED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+
+
+class SnapshotReviewRequired(Rejected):
+    """Recorded and actual Source evidence disagree; nothing was changed."""
+
+
+@dataclass(frozen=True)
+class RemotePolicy:
+    """Remote metadata that a Candidate may reproduce without guessing."""
+
+    fetch_url: str = ""
+    push_url: str = ""
+    omitted_reason: str = ""
+
+
+@dataclass(frozen=True)
+class SourceFacts:
+    repository: Path
+    identity: dict[str, object]
+    git_common_dir: Path
+    git_common_dir_identity: dict[str, str]
+    object_format: str
+    commit: str
+    tree: str
+    index: tuple[str, ...]
+    paths: tuple[str, ...]
+    remote: RemotePolicy
+    ignored_caches: tuple[str, ...]
+    ignored_files: tuple[str, ...]
+
+    @property
+    def repository_id(self) -> str:
+        return bridge.digest(repr(sorted(self.git_common_dir_identity.items())).encode("utf-8"))
+
+    @property
+    def index_sha256(self) -> str:
+        return bridge.digest("\0".join(self.index).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class SourceSnapshot:
+    snapshot_id: str
+    source_repository_id: str
+    source_git_common_dir: str
+    object_format: str
+    source_ref: str
+    source_commit: str
+    source_tree: str
+    source_remote: dict[str, str]
+    dirty_state: str
+    source_bundle_sha256: str
+    bundle_path: str
+    bundle_identity: dict[str, str]
+
+    @classmethod
+    def from_dict(cls, value: dict[str, object]) -> "SourceSnapshot":
+        try:
+            return cls(**value)
+        except TypeError as error:
+            raise SnapshotReviewRequired("The recorded Source snapshot is incomplete.") from error
+
+
+# ------------------------------------------------------------------ qualification
+
+
+def remote_policy(repo: Path, runtime: GitRuntime) -> RemotePolicy:
+    def values(key: str) -> list[str]:
+        return bridge.nul(bridge.git(
+            repo, "config", "--get-all", "--null", key, allowed=(0, 1), runtime=runtime))
+
+    fetch, push = values("remote.origin.url"), values("remote.origin.pushurl")
+    if not fetch:
+        return RemotePolicy(omitted_reason="The source has no origin remote.")
+    if len(fetch) != 1 or len(push) > 1:
+        return RemotePolicy(omitted_reason="The source origin has more than one URL.")
+    if not bridge.network_url(fetch[0]):
+        return RemotePolicy(omitted_reason="The source origin is not a credential-free HTTPS or SSH URL.")
+    if push and not bridge.network_url(push[0]):
+        return RemotePolicy(omitted_reason="The source push URL is not a credential-free HTTPS or SSH URL.")
+    return RemotePolicy(fetch[0], push[0] if push and push[0] != fetch[0] else "")
+
+
+def _common_directory(git_dir: Path) -> Path:
+    marker = git_dir / "commondir"
+    if not marker.exists():
+        return git_dir
+    value = Path(marker.read_text(encoding="utf-8").strip())
+    return (value if value.is_absolute() else git_dir / value).resolve()
+
+
+def _require_complete_object_store(repo: Path, common: Path, runtime: GitRuntime) -> None:
+    for relative, reason in (
+        ("shallow", "a shallow history"), ("objects/info/alternates", "an alternate object store"),
+        ("objects/info/http-alternates", "an alternate object store"),
+        ("info/grafts", "grafted history"), ("refs/replace", "replacement objects"),
+        ("reftable", "an unsupported reference storage format"),
+    ):
+        path = common / relative
+        if path.is_symlink() or path.is_file() or (path.is_dir() and any(path.iterdir())):
+            raise Rejected(f"The source repository uses {reason}. Use an ordinary complete clone.")
+    if any((common / "objects/pack").glob("*.promisor")):
+        raise Rejected("The source repository is a partial clone. Use an ordinary complete clone.")
+    for entry in runtime.inspect_effective_configuration(cwd=repo):
+        key, value = entry.key.lower(), entry.value
+        if (key == "extensions.partialclone" or re.fullmatch(r"remote\..*\.(promisor|partialclonefilter)", key)):
+            raise Rejected("The source repository is a partial clone. Use an ordinary complete clone.")
+        if key == "extensions.refstorage" and str(value).lower() != "files":
+            raise Rejected("The source repository uses an unsupported reference storage format.")
+
+
+def qualify_source(repo, runtime: GitRuntime, *, reject_ignored: bool = True) -> SourceFacts:
+    """Read and qualify the exact clean committed Source without changing it."""
+    repo = bridge.directory(repo)
+    meta, index, paths = bridge.git_state(repo, clean=True, runtime=runtime)
+    bridge.verify_index_bytes(repo, index, runtime=runtime)
+    git_dir = resolve_git_directory(repo)
+    common = _common_directory(git_dir)
+    _require_complete_object_store(repo, common, runtime)
+
+    def read(*args: str) -> str:
+        return bridge.git(repo, *args, runtime=runtime).decode("utf-8").strip()
+
+    ignored = bridge.nul(bridge.git(
+        repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+        runtime=runtime))
+    base_dirs = {parent.as_posix().casefold() for path in paths for parent in Path(path).parents}
+    caches = [path for path in ignored if bridge.new_junk(
+        path + "x" if path.endswith("/") else path, base_dirs)]
+    others = sorted(set(ignored) - set(caches))
+    if others and reject_ignored:
+        raise Rejected(
+            "The source contains ignored local files that a Patch Candidate would not carry: "
+            + ", ".join(others[:20]) + (", …" if len(others) > 20 else "")
+            + ". Move them elsewhere or commit what the Candidate needs. Bridge changes nothing here.")
+    with SafeDirectory.open(common) as directory:
+        common_identity = stable_identity(directory.identity)
+    return SourceFacts(
+        repository=repo, identity=meta, git_common_dir=common,
+        git_common_dir_identity=common_identity,
+        object_format=read("rev-parse", "--show-object-format"),
+        commit=meta["head"], tree=read("rev-parse", "--verify", "HEAD^{tree}"),
+        index=index, paths=tuple(paths), remote=remote_policy(repo, runtime),
+        ignored_caches=tuple(sorted(caches)), ignored_files=tuple(others))
+
+
+# ------------------------------------------------------------------ pin and bundle
+
+
+def pin_target(repo: Path, snapshot_id: str, runtime: GitRuntime) -> str | None:
+    """Return the OID the exact pin reference names now, without following names."""
+    ref = PIN_PREFIX + snapshot_id
+    raw = bridge.git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref, runtime=runtime)
+    found = [line.split(" ", 1) for line in raw.decode("utf-8").splitlines()]
+    return next((oid for name, oid in found if name == ref), None)
+
+
+def verify_bundle(path: Path, snapshot_id: str, commit: str, tree: str, object_format: str,
+                  runtime: GitRuntime) -> None:
+    """Prove in an empty repository that the bundle alone holds the complete Source."""
+    pin = PIN_PREFIX + snapshot_id
+    with tempfile.TemporaryDirectory() as temporary:
+        empty = Path(temporary).resolve() / "check"
+        empty.mkdir()
+
+        def run(*args, profile):
+            result = runtime.execute(args, cwd=empty, profile=profile)
+            if result.record.process_tree_drained is not True:
+                raise GitEffectUnproven("The bundle check has no proven completion.")
+            return result.stdout.decode("utf-8").strip()
+
+        try:
+            run("init", "--quiet", "--template=", f"--object-format={object_format}",
+                f"--initial-branch=bridge/bundle-check/{snapshot_id}", profile="candidate-init")
+            run("bundle", "verify", "--quiet", str(path), profile="candidate-import")
+            run(*import_command(path, pin), profile="candidate-import")
+            refs = run("for-each-ref", "--format=%(refname) %(objectname)", profile="verify-read")
+            found_commit = run("rev-parse", "--verify", commit + "^{commit}", profile="verify-read")
+            found_tree = run("rev-parse", "--verify", commit + "^{tree}", profile="verify-read")
+            run("fsck", "--full", "--strict", "--no-dangling", "--no-progress", profile="verify-read")
+        except GitRuntimeError as error:
+            raise Rejected("The Source bundle is not complete and independent: "
+                           + bridge._runtime_git_failure("bundle", error)) from error
+        if refs != f"{pin} {commit}" or found_commit != commit or found_tree != tree:
+            raise Rejected("The Source bundle does not contain the exact pinned commit and tree.")
+
+
+def import_command(bundle: Path, pin: str) -> tuple[str, ...]:
+    return ("fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance",
+            "--no-recurse-submodules", "--no-show-forced-updates", str(bundle), f"{pin}:{pin}")
+
+
+def _release_pin(journal: JournalStore, repo: Path, snapshot_id: str, commit: str,
+                 runtime: GitRuntime) -> bool:
+    """Delete only the exact recorded pin. A changed or missing pin is reported."""
+    current = pin_target(repo, snapshot_id, runtime)
+    if current != commit:
+        journal.append("PIN_CONFLICT", {"expected": commit, "actual": current})
+        return False
+    run_recorded(
+        journal, runtime, "SOURCE_PIN_DELETE",
+        ("update-ref", "--no-deref", "-d", PIN_PREFIX + snapshot_id, commit),
+        cwd=repo, profile="source-pin")
+    if pin_target(repo, snapshot_id, runtime) is not None:
+        journal.append("PIN_CONFLICT", {"expected": None, "actual": "present"})
+        return False
+    journal.append("PIN_DELETED", {"commit": commit})
+    return True
+
+
+def create_snapshot(repo, storage: CandidateStorage, runtime: GitRuntime, *,
+                    snapshot_id: str | None = None, facts: SourceFacts | None = None,
+                    checkpoint=lambda stage: None) -> SourceSnapshot:
+    """Create one durable, independently verified Source bundle."""
+    first = facts or qualify_source(repo, runtime)
+    repo = first.repository
+    storage.require_separate(repo, first.git_common_dir)
+    snapshot_id = snapshot_id or secrets.token_hex(8)
+    pin = PIN_PREFIX + snapshot_id
+    zero = "0" * len(first.commit)
+    with storage.directory("snapshots") as parent, JournalStore.create(
+            parent, JOURNAL_TYPE, snapshot_id, "SOURCE_QUALIFIED", {
+                "repository": str(repo), "git_common_dir": str(first.git_common_dir),
+                "git_common_dir_identity": first.git_common_dir_identity,
+                "object_format": first.object_format, "ref": first.identity["branch"],
+                "commit": first.commit, "tree": first.tree,
+                "index_sha256": first.index_sha256, "remote": asdict(first.remote),
+                "ignored_caches": list(first.ignored_caches),
+            }, durability=storage.durability) as journal, journal.exclusive():
+        checkpoint("qualified")
+        run_recorded(journal, runtime, "SOURCE_PIN_CREATE",
+                     ("update-ref", "--no-deref", pin, first.commit, zero),
+                     cwd=repo, profile="source-pin")
+        checkpoint("pinned")
+        if pin_target(repo, snapshot_id, runtime) != first.commit:
+            raise SnapshotReviewRequired("The Source pin does not name the captured commit.")
+        journal.append("PIN_CREATED", {"commit": first.commit})
+        try:
+            if qualify_source(repo, runtime, reject_ignored=facts is None) != first:
+                raise Rejected("The source repository changed during capture. Try again.")
+            with storage.directory("bundles", snapshot_id) as directory:
+                staged = Path(storage.root).resolve() / "bundles" / snapshot_id / STAGED_BUNDLE_NAME
+                run_recorded(journal, runtime, "SOURCE_BUNDLE_CREATE",
+                             ("bundle", "create", "--quiet", str(staged), pin),
+                             cwd=repo, profile="source-bundle")
+                checkpoint("bundled")
+                with directory.open_file(
+                        STAGED_BUNDLE_NAME, read_write=True, for_rename=True) as file:
+                    file.flush()
+                    sha256, identity = file.sha256(), file.identity
+                    journal.append("BUNDLE_WRITTEN", {
+                        "sha256": sha256, "identity": stable_identity(identity)})
+                    verify_bundle(staged, snapshot_id, first.commit, first.tree,
+                                  first.object_format, runtime)
+                    if file.sha256() != sha256:
+                        raise Rejected("The Source bundle changed during verification.")
+                    directory.rename_no_replace(file, BUNDLE_NAME)
+                directory.flush()
+                checkpoint("renamed")
+                snapshot = SourceSnapshot(
+                    snapshot_id=snapshot_id,
+                    source_repository_id=first.repository_id,
+                    source_git_common_dir=str(first.git_common_dir),
+                    object_format=first.object_format, source_ref=str(first.identity["branch"]),
+                    source_commit=first.commit, source_tree=first.tree,
+                    source_remote=asdict(first.remote), dirty_state="CLEAN",
+                    source_bundle_sha256=sha256, bundle_path=str(staged.with_name(BUNDLE_NAME)),
+                    bundle_identity=stable_identity(identity))
+                revalidate_bundle(snapshot)
+                journal.append("BUNDLE_PERSISTED", asdict(snapshot))
+        except GitEffectUnproven:
+            raise  # A Git process may still use the pin; leave it for recovery.
+        except Exception:
+            _release_pin(journal, repo, snapshot_id, first.commit, runtime)
+            raise
+        checkpoint("persisted")
+        _release_pin(journal, repo, snapshot_id, first.commit, runtime)
+        return snapshot
+
+
+def revalidate_bundle(snapshot: SourceSnapshot) -> None:
+    """Confirm the durable bundle's bytes and native identity before each use."""
+    path = Path(snapshot.bundle_path)
+    try:
+        with SafeDirectory.open(path.parent) as directory, directory.open_file(path.name) as file:
+            valid = (identity_matches(snapshot.bundle_identity, file.identity)
+                     and file.sha256() == snapshot.source_bundle_sha256)
+    except (FilesystemError, OSError) as error:
+        raise SnapshotReviewRequired("The Source bundle is missing or unreadable.") from error
+    if not valid:
+        raise SnapshotReviewRequired("The Source bundle differs from its durable record.")
+
+
+def recover_snapshot(storage: CandidateStorage, snapshot_id: str, runtime: GitRuntime
+                     ) -> tuple[SnapshotStatus, SourceSnapshot | None]:
+    """Reconcile an interrupted snapshot from durable evidence only.
+
+    A complete bundle is reused after revalidation. Partial files stay in place.
+    A leftover pin is removed only while the recorded repository still has it at
+    the recorded commit and no recorded Git process may still be running.
+    """
+    with storage.directory("snapshots") as parent:
+        try:
+            journal = JournalStore.open(parent, JOURNAL_TYPE, snapshot_id,
+                                        durability=storage.durability)
+        except (JournalError, FilesystemError):
+            return SnapshotStatus.REVIEW_REQUIRED, None
+        with journal, journal.exclusive():
+            records = journal.records()
+            by_kind = {record.kind: record.data for record in records}
+            source = records[0].data
+            snapshot = None
+            if "BUNDLE_PERSISTED" in by_kind:
+                try:
+                    snapshot = SourceSnapshot.from_dict(by_kind["BUNDLE_PERSISTED"])
+                    revalidate_bundle(snapshot)
+                except SnapshotReviewRequired:
+                    return SnapshotStatus.REVIEW_REQUIRED, None
+            status = (SnapshotStatus.BUNDLE_READY if snapshot
+                      else SnapshotStatus.NOT_PERSISTED)
+            if "PIN_DELETED" in by_kind:
+                return status, snapshot
+            if "PIN_CONFLICT" in by_kind:
+                return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
+            if not any(r.kind == "GIT_OPERATION_INTENT" for r in records):
+                return status, snapshot
+            if last_operation_completion(journal) != "ENDED":
+                return SnapshotStatus.REVIEW_REQUIRED, snapshot
+            repo = Path(source["repository"])
+            try:
+                with SafeDirectory.open(source["git_common_dir"]) as common:
+                    same = identity_matches(source["git_common_dir_identity"], common.identity)
+                if not same:
+                    raise Rejected("The source repository was replaced.")
+                current = pin_target(repo, snapshot_id, runtime)
+                if current is None:
+                    journal.append("PIN_ABSENT", {})
+                elif not _release_pin(journal, repo, snapshot_id, source["commit"], runtime):
+                    return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
+            except (Rejected, GitRuntimeError, FilesystemError, OSError):
+                # The bundle never depends on the source; only the pin remains unresolved.
+                return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
+            return status, snapshot
