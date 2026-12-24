@@ -282,15 +282,17 @@ def create_snapshot(repo, storage: CandidateStorage, runtime: GitRuntime, *,
                              ("bundle", "create", "--quiet", str(staged), pin),
                              cwd=repo, profile="source-bundle")
                 checkpoint("bundled")
-                with directory.open_file(
-                        STAGED_BUNDLE_NAME, read_write=True, for_rename=True) as file:
+                with directory.open_file(STAGED_BUNDLE_NAME, read_write=True) as file:
                     file.flush()
                     sha256, identity = file.sha256(), file.identity
-                    journal.append("BUNDLE_WRITTEN", {
-                        "sha256": sha256, "identity": stable_identity(identity)})
-                    verify_bundle(staged, snapshot_id, first.commit, first.tree,
-                                  first.object_format, runtime)
-                    if file.sha256() != sha256:
+                journal.append("BUNDLE_WRITTEN", {
+                    "sha256": sha256, "identity": stable_identity(identity)})
+                # No handle may stay open here: Git for Windows does not share delete access.
+                verify_bundle(staged, snapshot_id, first.commit, first.tree,
+                              first.object_format, runtime)
+                with directory.open_file(
+                        STAGED_BUNDLE_NAME, read_write=True, for_rename=True) as file:
+                    if not file.identity.same_object(identity) or file.sha256() != sha256:
                         raise Rejected("The Source bundle changed during verification.")
                     directory.rename_no_replace(file, BUNDLE_NAME)
                 directory.flush()
