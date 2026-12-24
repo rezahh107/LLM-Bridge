@@ -16,6 +16,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import signal
 import socket
@@ -29,6 +30,7 @@ _PR_GET_CHILD_SUBREAPER = 37
 _HANDSHAKE_SECONDS = 15.0
 _DRAIN_GRACE_SECONDS = 10.0
 _MAX_MESSAGE = 32 * 1024 * 1024
+CONTAINMENT_VARIABLE = "LLM_BRIDGE_CONTAINMENT"
 
 
 def _send(channel: socket.socket, message: dict[str, object]) -> None:
@@ -68,6 +70,51 @@ def boot_identity() -> str | None:
         return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
     except OSError:
         return None
+
+
+def contained_processes(token: str) -> list[int] | None:
+    """Find live processes of one contained operation by its inherited token.
+
+    None means that absence is not proven. The contained tree holds only Git and
+    the Python helper, whose environments their own user can read; an unreadable
+    process of another program (ssh-agent, a browser) is therefore not part of it.
+    A process that deliberately hides from its own user is out of scope.
+    """
+    helper = os.path.basename(os.path.realpath(sys.executable))[:15]
+    marker = f"{CONTAINMENT_VARIABLE}={token}".encode("ascii")
+    found, uncertain = [], False
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{name}").st_uid != os.geteuid():
+                continue
+            with open(f"/proc/{name}/environ", "rb") as stream:
+                if marker in stream.read().split(b"\0"):
+                    found.append(int(name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            try:
+                with open(f"/proc/{name}/comm", encoding="utf-8", errors="replace") as stream:
+                    program = stream.read().strip()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            uncertain = uncertain or program.startswith("git") or program == helper
+    return found or (None if uncertain else [])
+
+
+def recorded_completion(records: dict[str, dict[str, object]]) -> str:
+    """Classify a recorded operation after a restart: ENDED, ACTIVE or UNKNOWN."""
+    if ("PROCESS_CREATE_INTENT" not in records or "NO_PROCESS_LAUNCHED" in records
+            or "VERIFY_PROCESS_TREE_DRAINED" in records):
+        return "ENDED"
+    intent = records["PROCESS_CREATE_INTENT"]
+    boot = boot_identity()
+    if intent.get("boot") and boot and intent["boot"] != boot:
+        return "ENDED"  # No process survives a restart of the system.
+    live = contained_processes(str(intent["containment"]))
+    return "UNKNOWN" if live is None else "ACTIVE" if live else "ENDED"
 
 
 # --------------------------------------------------------------------------- helper
@@ -238,7 +285,10 @@ class LinuxProcessTreeSupervisor:
                 supervisor=self.name, process_tree_drained=drained,
                 containment_records=tuple(evidence))
 
-        record("PROCESS_CREATE_INTENT", supervisor=self.name)
+        token = secrets.token_hex(16)
+        env = {**env, CONTAINMENT_VARIABLE: token}
+        record("PROCESS_CREATE_INTENT", supervisor=self.name, containment=token,
+               boot=boot_identity())
         ours, theirs = socket.socketpair()
         helper = None
         identity = None

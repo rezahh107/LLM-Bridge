@@ -152,6 +152,8 @@ class EnvironmentPolicy:
 class RepositoryEnvironment:
     index_file: str | Path | None = None
     object_directory: str | Path | None = None
+    # One read-only object directory; Git never writes into an alternate.
+    alternate_object_directory: str | Path | None = None
 
     def variables(self) -> dict[str, str]:
         out = {}
@@ -165,6 +167,12 @@ class RepositoryEnvironment:
             if not p.is_absolute() or not p.is_dir():
                 raise ValueError("Controlled object directory must be an existing absolute directory.")
             out["GIT_OBJECT_DIRECTORY"] = str(p)
+        if self.alternate_object_directory is not None:
+            p = Path(self.alternate_object_directory)
+            if (self.object_directory is None or not p.is_absolute() or not p.is_dir()
+                    or os.pathsep in str(p) or str(p).startswith('"')):
+                raise ValueError("A controlled alternate requires a primary object directory and one plain path.")
+            out["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(p)
         return out
 
 
@@ -276,6 +284,88 @@ def _validate_config_query(args: Sequence[str]) -> None:
         raise GitRuntimeError("A git config name pattern must be a single non-empty line.")
 
 
+_NO_MAINTENANCE = (
+    ConfigOverride("gc.auto", "0", "Bridge maintenance isolation"),
+    ConfigOverride("maintenance.auto", "false", "Bridge maintenance isolation"),
+)
+_IMPORT_OVERRIDES = (
+    *_NO_MAINTENANCE,
+    ConfigOverride("transfer.fsckObjects", "true", "Bridge import verification"),
+    ConfigOverride("pack.writeReverseIndex", "false", "Bridge metadata inventory v1"),
+    ConfigOverride("fetch.writeCommitGraph", "false", "Bridge metadata inventory v1"),
+)
+_ID = r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"
+_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+_PIN = rf"refs/bridge/pins/{_ID}"
+_PATCH = rf"bridge/patch-candidate/{_ID}"
+_ABSOLUTE = object()  # One absolute, NUL- and newline-free path argument.
+# Complete argument vectors: strings are full-match patterns. No form can name an
+# Owner branch, so none can move or check out main or master.
+_CANDIDATE_FORMS = {
+    "source-pin": (
+        ("update-ref", "--no-deref", _PIN, _OID, r"(?:0{40}|0{64})"),
+        ("update-ref", "--no-deref", "-d", _PIN, rf"(?!0+\Z){_OID}"),
+    ),
+    "source-bundle": (("bundle", "create", "--quiet", _ABSOLUTE, _PIN),),
+    "candidate-init": (
+        ("init", "--quiet", "--template=", "--object-format=(?:sha1|sha256)",
+         rf"--initial-branch={_PATCH}"),
+        ("init", "--quiet", "--template=", "--object-format=(?:sha1|sha256)",
+         rf"--initial-branch=bridge/bundle-check/{_ID}"),
+    ),
+    "candidate-import": (
+        ("bundle", "verify", "--quiet", _ABSOLUTE),
+        ("fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance",
+         "--no-recurse-submodules", "--no-show-forced-updates", _ABSOLUTE, rf"({_PIN}):\1"),
+    ),
+    "candidate-branch": (
+        ("update-ref", "--no-deref", "--stdin", "-z"),
+        ("read-tree", _OID),
+        ("checkout-index", "--all", "--index", "--quiet"),
+        ("config", "--local", r"remote\.origin\.(?:url|pushurl)", r"[A-Za-z0-9][^\x00-\x20]*"),
+        ("config", "--local", r"remote\.origin\.fetch",
+         r"\+refs/heads/\*:refs/remotes/origin/\*"),
+    ),
+    "worktree-registration": (
+        ("worktree", "add", "--quiet", "-b", rf"bridge/mission-candidate/{_ID}", _ABSOLUTE, _OID),
+        ("read-tree", _OID),  # Drop cached stat data after exact CRLF restoration.
+    ),
+    "verify-tree": (
+        ("read-tree", _OID),
+        ("hash-object", "-w", r"--path=[^\x00-\x1f]+", "--stdin"),
+        ("update-index", "-z", "--index-info"),
+        ("write-tree",),
+    ),
+    "verify-read": (
+        ("fsck", "--full", "--strict", "--no-dangling", "--no-progress"),
+        ("fsck", "--full", "--strict", "--no-dangling", "--no-progress", _OID),
+        ("cat-file", "--batch-check=%\\(objectname\\) %\\(objecttype\\) %\\(objectsize\\)"),
+        ("cat-file", "--batch"),
+        ("rev-list", "--objects", "--no-object-names", _OID),
+        ("ls-tree", "-r", "-z", "--full-tree", _OID),
+        ("ls-files", "--stage", "-z"),
+        ("for-each-ref", r"--format=%\(refname\) %\(objectname\)"),
+        ("rev-parse", "--verify", rf"{_OID}\^\{{(?:commit|tree)\}}"),
+    ),
+}
+_BRANCH_TRANSACTION = re.compile(
+    rf"create refs/heads/{_PATCH}\0{_OID}\0(?:delete {_PIN}\0{_OID}\0)?".encode("ascii"))
+
+
+def _validate_candidate_form(args: Sequence[str], profile_name: str, input_data) -> None:
+    def matches(value: str, expected) -> bool:
+        if expected is _ABSOLUTE:
+            return Path(value).is_absolute() and not any(ord(c) < 32 for c in value)
+        return re.fullmatch(expected, value) is not None
+
+    if not any(len(form) == len(args) and all(map(matches, args, form))
+               for form in _CANDIDATE_FORMS[profile_name]):
+        raise GitRuntimeError(f"Unsupported arguments for the {profile_name!r} profile.")
+    if tuple(args[:1]) == ("update-ref",) and "--stdin" in args:
+        if not isinstance(input_data, bytes) or not _BRANCH_TRANSACTION.fullmatch(input_data):
+            raise GitRuntimeError("The Candidate branch transaction is not in its exact form.")
+
+
 PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "read-only": OperationProfile(
         "read-only", frozenset({"--version", "version", "rev-parse", "remote", "symbolic-ref",
@@ -304,7 +394,48 @@ PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
     "release-read": OperationProfile(
         "release-read", frozenset({"rev-parse", "ls-tree", "cat-file"}), timeout_seconds=30,
         metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    # Candidate operations. Each accepts only the exact forms in _CANDIDATE_FORMS,
+    # names only Bridge-owned refs, and requires a proven-empty process tree.
+    "source-pin": OperationProfile(
+        "source-pin", frozenset({"update-ref"}), timeout_seconds=30,
+        metadata_effects=("refs/bridge/pins/<snapshot-id>",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "source-bundle": OperationProfile(
+        "source-bundle", frozenset({"bundle"}), timeout_seconds=600,
+        metadata_effects=("explicit bundle file only",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "candidate-init": OperationProfile(
+        "candidate-init", frozenset({"init"}), timeout_seconds=60,
+        metadata_effects=("new standalone .git directory",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "candidate-import": OperationProfile(
+        "candidate-import", frozenset({"bundle", "fetch"}), timeout_seconds=600,
+        metadata_effects=("objects", "refs/bridge/pins/<snapshot-id>"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR, *_IMPORT_OVERRIDES),
+        process_tree_containment=True),
+    "candidate-branch": OperationProfile(
+        "candidate-branch", frozenset({"update-ref", "read-tree", "checkout-index", "config"}),
+        timeout_seconds=300,
+        metadata_effects=("refs/heads/bridge/patch-candidate/<id>", "index", "working-tree"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "worktree-registration": OperationProfile(
+        "worktree-registration", frozenset({"worktree", "read-tree"}), timeout_seconds=600,
+        metadata_effects=("worktrees/<id>", "refs/heads/bridge/mission-candidate/<id>",
+                          "Candidate working tree"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "verify-tree": OperationProfile(
+        "verify-tree", frozenset({"read-tree", "hash-object", "update-index", "write-tree"}),
+        timeout_seconds=300, metadata_effects=("explicit temporary index and object directory only",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR, *_NO_MAINTENANCE), process_tree_containment=True),
+    "verify-read": OperationProfile(
+        "verify-read", frozenset({"fsck", "cat-file", "rev-list", "ls-tree", "ls-files",
+                                  "for-each-ref", "rev-parse"}),
+        timeout_seconds=600, metadata_effects=("none-intended",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
 })
+PATCH_BRANCH_PREFIX = "bridge/patch-candidate/"
+MISSION_BRANCH_PREFIX = "bridge/mission-candidate/"
+PIN_PREFIX = "refs/bridge/pins/"
 _SENSITIVE = re.compile(
     r"(?:^|\.)(?:password|token|extraheader|privatekey|signingkey|sshcommand)$|^credential\.|^http\..*\.extraheader$",
     re.I,
@@ -660,7 +791,7 @@ class GitRuntime:
                if item.key.lower() not in _NEUTRALIZED_REQUEST_KEYS):
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         non_sync_overrides = _NON_SYNC_OVERRIDES
-        if profile.name == "object-write":
+        if profile.name in {"object-write", "verify-tree"}:
             # hash-object writes only to the explicit, empty temporary ODB.
             # safecrlf round-trip rejection does not apply to this prediction-only
             # canonicalization; Attributes and the resulting OID are validated
@@ -782,7 +913,7 @@ class GitRuntime:
         return profile
 
     @staticmethod
-    def _validate_command(args: Sequence[str], profile: OperationProfile):
+    def _validate_command(args: Sequence[str], profile: OperationProfile, input_data=None):
         if not args or any(not isinstance(a, str) or "\x00" in a for a in args):
             raise GitRuntimeError("Git arguments must be non-empty NUL-free strings.")
         if args[0] not in profile.allowed_commands:
@@ -791,6 +922,9 @@ class GitRuntime:
                a.startswith(("--config-env=", "--git-dir", "--work-tree", "--separate-git-dir"))
                for a in args):
             raise GitRuntimeError("Git global options and repository routing must use typed Runtime arguments.")
+        if profile.name in _CANDIDATE_FORMS:
+            _validate_candidate_form(args, profile.name, input_data)
+            return
         if args[0] == "config":
             _validate_config_query(args)
         if args[0] == "remote" and (len(args) < 2 or args[1] != "get-url"):
@@ -877,7 +1011,7 @@ class GitRuntime:
                 repository_environment=RepositoryEnvironment(), repository_context=None,
                 timeout_seconds=None, lifecycle_observer=None):
         p = self._profile(profile)
-        self._validate_command(args, p)
+        self._validate_command(args, p, input_data)
         if timeout_seconds is None:
             timeout = p.timeout_seconds
         elif (type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
@@ -934,6 +1068,27 @@ class GitRuntime:
                 raise GitRuntimeError("The object-write directory must be empty before use.")
             if repository_context is not None:
                 raise GitRuntimeError("object-write does not accept alternate repository context.")
+        elif p.name == "candidate-init":
+            if cwd is None or not cwd.is_dir() or any(cwd.iterdir()):
+                raise GitRuntimeError("candidate-init requires an existing empty directory.")
+            if repository_context is not None or repository_environment != RepositoryEnvironment():
+                raise GitRuntimeError("candidate-init does not accept repository routing.")
+        elif p.name == "verify-tree":
+            if (repository_context is None or repository_environment.index_file is None
+                    or repository_environment.object_directory is None
+                    or repository_environment.alternate_object_directory is None):
+                raise GitRuntimeError(
+                    "verify-tree requires a typed context, temporary index and temporary object directory.")
+            git_dir = Path(repository_context.git_dir)
+            for value in (repository_environment.index_file, repository_environment.object_directory):
+                if Path(value).resolve().is_relative_to(git_dir):
+                    raise GitRuntimeError("verify-tree must not write into the Candidate Git directory.")
+        elif p.name == "verify-read" and repository_context is not None:
+            pass
+        elif p.process_tree_containment and (
+                cwd is None or repository_context is not None
+                or repository_environment != RepositoryEnvironment()):
+            raise GitRuntimeError(f"{p.name} requires only an explicit working directory.")
         elif (repository_context is not None and args[0] not in {"check-ignore", "check-attr"}
               and p.name != "release-read"):
             raise GitRuntimeError("Typed Git-dir/Worktree context is reserved for check-ignore/check-attr and the constrained release-read profile.")

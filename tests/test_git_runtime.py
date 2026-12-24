@@ -708,5 +708,71 @@ class GitRuntimeTests(unittest.TestCase):
             runtime.execute(("rev-parse", "HEAD"), cwd=self.repo, lifecycle_observer=lambda *_: None)
 
 
+class CandidateProfileTests(unittest.TestCase):
+    """The Candidate profiles accept only their exact argument forms."""
+
+    setUp = GitRuntimeTests.setUp  # The same small repository fixture.
+
+    def rejected(self, runtime, profile, *args, **options):
+        before = {p: p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}
+        with self.assertRaises(GitRuntimeError):
+            runtime.execute(args, cwd=self.repo, profile=profile, **options)
+        self.assertEqual({p: p.read_bytes() for p in self.repo.rglob("*") if p.is_file()}, before)
+
+    def test_other_references_paths_and_options_are_refused_before_launch(self):
+        head = oracle(self.repo, "rev-parse", "HEAD").strip()
+        zero, pin = "0" * 40, "refs/bridge/pins/abc"
+        absolute = str(self.root / "new")
+        with GitRuntime() as runtime:
+            for profile, args in (
+                ("source-pin", ("update-ref", "--no-deref", "refs/heads/main", head, zero)),
+                ("source-pin", ("update-ref", "--no-deref", pin + "/../../heads/x", head, zero)),
+                ("source-pin", ("update-ref", "--no-deref", pin, head)),
+                ("source-pin", ("update-ref", "--no-deref", pin, head, head)),
+                ("source-pin", ("update-ref", "--no-deref", "-d", pin)),
+                ("source-pin", ("update-ref", "--no-deref", "-d", pin, zero)),
+                ("source-bundle", ("bundle", "create", "--quiet", "relative.bundle", pin)),
+                ("source-bundle", ("bundle", "create", "--quiet", absolute, "--all")),
+                ("candidate-import", ("fetch", "--quiet", "origin")),
+                ("candidate-import", (
+                    "fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance",
+                    "--no-recurse-submodules", "--no-show-forced-updates", "https://example.invalid/x",
+                    f"{pin}:{pin}")),
+                ("candidate-branch", ("config", "--local", "core.hooksPath", "x")),
+                ("candidate-branch", ("checkout-index", "--all", "--index", "--quiet", "--force")),
+                ("worktree-registration", ("worktree", "add", "--quiet", "-B",
+                                           "bridge/mission-candidate/abc", absolute, head)),
+                ("worktree-registration", ("worktree", "add", "--quiet", "-b", "main", absolute, head)),
+                ("worktree-registration", ("worktree", "add", "--quiet", "-b",
+                                           "bridge/mission-candidate/abc", absolute, "main")),
+                ("worktree-registration", ("worktree", "remove", absolute)),
+                ("worktree-registration", ("worktree", "prune")),
+                ("verify-read", ("fsck", "--lost-found")),
+                ("verify-tree", ("read-tree", head)),
+            ):
+                with self.subTest(profile=profile, args=args):
+                    self.rejected(runtime, profile, *args)
+
+    def test_branch_transaction_accepts_only_create_and_exact_pin_delete(self):
+        head = oracle(self.repo, "rev-parse", "HEAD").strip()
+        args = ("update-ref", "--no-deref", "--stdin", "-z")
+        create = f"create refs/heads/bridge/patch-candidate/abc\0{head}\0".encode()
+        with GitRuntime() as runtime:
+            for data in (None, b"", create + b"option no-deref\0", create + create,
+                         create.replace(b"create", b"update"), b"delete refs/heads/main\0" + head.encode() + b"\0",
+                         create.replace(b"bridge/patch-candidate/abc", b"main")):
+                with self.subTest(data):
+                    self.rejected(runtime, "candidate-branch", *args, input_data=data)
+            result = runtime.execute(args, cwd=self.repo, profile="candidate-branch", input_data=create)
+            self.assertTrue(result.record.process_tree_drained)
+        self.assertEqual(oracle(self.repo, "rev-parse", "refs/heads/bridge/patch-candidate/abc").strip(), head)
+
+    def test_init_needs_an_empty_directory(self):
+        args = ("init", "--quiet", "--template=", "--object-format=sha1",
+                "--initial-branch=bridge/patch-candidate/abc")
+        with GitRuntime() as runtime:
+            self.rejected(runtime, "candidate-init", *args)
+
+
 if __name__ == "__main__":
     unittest.main()

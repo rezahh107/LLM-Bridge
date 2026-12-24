@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 import threading
 from typing import Callable, Iterator
@@ -81,9 +82,12 @@ def strict_json(raw: bytes) -> object:
 
 
 def stable_identity(identity: FileIdentity) -> dict[str, str]:
-    """Return the identity fields that ordinary content changes do not affect."""
+    """Return the identity fields that content changes and remounts do not affect."""
+    volume = identity.volume_id
+    if identity.platform == "linux":
+        volume = ":".join(volume.split(":")[:2])  # The mount ID is not durable.
     return {
-        "platform": identity.platform, "volume_id": identity.volume_id,
+        "platform": identity.platform, "volume_id": volume,
         "file_id": identity.file_id, "generation": identity.generation,
         "kind": identity.kind,
     }
@@ -95,9 +99,69 @@ def identity_matches(value: object, actual: FileIdentity) -> bool:
     try:
         return FileIdentity.from_dict({
             **value, "size": actual.size, "change_time_ns": actual.change_time_ns,
-        }).same_object(actual)
+        }).same_durable_object(actual)
     except (TypeError, FilesystemError):
         return False
+
+
+def default_state_root() -> Path:
+    """Return the private per-user directory for Candidate state."""
+    override = os.environ.get("LLM_BRIDGE_STATE_DIR")
+    if override:
+        root = Path(override)
+    elif os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            raise JournalError("LOCALAPPDATA is required for Candidate state.")
+        root = Path(base) / "LLM-Bridge"
+    else:
+        base = os.environ.get("XDG_STATE_HOME")
+        root = (Path(base) if base and Path(base).is_absolute()
+                else Path.home() / ".local/state") / "llm-bridge"
+    if not root.is_absolute():
+        raise JournalError("The Candidate state directory must be an absolute path.")
+    return root
+
+
+@dataclass(frozen=True)
+class CandidateStorage:
+    """Durable Bridge-private storage, separate from every repository."""
+
+    root: Path
+    durability: StorageDurability = StorageDurability.DURABLE
+
+    @classmethod
+    def default(cls) -> "CandidateStorage":
+        return cls(default_state_root())
+
+    def path(self, *parts: str) -> Path:
+        return self.root.joinpath(*parts)
+
+    def require_separate(self, *others: str | os.PathLike[str]) -> None:
+        """Refuse state that overlaps a repository or the Bridge installation."""
+        root = self.root.resolve()
+        for other in others:
+            other = Path(other).resolve()
+            if root.is_relative_to(other) or other.is_relative_to(root):
+                raise JournalError(f"Candidate state must be separate from {other}.")
+
+    def directory(self, *parts: str) -> SafeDirectory:
+        """Open a state directory, creating missing levels without following links."""
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        current = SafeDirectory.open(self.root.resolve())
+        try:
+            current.require_storage(self.durability)
+            for part in parts:
+                try:
+                    child = current.create_directory_exclusive(part)
+                except FilesystemConflict:
+                    child = current.open_directory(part)
+                current.close()
+                current = child
+            return current
+        except BaseException:
+            current.close()
+            raise
 
 
 @contextmanager

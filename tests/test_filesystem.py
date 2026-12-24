@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -631,6 +632,23 @@ class FilesystemTests(unittest.TestCase):
             with self.subTest(label):
                 error, _ = self.windows_streams([data])
                 self.assertIsInstance(error, FilesystemIntegrityError)
+
+
+
+class DurableIdentity(unittest.TestCase):
+    def test_only_the_linux_mount_id_is_ignored_across_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with SafeDirectory.open(Path(folder).resolve()) as directory:
+                identity = directory.identity
+        self.assertTrue(identity.same_durable_object(identity))
+        for field in ("file_id", "generation"):
+            self.assertFalse(identity.same_durable_object(replace(identity, **{field: "other"})), field)
+        if identity.platform == "linux":
+            device, _, mount = identity.volume_id.rpartition(":")
+            remounted = replace(identity, volume_id=f"{device}:{mount}9")
+            self.assertTrue(identity.same_durable_object(remounted))
+            self.assertFalse(identity.same_object(remounted))
+        self.assertFalse(identity.same_durable_object(replace(identity, volume_id="9:9:9")))
 
 
 if __name__ == "__main__":

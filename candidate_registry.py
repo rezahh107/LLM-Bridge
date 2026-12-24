@@ -323,7 +323,7 @@ def _file_identity_matches(value: object, actual: FileIdentity) -> bool:
         })
     except (TypeError, FilesystemError, KeyError) as error:
         raise RegistryCorrupt("Malformed identity evidence in journal.") from error
-    return expected.same_object(actual)
+    return expected.same_durable_object(actual)
 
 
 def _validate_candidate_id(candidate_id: str) -> str:
@@ -601,7 +601,7 @@ class CandidateRegistry:
                     })
                 except (TypeError, KeyError, FilesystemError) as error:
                     raise RegistryCorrupt("Initial writer-lock identity evidence is malformed.") from error
-                if not durable_lock_identity.same_object(live_lock_identity):
+                if not durable_lock_identity.same_durable_object(live_lock_identity):
                     raise RegistryCorrupt("Initial writer-lock identity does not match the live lock file.")
                 if (first.get("schema_version") != SCHEMA_VERSION
                         or first.get("state") != CandidateState.REQUESTED.value):
@@ -610,7 +610,7 @@ class CandidateRegistry:
                 if not isinstance(generation_id, str) or not generation_id:
                     raise RegistryCorrupt("Initial Candidate generation identity is invalid.")
                 registry.generation_id = generation_id
-                registry.lock_identity = durable_lock_identity
+                registry.lock_identity = live_lock_identity
                 records = registry._read_records()
                 registry._verify_live_candidate_path(records[-1])
             return registry
@@ -1221,7 +1221,7 @@ def _identity_dict_matches(value: object, actual: FileIdentity) -> bool:
         })
     except (TypeError, FilesystemError, KeyError):
         return False
-    return expected.same_object(actual)
+    return expected.same_durable_object(actual)
 
 
 def _snapshot_from_record(record: dict[str, object], identity: FileIdentity) -> CandidateSnapshot:

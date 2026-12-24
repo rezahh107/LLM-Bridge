@@ -80,6 +80,23 @@ class FileIdentity:
             and self.kind == other.kind
         )
 
+    def same_durable_object(self, other: "FileIdentity") -> bool:
+        """Compare a recorded identity with a live one, also after a restart.
+
+        A Linux mount ID is valid only until the filesystem is mounted again, so
+        durable evidence binds the device, inode and birth time instead. Live
+        handle comparisons keep using the stricter same_object().
+        """
+        def volume(identity: "FileIdentity") -> str:
+            parts = identity.volume_id.split(":")
+            return ":".join(parts[:2]) if identity.platform == "linux" and len(parts) == 3 else identity.volume_id
+
+        return (
+            self.platform == other.platform and self.kind == other.kind
+            and volume(self) == volume(other) and self.file_id == other.file_id
+            and self.generation == other.generation
+        )
+
     def to_dict(self) -> dict[str, object]:
         return {
             "platform": self.platform,
@@ -517,6 +534,8 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
         desired |= 0xC0000000  # GENERIC_READ | GENERIC_WRITE (LockFileEx + readback)
     else:
         desired |= 0x0001  # FILE_READ_DATA
+    if delete and not directory:
+        desired |= 0x00010000  # DELETE is required to publish an existing file by handle
     # FILE_WRITE_THROUGH is essential for NTFS namespace durability. NTFS
     # flushes metadata changes (including create/rename) before the operation
     # completes when the affected object handle is opened with this option.
@@ -1264,14 +1283,16 @@ class SafeDirectory:
             if path_handle is not None:
                 os.close(path_handle)
 
-    def open_file(self, name: str, *, read_write: bool = False) -> SafeFile:
+    def open_file(self, name: str, *, read_write: bool = False,
+                  for_rename: bool = False) -> SafeFile:
         self.assert_identity()
         name = validate_component(name)
-        if type(read_write) is not bool:
-            raise TypeError("read_write must be a boolean.")
+        if type(read_write) is not bool or type(for_rename) is not bool:
+            raise TypeError("File open flags must be booleans.")
         if os.name == "nt":
             handle = _win_nt_create_relative(
-                self._handle, name, directory=False, create=False, read_write=read_write
+                self._handle, name, directory=False, create=False,
+                read_write=read_write, delete=for_rename,
             )
         else:
             flags = (os.O_RDWR if read_write else os.O_RDONLY)
