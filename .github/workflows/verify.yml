@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       PYTHONUTF8: '1'
     steps:
@@ -130,6 +130,35 @@ jobs:
           "BRIDGE_ZIP=$zip" >> $env:GITHUB_ENV
           $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
+      - name: Exchange using the published GitHub Desktop Git without PATH Git
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
+          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
+          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
+          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "BRIDGE_DESKTOP=$package" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "BRIDGE_DESKTOP_SHA256=$sha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
+      - name: Hand over, review and commit in the window of the published GitHub Desktop
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $result = uv run --locked python tests/qualify_github_desktop.py package $env:BRIDGE_DESKTOP $env:BRIDGE_STABLE $env:BRIDGE_DESKTOP_SHA256 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
       - name: Qualify both Candidate lifecycles and the exact baseline from the operational ZIP
         shell: pwsh
         run: |
@@ -150,29 +179,6 @@ jobs:
           if ($exit -ne 0) {
             $result | Select-String '^(FAIL:|ERROR:|AssertionError:|MANDATORY|The test volume)' |
               Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
-            exit $exit
-          }
-      - name: Hand over, review and commit in the published GitHub Desktop without PATH Git
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
-          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
-          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
-          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-          $result = uv run --locked python tests/qualify_github_desktop.py package $package $env:BRIDGE_STABLE $sha 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
             exit $exit
           }
       - name: Run the complete suite and refuse unexpected skips

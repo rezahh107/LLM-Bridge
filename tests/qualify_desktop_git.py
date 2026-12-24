@@ -111,7 +111,8 @@ def qualify(nupkg: Path, stable: Path, expected_digest: str) -> None:
 
             # Both Candidate lifecycles with the same published Git and no other one.
             fixture_git(desktop_git, repo, "switch", "-q", "-c", "main")
-            snapshot, work, mission = (home / f"candidate-{name}" for name in ("s.zip", "work", "m.zip"))
+            (home / "candidate").mkdir()  # A mission also writes next-base.zip beside it.
+            snapshot, work, mission = (home / "candidate" / name for name in ("s.zip", "work", "m.zip"))
             bridge.snapshot(repo, snapshot, runtime=runtime)
             bridge.unpack(snapshot, work)
             (work / "note.txt").write_bytes(b"candidate\n")
