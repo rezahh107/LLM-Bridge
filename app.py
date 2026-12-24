@@ -186,6 +186,7 @@ class App:
             result = report.summary() + "\n\n" + "\n".join(f"{op} {name}" for op, name in report.changes)
             if report.path.is_dir():
                 candidate = partial(App.open_patch_result, report.candidate_id)
+            if candidate is not None and not report.review_required:
                 commit = report.commit_message
                 result += f"\n\nSuggested commit message\n{commit}"
         context = operation_context("Patch Candidate", repo, path, identity)

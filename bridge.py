@@ -1355,8 +1355,9 @@ def main():
             with GitRuntime() as runtime:
                 report = candidate_module("patch_candidate").prepare(**options, runtime=runtime)
             print(report.summary())
+            if report.review_required:
+                return 6
             print("Suggested commit message:", report.commit_message)
-            return 6 if report.review_required else 0
         elif command == "open-candidate":
             with GitRuntime() as runtime:
                 report, problem = candidate_module("mission_candidate").open_candidate(

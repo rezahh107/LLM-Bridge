@@ -196,7 +196,8 @@ def patch_lifecycle(lab: Lab) -> None:
 
 
 def section(lab: Lab, known: set[str]) -> str:
-    """The report of the only Candidate that is not known yet."""
+    """The settled report of the only Candidate that is not known yet."""
+    lab.cli("recover-candidates")  # Reconciles; the next call must only repeat the result.
     new = [text for text in lab.cli("recover-candidates").strip().split("\n\n")
            if (match := re.search(r"Candidate (\S+) ·", text)) and match[1] not in known]
     assert len(new) <= 1, new
@@ -238,10 +239,8 @@ def mission_lifecycle(lab: Lab) -> None:
         assert "READY_FOR_OWNER_REVIEW" in report, report
         path = Path(field(r"Folder (.+)", report))
         candidate = field(r"Candidate (\S+)", report)
-        assert owner_facts(repo) == before and files(path)
-        actual = files(path)
-        actual.pop(".git")
-        assert actual == expected
+        assert owner_facts(repo) == before
+        assert files(path) == expected
         head = tip.decode().strip()
         commit = commit_locally(path, expected, head)
         # Committing the Candidate moves neither the protected branch nor its checkout.
@@ -265,9 +264,7 @@ def mission_interruptions(lab: Lab) -> None:
         else:
             assert f" · {state}\n" in report and linked == 1, (stage, report, linked)
             if state == "READY_FOR_OWNER_REVIEW":
-                actual = files(Path(field(r"Folder (.+)", report)))
-                actual.pop(".git")
-                assert actual == expected, stage
+                assert files(Path(field(r"Folder (.+)", report))) == expected, stage
         print(f"Mission Candidate: process death at {stage}; {state or 'proven not created'}; "
               "Owner checkout unchanged")
 
@@ -288,9 +285,7 @@ def exact_baseline(lab: Lab, reference: Path) -> None:
     for command in ("apply", "patch-candidate"):
         report = lab.cli(command, repo, mission)
         path = Path(field(r"(?:Folder|You own this repository:) (.+)", report))
-        actual = files(path)
-        actual.pop(".git", None)
-        assert actual == expected and owner_facts(repo) == before
+        assert files(path) == expected and owner_facts(repo) == before
         commit = commit_locally(path, expected, BASELINE)
         print(f"Exact baseline {BASELINE} ({command}): {len(expected)} files verified; local commit {commit}")
 

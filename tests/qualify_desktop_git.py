@@ -42,7 +42,9 @@ def qualify(nupkg: Path, stable: Path, expected_digest: str) -> None:
             raise ValueError("GitHub Desktop package checksum mismatch.")
     sys.path.insert(0, str(stable.resolve()))
     import bridge
+    import patch_candidate
     from git_runtime import GitRuntime
+    from journal_store import CandidateStorage
 
     with tempfile.TemporaryDirectory() as temporary, zipfile.ZipFile(nupkg) as archive:
         home = Path(temporary).resolve()
@@ -106,8 +108,31 @@ def qualify(nupkg: Path, stable: Path, expected_digest: str) -> None:
 
             bridge.snapshot(repo, fresh, runtime=runtime)
             assert bridge.load_snapshot(fresh)[1] == {"note.txt": b"after\n"}
+
+            # Both Candidate lifecycles with the same published Git and no other one.
+            fixture_git(desktop_git, repo, "switch", "-q", "-c", "main")
+            snapshot, work, mission = (home / f"candidate-{name}" for name in ("s.zip", "work", "m.zip"))
+            bridge.snapshot(repo, snapshot, runtime=runtime)
+            bridge.unpack(snapshot, work)
+            (work / "note.txt").write_bytes(b"candidate\n")
+            bridge.mission(snapshot, work, "Desktop Git Candidate", mission, runtime=runtime)
+            head = fixture_git(desktop_git, repo, "rev-parse", "HEAD")
+            storage = CandidateStorage(home / "state")
+            linked = bridge.apply(repo, mission, runtime=runtime, storage=storage).candidate
+            standalone = patch_candidate.prepare(repo, mission, runtime=runtime, storage=storage, launch=False)
+            assert linked.state.value == "READY_FOR_OWNER_REVIEW"
+            assert (standalone.state.value, standalone.receipt) == ("OWNER_OWNED", "VALID")
+            for candidate in (linked, standalone):
+                assert (candidate.path / "note.txt").read_bytes() == b"candidate\n"
+                fixture_git(desktop_git, candidate.path, "-c", "user.name=Bridge Qualification",
+                            "-c", "user.email=bridge@example.invalid", "commit", "-qam", "candidate")
+                assert fixture_git(desktop_git, candidate.path, "show", "HEAD:note.txt") == b"candidate\n"
+                assert fixture_git(desktop_git, candidate.path, "rev-parse", "HEAD^") == head
+            assert fixture_git(desktop_git, repo, "rev-parse", "HEAD") == head
+            assert tracked.read_bytes() == b"after\n"
         os.chdir(stable)
-    print("Verified capture, mission, apply, commit and fresh capture using GitHub Desktop Git.")
+    print("Verified capture, mission, apply, both Candidates, commits and fresh capture using GitHub "
+          "Desktop Git. The Desktop application itself was not used.")
 
 
 if __name__ == "__main__":
