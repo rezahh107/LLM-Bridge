@@ -390,7 +390,7 @@ def select_git_executable(source: Mapping[str, str] | None = None) -> str:
     raise GitRuntimeError("Git is required. Install Git or GitHub Desktop.")
 
 
-def _native_process_identity(pid: int):
+def native_process_identity(pid: int):
     if sys.platform.startswith("linux"):
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
@@ -548,7 +548,7 @@ class DirectProcessSupervisor:
         except OSError as error:
             return SpawnResult(b"", b"", None, None, started, _now(), "spawn", type(error).__name__,
                                supervisor=self.name)
-        identity = ProcessIdentity(proc.pid, sys.platform, started, *_native_process_identity(proc.pid))
+        identity = ProcessIdentity(proc.pid, sys.platform, started, *native_process_identity(proc.pid))
         try:
             stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
         except subprocess.TimeoutExpired:

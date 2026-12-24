@@ -51,9 +51,19 @@ The deterministic file and directory regression tests replace the checked source
 The owning thread may commit the durable post-effect state (for example, `REGISTERING -> REGISTERED`) inside the active lease without releasing and reacquiring the lock. A competing actor attempting `REGISTERING -> REVIEW_REQUIRED` still receives `RegistryBusy` until that commit and the Git effect are complete. The competing actor may proceed only after the lease is released. Callers must execute the whole Git mutation and its durable result transition inside:
 
 ```python
-with registry.assert_git_mutation_allowed() as snapshot:
-    perform_sensitive_git_mutation()
+with registry.assert_git_mutation_allowed(purpose="WORKTREE_REGISTRATION", timeout_seconds=300) as lease:
+    lease.execute(runtime, args, cwd=repository, profile=profile)
+    registry.transition(...)
 ```
+
+Lease ownership and Git effect are recorded separately:
+
+- A durable `lease-<n>-intent.json` precedes the effect. It names the lease, purpose, bound, state record and owner process identity. If it cannot be published, the effect does not start.
+- Every Git operation run through the lease gets a timeout no longer than the remaining lease time. After the deadline no further operation may start, but the writer lock is not released and nothing is reported as terminated.
+- A durable `lease-<n>-outcome.json` records `COMPLETED`, `FAILED`, `TIMED_OUT` or `INTERRUPTED`, together with each operation's observed exit, reap and process-tree evidence. A timed-out operation never becomes a success state, even if its caller ignores the exception.
+- Without a `COMPLETED` outcome, no second lease and no success state is possible. An unlocked file or a previous owner that cannot be observed is not evidence. `reconcile_lease()` must first record the inspected repository effect, and only when all processes of that lease are proven to have ended. `NO_EFFECT` and `COMPLETE` resolve the lease; `PARTIAL` and `AMBIGUOUS` never do.
+
+Registry storage must be durable. `tmpfs` is volatile, and `overlayfs` cannot show whether its upper layer is durable, so both are refused by default. `StorageDurability.VOLATILE_TEST_ONLY` is an explicit per-call test mode; it is not inherited when a registry is reopened, and its results are not durability evidence.
 
 This remains the Mission Candidate state machine only. It does not reinterpret or reuse Patch Candidate ownership states.
 

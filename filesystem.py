@@ -18,6 +18,7 @@ import sys
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable
 
@@ -44,6 +45,19 @@ class FilesystemIntegrityError(FilesystemError):
 
 class IncompletePublication(FilesystemError):
     """A publication stopped before durable verification; its artifacts are preserved."""
+
+
+class StorageDurability(Enum):
+    """Storage a caller accepts for Candidate state."""
+
+    DURABLE = "durable"
+    # Explicit opt-in for tests; its results are never durability evidence.
+    VOLATILE_TEST_ONLY = "volatile-test-only"
+
+
+# overlayfs is absent on purpose: fstatfs cannot show whether its upper layer is
+# itself volatile, so persistence there cannot be proven.
+DURABLE_FILESYSTEMS = frozenset({"ext4", "xfs", "btrfs", "NTFS"})
 
 
 @dataclass(frozen=True)
@@ -1041,6 +1055,18 @@ class SafeDirectory:
     def _ensure_open(self) -> None:
         if self._closed:
             raise FilesystemError("Directory handle is closed.")
+
+    def require_storage(self, durability: StorageDurability) -> None:
+        """Reject storage whose contents may not survive a restart."""
+        if not isinstance(durability, StorageDurability):
+            raise TypeError("A StorageDurability mode is required.")
+        self.assert_identity()
+        if (durability is StorageDurability.DURABLE
+                and self.filesystem_name not in DURABLE_FILESYSTEMS):
+            raise FilesystemCapabilityError(
+                f"Candidate state requires durable local storage; {self.filesystem_name!r} is "
+                "volatile or cannot prove persistence."
+            )
 
     def assert_identity(self) -> FileIdentity:
         self._ensure_open()
