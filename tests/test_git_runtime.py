@@ -600,6 +600,7 @@ class GitRuntimeTests(unittest.TestCase):
         })()
         with patch("git_runtime.subprocess.run", return_value=probe):
             runtime = GitRuntime(executable=GIT, environment_source={"PATH": os.environ.get("PATH", "")})
+        self.addCleanup(runtime.close)
         self.assertEqual(runtime.git_version, "2.40.0")
 
 
