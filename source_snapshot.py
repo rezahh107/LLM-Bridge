@@ -9,6 +9,7 @@ reference, removed only while it still names the exact recorded commit.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from enum import Enum
 import os
@@ -19,9 +20,11 @@ import tempfile
 
 import bridge
 from bridge import Rejected
-from filesystem import FileIdentity, FilesystemError, SafeDirectory
+from filesystem import FileIdentity, FilesystemError, SafeDirectory, descriptor_identity
 from git_metadata import GitEffectUnproven, last_operation_completion, run_recorded
-from git_runtime import PIN_PREFIX, GitRuntime, GitRuntimeError, resolve_git_directory
+from git_runtime import (
+    PIN_PREFIX, GitRuntime, GitRuntimeError, PinnedGitDirectory, resolve_git_directory,
+)
 from journal_store import (
     CandidateStorage, JournalBusy, JournalError, JournalStore, identity_matches, stable_identity,
 )
@@ -182,15 +185,68 @@ def qualify_source(repo, runtime: GitRuntime, *, reject_ignored: bool = True) ->
         ignored_caches=tuple(sorted(caches)), ignored_files=tuple(others))
 
 
+# ------------------------------------------------------------------ held repository
+
+
+@dataclass(frozen=True)
+class HeldRepository:
+    """The one Git common directory that a durable record identifies, kept open.
+
+    The identity check, the lock, every reference read and every Git change use
+    ``directory``. A repository that takes its path meanwhile is never touched.
+    """
+
+    directory: SafeDirectory
+    git: PinnedGitDirectory
+
+    def require_lock(self, lock: bridge.MutationLock) -> None:
+        """Prove that a lock that was taken by path belongs to this repository."""
+        try:
+            with self.directory.open_file(bridge.LOCK_NAME) as file:
+                same = file.identity.same_object(descriptor_identity(lock.descriptor))
+        except FileNotFoundError:
+            same = False
+        if not same:
+            raise Rejected("The repository was replaced after Bridge locked it. Nothing was changed.")
+
+
+@contextmanager
+def hold_repository(common: str | os.PathLike[str], identity: dict[str, str],
+                    lock: bridge.MutationLock | None = None):
+    """Open and identify a recorded Git common directory until the caller has finished.
+
+    Linux works on the open directory, even if it is moved. On Windows no handle
+    on the way to it shares delete access, so it cannot be moved or replaced.
+    """
+    common = Path(common)
+    fixed = bridge.pinned(Path(common.anchor), common.parts[1:]) if os.name == "nt" else nullcontext()
+    with fixed, SafeDirectory.open(common) as directory:
+        if not identity_matches(identity, directory.identity):
+            raise Rejected(f"The Git directory {common} is not the recorded one. The repository was replaced.")
+        if os.path.lexists(directory.entry / "commondir"):  # Git would follow it.
+            raise Rejected(f"The Git directory {common} refers to another repository.")
+        held = HeldRepository(directory, PinnedGitDirectory(common, directory.entry))
+        if lock is not None:
+            held.require_lock(lock)
+        yield held
+
+
 # ------------------------------------------------------------------ pin and bundle
 
 
-def pin_target(repo: Path, snapshot_id: str, runtime: GitRuntime) -> str | None:
-    """Return the OID the exact pin reference names now, without following names."""
+def pin_target(source: HeldRepository, snapshot_id: str, runtime: GitRuntime) -> str | None:
+    """Return what the exact pin reference names now. None means proven absence."""
     ref = PIN_PREFIX + snapshot_id
-    raw = bridge.git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref, runtime=runtime)
-    found = [line.split(" ", 1) for line in raw.decode("utf-8").splitlines()]
-    return next((oid for name, oid in found if name == ref), None)
+    raw = bridge.git(source.git, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref,
+                     runtime=runtime)
+    for line in raw.decode("utf-8").splitlines():
+        name, oid, symref = line.split(" ", 2)
+        if name == ref:
+            return f"ref: {symref}" if symref else oid
+    # Git skips a reference that it cannot read, but that reference still exists.
+    if os.path.lexists(source.git.entry / ref) and not (source.git.entry / ref).is_dir():
+        raise Rejected(f"Git cannot read the reference {ref}. It was left unchanged.")
+    return None
 
 
 def verify_bundle(path: Path, snapshot_id: str, commit: str, tree: str, object_format: str,
@@ -228,18 +284,18 @@ def import_command(bundle: Path, pin: str) -> tuple[str, ...]:
             "--no-recurse-submodules", "--no-show-forced-updates", str(bundle), f"{pin}:{pin}")
 
 
-def _release_pin(journal: JournalStore, repo: Path, snapshot_id: str, commit: str,
+def _release_pin(journal: JournalStore, source: HeldRepository, snapshot_id: str, commit: str,
                  runtime: GitRuntime, lock: bridge.MutationLock) -> bool:
     """Delete only the exact recorded pin. A changed or missing pin is reported."""
-    current = pin_target(repo, snapshot_id, runtime)
+    current = pin_target(source, snapshot_id, runtime)
     if current != commit:
         journal.append("PIN_CONFLICT", {"expected": commit, "actual": current})
         return False
     run_recorded(
         journal, runtime, "SOURCE_PIN_DELETE",
         ("update-ref", "--no-deref", "-d", PIN_PREFIX + snapshot_id, commit),
-        cwd=repo, profile="source-pin", lock=lock)
-    if pin_target(repo, snapshot_id, runtime) is not None:
+        cwd=source.git, profile="source-pin", lock=lock)
+    if pin_target(source, snapshot_id, runtime) is not None:
         journal.append("PIN_CONFLICT", {"expected": None, "actual": "present"})
         return False
     journal.append("PIN_DELETED", {"commit": commit})
@@ -266,7 +322,8 @@ def _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoin
     snapshot_id = snapshot_id or secrets.token_hex(8)
     pin = PIN_PREFIX + snapshot_id
     zero = "0" * len(first.commit)
-    with storage.directory("snapshots") as parent, JournalStore.create(
+    with hold_repository(first.git_common_dir, first.git_common_dir_identity, lock) as source, \
+            storage.directory("snapshots") as parent, JournalStore.create(
             parent, JOURNAL_TYPE, snapshot_id, "SOURCE_QUALIFIED", {
                 "repository": str(repo), "git_common_dir": str(first.git_common_dir),
                 "git_common_dir_identity": first.git_common_dir_identity,
@@ -278,9 +335,9 @@ def _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoin
         checkpoint("qualified")
         run_recorded(journal, runtime, "SOURCE_PIN_CREATE",
                      ("update-ref", "--no-deref", pin, first.commit, zero),
-                     cwd=repo, profile="source-pin", lock=lock)
+                     cwd=source.git, profile="source-pin", lock=lock)
         checkpoint("pinned")
-        if pin_target(repo, snapshot_id, runtime) != first.commit:
+        if pin_target(source, snapshot_id, runtime) != first.commit:
             raise SnapshotReviewRequired("The Source pin does not name the captured commit.")
         journal.append("PIN_CREATED", {"commit": first.commit})
         try:
@@ -290,7 +347,7 @@ def _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoin
                 staged = Path(storage.root).resolve() / "bundles" / snapshot_id / STAGED_BUNDLE_NAME
                 run_recorded(journal, runtime, "SOURCE_BUNDLE_CREATE",
                              ("bundle", "create", "--quiet", str(staged), pin),
-                             cwd=repo, profile="source-bundle")
+                             cwd=source.git, profile="source-bundle")
                 checkpoint("bundled")
                 with directory.open_file(STAGED_BUNDLE_NAME, read_write=True) as file:
                     file.flush()
@@ -321,10 +378,10 @@ def _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoin
         except GitEffectUnproven:
             raise  # A Git process may still use the pin; leave it for recovery.
         except Exception:
-            _release_pin(journal, repo, snapshot_id, first.commit, runtime, lock)
+            _release_pin(journal, source, snapshot_id, first.commit, runtime, lock)
             raise
         checkpoint("persisted")
-        _release_pin(journal, repo, snapshot_id, first.commit, runtime, lock)
+        _release_pin(journal, source, snapshot_id, first.commit, runtime, lock)
         return snapshot
 
 
@@ -370,22 +427,22 @@ def _settle_pin(journal: JournalStore, snapshot_id: str, runtime: GitRuntime) ->
 
     The pin is an orphan only when nothing else holds the repository lock, no
     recorded Git process remains, and it still names the exact recorded commit.
+    Each of these facts is about the one recorded repository, which stays open
+    from the identity check to the last record.
     """
-    source = journal.records()[0].data
-    common = Path(source["git_common_dir"])
+    record = journal.records()[0].data
+    common = Path(record["git_common_dir"])
     try:
-        with SafeDirectory.open(common) as directory:
-            if not identity_matches(source["git_common_dir_identity"], directory.identity):
-                return  # The source repository was replaced.
         # The common directory remains even if the captured worktree was removed.
-        with bridge.common_lock(common) as lock, journal.exclusive():
+        with hold_repository(common, record["git_common_dir_identity"]) as source, \
+                bridge.common_lock(common, source.git.entry) as lock, journal.exclusive():
             if (_pin_status(journal.records()) is not PinStatus.UNSETTLED
                     or last_operation_completion(journal) != "ENDED"):
                 return
-            if pin_target(common, snapshot_id, runtime) is None:
+            if pin_target(source, snapshot_id, runtime) is None:
                 journal.append("PIN_ABSENT", {})
             else:
-                _release_pin(journal, common, snapshot_id, source["commit"], runtime, lock)
+                _release_pin(journal, source, snapshot_id, record["commit"], runtime, lock)
     except bridge.Busy:
         raise
     except (Rejected, GitRuntimeError, FilesystemError, OSError):

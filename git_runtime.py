@@ -232,6 +232,26 @@ class GitRepositoryContext:
         return GitRepositoryContext(git_dir, work_tree)
 
 
+@dataclass(frozen=True)
+class PinnedGitDirectory:
+    """One Git directory that the caller has identified and keeps open.
+
+    ``entry`` names the open directory itself, so another directory that takes
+    its ``path`` is never read or changed. Git gets it as the explicit Git
+    directory: it neither searches parent directories nor uses ``path``.
+    """
+
+    path: Path
+    entry: Path
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+
+# The only commands that may run in a pinned Git directory.
+_PINNED_COMMANDS = {"read-only": "for-each-ref", "source-pin": "update-ref",
+                    "source-bundle": "bundle", "worktree-registration": "worktree"}
+
 _FS = ConfigOverride("core.fsmonitor", "false", "Bridge runtime invariant")
 _EDITOR = ConfigOverride("core.editor", ":", "Bridge noninteractive policy")
 _SEQ_EDITOR = ConfigOverride("sequence.editor", ":", "Bridge noninteractive policy")
@@ -973,7 +993,9 @@ class GitRuntime:
             argv.append("--no-pager")
         for item in overrides:
             argv.extend(("-c", f"{item.key}={item.value}"))
-        if cwd is not None:
+        if isinstance(cwd, PinnedGitDirectory):
+            argv.extend((f"--git-dir={cwd.entry}", f"--work-tree={cwd.entry}"))
+        elif cwd is not None:
             argv.extend(("-C", str(cwd)))
         if repository_context is not None:
             argv.extend((f"--git-dir={repository_context.git_dir}",
@@ -1042,7 +1064,15 @@ class GitRuntime:
                 repository_context = repository_context.validated()
             except (OSError, ValueError) as error:
                 raise GitRuntimeError("Invalid Git-dir/Worktree context.") from error
-        cwd = Path(cwd).resolve() if cwd is not None else None
+        if isinstance(cwd, PinnedGitDirectory):
+            if (_PINNED_COMMANDS.get(p.name) != args[0] or repository_context is not None
+                    or repository_environment != RepositoryEnvironment()):
+                raise GitRuntimeError("This operation does not accept a pinned Git directory.")
+            # ``entry`` is never resolved: that would return to the path. Git runs in an
+            # empty folder, because inside a Git directory references are also file names.
+            process_cwd = self._runtime_home
+        else:
+            cwd = process_cwd = Path(cwd).resolve() if cwd is not None else None
         if p.name == "release-read":
             if (cwd is None or repository_context is None
                     or repository_environment != RepositoryEnvironment()
@@ -1135,7 +1165,7 @@ class GitRuntime:
                 spawn.supervisor, spawn.process_tree_drained, spawn.containment_records)
 
         audit = self._supervise([*prefix, "config", "--null", "--no-includes", "--show-origin", "--show-scope", "--list"],
-                            cwd=cwd, env=env, input_data=None, timeout=timeout)
+                            cwd=process_cwd, env=env, input_data=None, timeout=timeout)
         if audit.failure_kind or audit.exit_code != 0:
             audit_results = tuple(PostconditionResult(c, None, False) for c in conditions)
             record = make_record(audit, (), audit_results, audit.failure_kind or "config-audit")
@@ -1168,9 +1198,9 @@ class GitRuntime:
                 def observer(name, fields):
                     lifecycle_observer(name, {**fields, "operation_id": operation_id})
             spawn = self._containment_supervisor.run(
-                argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout, observer=observer)
+                argv, cwd=process_cwd, env=env, input_data=input_data, timeout=timeout, observer=observer)
         else:
-            spawn = self._supervise(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+            spawn = self._supervise(argv, cwd=process_cwd, env=env, input_data=input_data, timeout=timeout)
         results = []
         for c in conditions:
             if c.kind == "exit_code":

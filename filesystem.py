@@ -995,6 +995,14 @@ class SafeFile:
         return False
 
 
+def descriptor_identity(descriptor: int) -> FileIdentity:
+    """Return the native identity of a file that was opened with ``os.open``."""
+    if os.name == "nt":
+        import msvcrt
+        return _win_identity(msvcrt.get_osfhandle(descriptor))
+    return _linux_identity(descriptor)
+
+
 class SafeDirectory:
     """A directory capability. Mutations are performed relative to its handle."""
 
@@ -1109,6 +1117,17 @@ class SafeDirectory:
         if not current.same_object(self.identity):
             raise FilesystemIdentityError("The pinned directory handle identity changed.")
         return current
+
+    @property
+    def entry(self) -> Path:
+        """A path for other code that still names this directory after a replacement.
+
+        Linux opens the directory behind the descriptor, also in child processes.
+        Windows has no such path: there the caller must also hold the directory
+        with ``bridge.pinned``, which prevents the replacement itself.
+        """
+        self._ensure_open()
+        return Path(self.path_hint if os.name == "nt" else f"/proc/{os.getpid()}/fd/{self._handle}")
 
     def assert_path_binding(self) -> None:
         """Fail closed if the display path no longer names the pinned directory."""

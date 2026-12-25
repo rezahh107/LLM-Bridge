@@ -315,7 +315,7 @@ class MutationLock:
 
     def __init__(self, common, descriptor):
         self.common = common
-        self._descriptor = descriptor
+        self.descriptor = descriptor
         os.lseek(descriptor, 0, os.SEEK_SET)
         # An unfinished last line belongs to a step that was never taken.
         *lines, _ = b"".join(iter(lambda: os.read(descriptor, 65536), b"")).split(b"\n")
@@ -345,7 +345,7 @@ class MutationLock:
         self.clear()
 
     def clear(self):
-        os.ftruncate(self._descriptor, 0)
+        os.ftruncate(self.descriptor, 0)
         self.records = {}
 
     def observe(self, name, fields):
@@ -358,15 +358,16 @@ class MutationLock:
                 self.clear()  # Only a name was tried, and no process existed.
             else:
                 self.settle()
-        os.lseek(self._descriptor, 0, os.SEEK_END)
-        os.write(self._descriptor, json.dumps([name, fields]).encode("ascii") + b"\n")
-        os.fsync(self._descriptor)
+        os.lseek(self.descriptor, 0, os.SEEK_END)
+        os.write(self.descriptor, json.dumps([name, fields]).encode("ascii") + b"\n")
+        os.fsync(self.descriptor)
         self.records[name] = fields
 
 
 @contextmanager
-def common_lock(common):
-    descriptor = acquire_lock(common / LOCK_NAME, BUSY)
+def common_lock(common, entry=None):
+    """Lock one Git common directory. ``entry`` names it while it is held open."""
+    descriptor = acquire_lock((entry or common) / LOCK_NAME, BUSY)
     try:
         yield MutationLock(common, descriptor)
     finally:

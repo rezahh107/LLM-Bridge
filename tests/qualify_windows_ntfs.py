@@ -36,6 +36,7 @@ MANDATORY = (
     "test_patch_candidate.Integrity.test_linked_marker_directory_is_rejected",
     "test_verification.WorkingTree.test_linked_directory_with_the_same_content_fails",
     "test_findings",
+    "test_repository_identity",
 )
 
 

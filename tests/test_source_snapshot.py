@@ -218,7 +218,9 @@ class Recovery(SnapshotCase):
 
     def test_pin_reader_ignores_similar_names(self):
         git(self.repo, "update-ref", PIN_PREFIX + self.ID + "/nested", self.head)
-        self.assertIsNone(pin_target(self.repo, self.ID, self.runtime))
+        facts = qualify_source(self.repo, self.runtime)
+        with source_snapshot.hold_repository(facts.git_common_dir, facts.git_common_dir_identity) as source:
+            self.assertIsNone(pin_target(source, self.ID, self.runtime))
 
     def test_failed_bundle_check_never_persists(self):
         original = source_snapshot.verify_bundle

@@ -43,6 +43,7 @@ The letters are those of the approved Engineering Mission. The Phase 2 assignmen
 - **A fetch is not Owner activity.** GitHub Desktop fetches by itself. Remote branches and tags therefore do not turn `OWNER_OWNED` into `OWNER_ACTIVE`; a new or moved branch, a stash or a published Candidate branch does.
 - **The changed set is exact.** `verification.compute_expected_tree` rejects a changed path that is not declared and a declared path that does not change.
 - **A removed Candidate folder is not an error.** The Owner may remove a Mission Candidate with `git worktree remove`. The registry has no state for that and gets no new one. Recovery only reports that the folder is absent, and only if its parent directory is still the recorded one. Another object at the same place still stops.
+- **Recovery belongs to the recorded repository.** The path of a repository does not identify it. `source_snapshot.hold_repository` keeps the recorded Git common directory open from the identity check to the last journal record, for the lock, every reference read and the Git change. The [race boundary record](../audits/linux-filesystem-race-boundaries.md) describes both platforms and the remaining limits.
 - **No automatic destruction.** Bridge deletes no branch, worktree, Candidate directory, pin or bundle after the first possible Git change.
 - **Sync keeps its approved trust boundary** and its direct Git route. It now also holds the repository lock, records its Git processes there and requires Git 2.40.0.
 - **Protocol 3 is unchanged.** Only the generator and Apply now accept `main` and `master`, and an unusable `origin` is recorded as an empty string. v0.4.4 rejects such a package, and it does not apply a mission for `main` or `master`. This was checked by running both versions against each other.
@@ -62,6 +63,7 @@ The letters are those of the approved Engineering Mission. The Phase 2 assignmen
 - The five audit findings are [dispositioned individually](../audits/fnd-10-to-fnd-14.md) as MITIGATED, with their limits.
 - The GitHub Desktop check uses the published version 4.0.1 in a disposable profile on a hosted Windows runner. The Owner's own installation, other Desktop versions, a GitHub sign-in and publishing are not covered.
 - If a process dies in the middle of writing one journal or registry record, the unfinished file stays and that Candidate or Source snapshot can only be reviewed. Recover Candidates then keeps naming it. The Owner's repository is not affected, and a new Candidate can be prepared.
+- If Git is ended while it removes a pin, its own `.lock` file can stay next to the reference. Recovery then stays incomplete until that file is removed.
 - A Patch Candidate stops at ignored Owner files, except known caches.
 - After an interruption on Windows, the name of a Job Object can be gone before its processes have ended. Bridge then looks for processes that could still belong to it. If one cannot be excluded, the repository stays busy until that process ends or Windows restarts. An unrelated process can cause this too.
 - The repository lock coordinates Bridge operations only. Git, GitHub Desktop, editors and v0.4.4 do not know it.

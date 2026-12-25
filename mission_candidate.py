@@ -23,8 +23,8 @@ from candidate_registry import (
 from filesystem import FilesystemError, SafeDirectory, atomic_write_no_replace, sha256_bytes
 from git_metadata import GitEffectUnproven, last_operation_completion, last_operation_id, run_recorded
 from git_runtime import MISSION_BRANCH_PREFIX, GitRuntime, GitRuntimeError, resolve_git_directory
-from journal_store import CandidateStorage, JournalError, JournalStore, identity_matches, stable_identity
-from source_snapshot import SourceFacts, qualify_source
+from journal_store import CandidateStorage, JournalError, JournalStore, stable_identity
+from source_snapshot import HeldRepository, SourceFacts, hold_repository, qualify_source
 
 OPERATION_JOURNAL = "MISSION_OPERATION"
 REGISTRATION_SECONDS = 600.0
@@ -106,6 +106,7 @@ class _Mission:
         self.registry: CandidateRegistry | None = None
         self.journal: JournalStore | None = None
         self.lock: bridge.MutationLock | None = None  # Held for every repository change.
+        self.source: HeldRepository | None = None  # The recorded repository, held from the identity check on.
 
     def create(self, request: dict[str, object], mission: bytes) -> None:
         with self.storage.directory("mission", "missions") as directory:
@@ -145,18 +146,16 @@ class _Mission:
 
     # ------------------------------------------------------------------ inspection
 
-    def references(self, repo: Path) -> dict[str, str]:
-        raw = bridge.git(repo, "for-each-ref", "--format=%(refname) %(objectname)", runtime=self.runtime)
+    def references(self) -> dict[str, str]:
+        raw = bridge.git(self.source.git, "for-each-ref", "--format=%(refname) %(objectname)", runtime=self.runtime)
         return dict(line.split(" ", 1) for line in raw.decode("utf-8").splitlines())
 
-    @staticmethod
-    def registrations(common: Path) -> dict[str, dict[str, str]]:
+    def registrations(self) -> dict[str, dict[str, str]]:
         """Read every worktree registration, including foreign and locked ones."""
-        base = common / "worktrees"
         found: dict[str, dict[str, str]] = {}
-        if not os.path.lexists(base):
+        if not os.path.lexists(self.source.git.entry / "worktrees"):
             return found
-        with SafeDirectory.open(base) as directory:
+        with self.source.directory.open_directory("worktrees") as directory:
             for name in directory.list_names():
                 with directory.open_directory(name) as entry:
                     record = {"identity": stable_identity(entry.identity)["file_id"]}
@@ -172,14 +171,14 @@ class _Mission:
         return {"branch": facts.identity["branch"], "head": facts.commit, "tree": facts.tree,
                 "index_sha256": facts.index_sha256}
 
-    def inspect_effect(self, repo: Path, common: Path, commit: str, before: dict[str, dict[str, str]]
+    def inspect_effect(self, common: Path, commit: str, before: dict[str, dict[str, str]]
                        ) -> tuple[LeaseEffect, dict[str, object]]:
-        """Read-only comparison of the actual repository with the recorded intent."""
+        """Read-only comparison of the held repository with the recorded intent."""
         ref = _branch_ref(self.candidate_id)
-        references, registrations = self.references(repo), self.registrations(common)
+        references, registrations = self.references(), self.registrations()
         with SafeDirectory.open(self.path) as directory:
             names = directory.list_names()
-        lock = common / (ref + ".lock")
+        lock = self.source.git.entry / (ref + ".lock")
         others = {n: r for n, r in registrations.items() if n != self.candidate_id}
         evidence = {
             "branch_oid": references.get(ref), "registration": self.candidate_id in registrations,
@@ -189,7 +188,7 @@ class _Mission:
                 and not evidence["reference_lock"]):
             return LeaseEffect.NO_EFFECT, evidence
         try:
-            self.verify_registration(repo, common, commit, before)
+            self.verify_registration(common, commit, before)
         except (Rejected, FilesystemError, OSError, ValueError) as error:
             evidence["reason"] = bridge.failure_detail(error)
             return LeaseEffect.PARTIAL, evidence
@@ -199,16 +198,16 @@ class _Mission:
         evidence["durable_success"] = completed
         return (LeaseEffect.COMPLETE if completed else LeaseEffect.AMBIGUOUS), evidence
 
-    def verify_registration(self, repo: Path, common: Path, commit: str,
+    def verify_registration(self, common: Path, commit: str,
                             before: dict[str, dict[str, str]]) -> dict[str, object]:
         """Prove every recorded postcondition of the linked worktree."""
         ref = _branch_ref(self.candidate_id)
-        registrations = self.registrations(common)
+        registrations = self.registrations()
         mine = registrations.pop(self.candidate_id, None)
         git_dir = resolve_git_directory(self.path)
         marker = self.path / ".git"
         checks = {
-            "branch": self.references(repo).get(ref) == commit,
+            "branch": self.references().get(ref) == commit,
             "registration": mine is not None and Path(mine.get("gitdir", "")).resolve() == marker,
             "head": mine is not None and mine.get("HEAD") == "ref: " + ref,
             "git_directory": git_dir == (common / "worktrees" / self.candidate_id).resolve(),
@@ -235,8 +234,8 @@ class _Mission:
         self.registry.transition(S.CREATING, event="PREPARATION_STARTED")
         self.checkpoint("creating")
         try:
-            registrations = self.registrations(common)
-            references = self.references(repo)
+            registrations = self.registrations()
+            references = self.references()
             collision = _branch_ref(self.candidate_id).casefold()
             if any(name.casefold() == collision for name in references):
                 raise Rejected("The Mission Candidate branch already exists.")
@@ -280,33 +279,36 @@ class _Mission:
     def register(self, snapshot: CandidateSnapshot) -> None:
         """Create the branch and linked worktree in one bounded, recorded lease."""
         data = snapshot.data
-        repo = Path(data["source_repository_identity"]["repository"])
         common = Path(data["source_repository_identity"]["git_common_dir"])
         commit = data["source_commit_oid"]
         before = data["worktree_registration_snapshot"]["registrations"]
         with self.registry.assert_git_mutation_allowed(
                 purpose="WORKTREE_REGISTRATION", timeout_seconds=REGISTRATION_SECONDS) as lease:
-            facts = qualify_source(repo, self.runtime, reject_ignored=False)
-            if self.owner_fingerprint(facts) != data["git_metadata_snapshot"]["owner"]:
+            if not self.owner_unchanged(data):
                 raise Rejected("The source repository changed before Candidate registration.")
-            effect, _ = self.inspect_effect(repo, common, commit, before)
-            if effect is not LeaseEffect.NO_EFFECT or self.registrations(common) != before:
+            effect, _ = self.inspect_effect(common, commit, before)
+            if effect is not LeaseEffect.NO_EFFECT or self.registrations() != before:
                 raise Rejected("Worktree registrations changed before Candidate registration.")
             run_recorded(
                 self.journal, self.runtime, "WORKTREE_REGISTRATION",
                 ("worktree", "add", "--quiet", "-b", data["candidate_branch"], str(self.path), commit),
-                cwd=repo, profile="worktree-registration", lock=self.lock,
+                cwd=self.source.git, profile="worktree-registration", lock=self.lock,
                 runner=lambda args, **options: lease.execute(self.runtime, args, **options))
             self.checkpoint("worktree-added")
-            evidence = self.verify_registration(repo, common, commit, before)
+            evidence = self.verify_registration(common, commit, before)
             self.require_owner_unchanged(data)
             self.registry.transition(S.REGISTERED, event="WORKTREE_REGISTERED", data=evidence)
             self.checkpoint("registered")
 
+    def owner_unchanged(self, data: dict[str, object]) -> bool:
+        """Compare the checkout, and prove that it still belongs to the recorded repository."""
+        source = data["source_repository_identity"]
+        facts = qualify_source(source["repository"], self.runtime, reject_ignored=False)
+        return (facts.git_common_dir_identity == source["git_common_dir_identity"]
+                and self.owner_fingerprint(facts) == data["git_metadata_snapshot"]["owner"])
+
     def require_owner_unchanged(self, data: dict[str, object]) -> None:
-        repo = Path(data["source_repository_identity"]["repository"])
-        facts = qualify_source(repo, self.runtime, reject_ignored=False)
-        if self.owner_fingerprint(facts) != data["git_metadata_snapshot"]["owner"]:
+        if not self.owner_unchanged(data):
             raise Rejected("The Owner checkout changed during Candidate preparation.")
 
     def apply(self, notify) -> bridge.ApplyResult:
@@ -422,15 +424,11 @@ def _reconcile(mission: _Mission) -> bool:
             return LeaseReconciliation(LeaseEffect.AMBIGUOUS, completion, {})
         data = snapshot.data
         source = data["source_repository_identity"]
-        with SafeDirectory.open(source["git_common_dir"]) as common:
-            if not identity_matches(source["git_common_dir_identity"], common.identity):
-                return LeaseReconciliation(LeaseEffect.AMBIGUOUS, completion,
-                                           {"reason": "The source repository was replaced."})
         if lease.intent["purpose"] != "WORKTREE_REGISTRATION":
             # A file transaction has its own recovery slot in the worktree.
             return LeaseReconciliation(LeaseEffect.PARTIAL, completion, {"purpose": lease.intent["purpose"]})
         effect, evidence = mission.inspect_effect(
-            Path(source["repository"]), Path(source["git_common_dir"]), data["source_commit_oid"],
+            Path(source["git_common_dir"]), data["source_commit_oid"],
             data["worktree_registration_snapshot"]["registrations"])
         return LeaseReconciliation(effect, completion, evidence)
 
@@ -472,11 +470,12 @@ def _prepare(repo, mission_path, runtime, storage, notify, operational, candidat
     mission = _Mission(storage, runtime, candidate_id, checkpoint)
     mission.lock = lock
     try:
-        mission.create({"mission_sha256": sha256_bytes(raw), "source_branch": facts.identity["branch"],
-                        "source_repository": str(repo), "commit_message": manifest["commit"]}, raw)
-        checkpoint("requested")
-        mission.begin_registration(facts)
-        result = _continue(mission, notify)
+        with hold_repository(facts.git_common_dir, facts.git_common_dir_identity, lock) as mission.source:
+            mission.create({"mission_sha256": sha256_bytes(raw), "source_branch": facts.identity["branch"],
+                            "source_repository": str(repo), "commit_message": manifest["commit"]}, raw)
+            checkpoint("requested")
+            mission.begin_registration(facts)
+            result = _continue(mission, notify)
         return bridge.ApplyResult(result.changes, result.commit_message, result.readiness,
                                   candidate=mission.report())
     finally:
@@ -512,12 +511,18 @@ def recover(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage
             try:
                 mission.lock = held.enter_context(bridge.mutation_lock(
                     bridge.directory(snapshot.data["source_repository"])))
+                snapshot = mission.registry.current()  # Read again: the lock is held only now.
+                source = snapshot.data.get("source_repository_identity")
+                if source is not None:  # Recorded before the first possible Git effect.
+                    mission.source = held.enter_context(hold_repository(
+                        source["git_common_dir"], source["git_common_dir_identity"], mission.lock))
             except bridge.Busy:
                 raise  # The operation that owns this Candidate may still be running.
-            except (Rejected, OSError):
+            except (Rejected, FilesystemError, OSError):
                 if snapshot.state not in {S.REQUESTED, S.CREATING}:
                     return replace(mission.report(), review_required=(
-                        "The source repository could not be opened. Make it available, then recover again.",))
+                        "The recorded source repository is not available at its place, or another repository "
+                        "replaced it. Bridge changed nothing. Make it available, then recover again.",))
             if mission.journal is None:
                 mission.open_journal()  # Another process may just have finished creating it.
             return _recover(mission, notify, retry)
@@ -529,7 +534,7 @@ def recover(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage
 
 def _recover(mission: _Mission, notify, retry: bool) -> MissionReport:
     """Continue one unfinished Candidate while its repository is locked."""
-    state = mission.registry.current().state  # Read again: the lock is held only now.
+    state = mission.registry.current().state
     if state in {S.REQUESTED, S.CREATING}:
         if state is S.REQUESTED:
             mission.registry.transition(S.CREATING, event="PREPARATION_RECOVERED")
@@ -554,7 +559,7 @@ def _recover(mission: _Mission, notify, retry: bool) -> MissionReport:
         source = data["source_repository_identity"]
         # Repository evidence counts even when Bridge itself started nothing.
         effect, evidence = mission.inspect_effect(
-            Path(source["repository"]), Path(source["git_common_dir"]), data["source_commit_oid"],
+            Path(source["git_common_dir"]), data["source_commit_oid"],
             data["worktree_registration_snapshot"]["registrations"])
         if last is None and effect is not LeaseEffect.NO_EFFECT:
             mission.require_review("REGISTRATION_UNPROVEN", str(evidence.get(
@@ -566,8 +571,8 @@ def _recover(mission: _Mission, notify, retry: bool) -> MissionReport:
             return mission.report(reconstructed=True)
         if (last.reconciliation or {}).get("effect") == LeaseEffect.COMPLETE.value:
             evidence = mission.verify_registration(
-                Path(source["repository"]), Path(source["git_common_dir"]),
-                data["source_commit_oid"], data["worktree_registration_snapshot"]["registrations"])
+                Path(source["git_common_dir"]), data["source_commit_oid"],
+                data["worktree_registration_snapshot"]["registrations"])
             mission.registry.transition(S.REGISTERED, event="REGISTRATION_RECONSTRUCTED", data=evidence)
             if retry:
                 return _retry(mission, notify)

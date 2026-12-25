@@ -8,7 +8,7 @@ Only this file asserts a gate. Each result names the commit and the run that pro
 - Base: `3fd555637174b29c74d5f3a7a3f1755427907254`
 - **Qualified implementation commit:** `c51b28f6c8316e6038b19946ac8b354e0fbc516a`
 - **Run:** [51827255948](https://github.com/rezahh107/LLM-Bridge/actions/runs/51827255948), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `bc34b3a288fe97b081d67e70e3fc020d47889b85`).
-- **Later commits:** the commit that records this result changes only this file.
+- **Later commits:** `a2d8b8a`, which records this result, changes only this file. The later changes that bind recovery to the recorded repository are not covered by this run. They need their own green run on both platforms.
 - **Earlier green runs:** [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321) for `eed4868`, before the single read of a mission and the recovery fixes of the Mission Candidate. [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
 - **Release commit:** it needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
 
