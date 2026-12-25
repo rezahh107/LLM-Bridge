@@ -6,10 +6,10 @@ Only this file asserts a gate. Each result names the commit and the run that pro
 
 - Repository: `rezahh107/LLM-Bridge`, [PR #11](https://github.com/rezahh107/LLM-Bridge/pull/11)
 - Base: `3fd555637174b29c74d5f3a7a3f1755427907254`
-- **Qualified implementation commit:** `eed486828fb2c19a76341a12cbc2e57326cc8b7b`
-- **Run:** [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `5db8edcdbdba6f76b838ea1837d8a90d9b2b93a7`).
-- **Later commits:** `175f5c5`, which records this result, changes only this file. The later changes to the mission read and to the recovery of a Mission Candidate are not covered by this run. They need their own green run on both platforms.
-- **Earlier green run:** [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
+- **Qualified implementation commit:** `c51b28f6c8316e6038b19946ac8b354e0fbc516a`
+- **Run:** [51827255948](https://github.com/rezahh107/LLM-Bridge/actions/runs/51827255948), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `bc34b3a288fe97b081d67e70e3fc020d47889b85`).
+- **Later commits:** the commit that records this result changes only this file.
+- **Earlier green runs:** [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321) for `eed4868`, before the single read of a mission and the recovery fixes of the Mission Candidate. [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
 - **Release commit:** it needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
 
 | Environment | Ubuntu | Windows |
@@ -35,8 +35,8 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 | Requirement | Evidence in the run | Status |
 | --- | --- | --- |
 | Python 3.12 | Environment step of both jobs | PASS |
-| Linux regression | `run_suite.py`: 412 tests, 383 passed, 0 failed, 29 skipped | PASS |
-| Windows runtime | `run_suite.py`: 412 tests, 382 passed, 0 failed, 30 skipped | PASS |
+| Linux regression | `run_suite.py`: 424 tests, 395 passed, 0 failed, 29 skipped | PASS |
+| Windows runtime | `run_suite.py`: 424 tests, 394 passed, 0 failed, 30 skipped | PASS |
 | Actual NTFS | `qualify_windows_ntfs.py`: 84 tests ran on NTFS with real junctions and Job Objects. It fails on a skipped mandatory test. | PASS |
 | Job Object and process tree | The same step and `test_windows_process`; on Linux `test_linux_process` | PASS |
 | Real GitHub Desktop | `qualify_github_desktop.py package`: the window of the published Desktop 4.0.1 receives the folder from Bridge, shows the right repository, branch and changes, and makes the commit | PASS |
