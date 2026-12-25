@@ -426,10 +426,11 @@ def run_recorded(journal: JournalStore, runtime: GitRuntime, operation: str, arg
                  cwd: Path, profile: str, input_data: bytes | None = None,
                  repository_environment: RepositoryEnvironment = RepositoryEnvironment(),
                  repository_context=None, inventory_before: Inventory | None = None,
-                 timeout_seconds: float | None = None, runner=None):
+                 timeout_seconds: float | None = None, runner=None, lock=None):
     """Run one Git operation with durable intent, lifecycle and outcome evidence.
 
     ``runner`` is an optional bounded executor such as GitMutationLease.execute.
+    ``lock`` is the held repository lock when the operation changes the Owner's repository.
     The operation counts as complete only when its whole process tree is proven
     to have ended; an exit code is never enough.
     """
@@ -444,6 +445,8 @@ def run_recorded(journal: JournalStore, runtime: GitRuntime, operation: str, arg
     })
 
     def observe(name: str, fields: dict[str, object]) -> None:
+        if lock is not None:
+            lock.observe(name, fields)
         journal.append("GIT_PROCESS", {"operation": operation, "record": name, "fields": fields})
 
     options = dict(cwd=cwd, profile=profile, input_data=input_data,

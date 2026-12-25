@@ -16,6 +16,7 @@ import patch_candidate
 from candidate_fixtures import CandidateCase, Crash, git, link_directory, remove_tree, tree
 from filesystem import FilesystemError
 from git_metadata import MetadataDrift
+from git_runtime import PATCH_BRANCH_PREFIX
 from journal_store import JournalStore
 from patch_candidate import (
     DesktopCli, LaunchStatus, PatchCandidateStopped, PatchState as S, TRANSITIONS, prepare, resume,
@@ -252,13 +253,13 @@ class Recovery(PatchCase):
 
     def test_crash_around_the_handoff_resumes_to_one_verified_candidate(self):
         self.assert_safe_stages(["HANDOFF_PENDING", "before-activation", "activated", "OWNER_OWNED",
-                                 "post-activation"])
+                                 "receipt-written", "receipt", "post-activation"])
 
     def test_interrupted_effects_without_complete_evidence_are_quarantined(self):
         mission = self.make_mission()
         for number, stage in enumerate(["staging-created", "CANDIDATE_INIT", "BUNDLE_IMPORT",
                                         "CREATE_BRANCH", "READ_INDEX", "CHECKOUT_BASELINE",
-                                        "transform-file", "marker-temp-unrecorded", "marker-temp"]):
+                                        "transform-file", "transform-change", "marker-temp-unrecorded", "marker-temp"]):
             with self.subTest(stage):
                 self.ID = f"unsafe-{number}"
                 self.staging = self.root / "state/patch/.staging" / self.ID
@@ -287,6 +288,25 @@ class Recovery(PatchCase):
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assert_quarantined("interrupted")
+
+    def test_interrupted_line_ending_restore_is_never_accepted(self):
+        for name in ("a.txt", "keep.txt"):
+            path = self.repo / name
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        git(self.repo, "add", "--renormalize", ".")
+        for number, stage in enumerate(("transform-file", "transform-line-ending")):
+            with self.subTest(stage):
+                self.ID = f"endings-{number}"
+                self.staging = self.root / "state/patch/.staging" / self.ID
+                self.ready = self.root / "state/patch/.ready" / self.ID
+                mission = self.make_mission(
+                    f"endings-{number}", {**self.OUTPUT, "keep.txt": b"keep\r\n", "a.txt": b"changed\r\n"})
+                with self.assertRaises(Crash):
+                    self.prepare(mission, checkpoint=self.crash_at(stage))
+                converted = [p for p in ("a.txt", "keep.txt")
+                             if b"\r\n" in (self.staging / p).read_bytes()]
+                self.assertEqual(len(converted), number)
+                self.assert_quarantined("differ|inventory")
 
     def test_interrupted_transform_never_reports_a_partial_output(self):
         self.crash("transform-file")
@@ -460,6 +480,65 @@ class Integrity(PatchCase):
 
 
 class Handoff(PatchCase):
+    def receipt_path(self):
+        return self.root / "state/patch/receipts" / f"{self.ID}.receipt.v2.json"
+
+    def receipt(self):
+        return json.loads(self.receipt_path().read_bytes())
+
+    def records(self):
+        journal = self.root / "state/patch/journals" / self.ID
+        return [json.loads(path.read_bytes()) for path in sorted(journal.glob("record-*.json"))]
+
+    def test_receipt_holds_the_contract_evidence_and_precedes_the_final_check(self):
+        self.prepare()
+        receipt, marker = self.receipt(), json.loads((self.ready / MARKER).read_bytes())
+        self.assertEqual(set(receipt), {
+            "schema_version", "candidate_id", "generation_id", "handoff_token", "marker_sha256", "ready",
+            "candidate_directory_identity", "expected_tree_oid", "worktree_manifest_sha256",
+            "metadata_sha256", "verification"})
+        self.assertEqual((receipt["candidate_id"], receipt["handoff_token"]), (self.ID, marker["handoff_token"]))
+        self.assertEqual(receipt["worktree_manifest_sha256"], marker["expected_worktree_manifest_sha256"])
+        self.assertRegex(receipt["metadata_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(receipt["verification"], {
+            "stage": "BEFORE_ACTIVATION", "result": "PASSED",
+            "checks": dict.fromkeys(("metadata", "marker", "index", "working_tree", "object_closure"), True)})
+        # Independent oracle: what plain Git records for the same working tree.
+        git(self.ready, "add", "-A")
+        self.assertEqual(receipt["expected_tree_oid"], git(self.ready, "write-tree").strip())
+        kinds = [r["data"].get("state", r["kind"]) for r in self.records()]
+        self.assertLess(kinds.index("OWNER_OWNED"), kinds.index("HANDOFF_RECEIPT"))
+        self.assertLess(kinds.index("HANDOFF_RECEIPT"), kinds.index("POST_ACTIVATION_CHECKED"))
+
+    def test_changed_or_lost_receipt_is_invalid_and_blocks_the_commit_offer(self):
+        for number, change in enumerate((
+                lambda p: p.write_bytes(p.read_bytes().replace(b'"PASSED"', b'"FAILED"')),
+                lambda p: p.write_bytes(b""), Path.unlink)):
+            with self.subTest(change=number):
+                self.ID = f"receipt-{number}"
+                self.ready = self.root / "state/patch/.ready" / self.ID
+                self.prepare(self.make_mission(f"receipt-{number}"))
+                change(self.receipt_path())
+                for _ in range(2):
+                    report = self.resume()
+                    self.assertEqual((report.state, report.receipt, report.consumable),
+                                     (S.OWNER_OWNED, "INVALID", False))
+                    self.assertTrue(any("receipt" in r for r in report.review_required))
+
+    def test_receipt_is_evaluated_without_ownership(self):
+        self.crash("HANDOFF_PENDING")
+        self.staging.rename(self.root / "taken")
+        self.receipt_path().parent.mkdir()
+        self.receipt_path().write_bytes(b"{}")
+        with self.assertRaises(PatchCandidateStopped):
+            self.resume()
+        report = self.resume()
+        self.assertEqual((report.state, report.receipt), (S.HANDOFF_UNKNOWN, "INVALID"))
+        self.assertIn(str(self.staging), report.summary())
+        self.assertIn("for review only", report.summary())
+        self.assertNotIn("You own", report.summary())
+        self.assertTrue(any("not at" in r for r in report.review_required))
+
     def test_post_activation_failure_keeps_ownership_and_requests_review(self):
         original = patch_candidate.PatchCandidate._check_all
 
@@ -472,6 +551,10 @@ class Handoff(PatchCase):
             report = self.prepare()
         self.assertEqual(report.state, S.OWNER_OWNED)
         self.assertTrue(any("Post-activation" in r for r in report.review_required))
+        self.assertFalse(report.consumable)
+        # The receipt keeps saying only what was true before the activation.
+        self.assertEqual(report.receipt, "VALID")
+        self.assertEqual(self.receipt()["verification"]["stage"], "BEFORE_ACTIVATION")
         self.assertTrue(self.ready.is_dir())
         self.assertFalse(self.staging.exists())
 
@@ -479,7 +562,7 @@ class Handoff(PatchCase):
         original = patch_candidate.atomic_write_no_replace
 
         def fail(directory, name, payload, **options):
-            if name.endswith(".receipt.v1.json"):
+            if name.endswith(".receipt.v2.json"):
                 raise FilesystemError("injected")
             return original(directory, name, payload, **options)
 
@@ -566,6 +649,143 @@ class Handoff(PatchCase):
         self.assertEqual(self.resume().state, S.OWNER_REMOVED)
         self.assertEqual(self.resume(launch=True).launch, LaunchStatus.NOT_ATTEMPTED)
         self.assertFalse(self.ready.exists() or self.staging.exists())
+
+
+class OwnerActivity(PatchCase):
+    """OWNER_ACTIVE needs an act of the Owner, not a background fetch."""
+
+    def test_a_background_fetch_is_not_activity(self):
+        self.prepare()
+        upstream = self.root / "upstream"
+        git(self.root, "clone", "-q", str(self.repo), str(upstream))
+        git(upstream, "commit", "-q", "--allow-empty", "-m", "other work")
+        git(upstream, "tag", "v9")
+        git(upstream, "branch", "topic")
+        git(self.ready, "-c", f"remote.origin.url={upstream}", "-c", "protocol.file.allow=always",
+            "fetch", "-q", "--tags", str(upstream), "+refs/heads/*:refs/remotes/origin/*")
+        for pack in (False, True):
+            if pack:
+                git(self.ready, "pack-refs", "--all")
+            refs = git(self.ready, "for-each-ref", "--format=%(refname)").split()
+            self.assertIn("refs/remotes/origin/topic", refs)
+            self.assertIn("refs/tags/v9", refs)
+            self.assertEqual(self.resume().state, S.OWNER_OWNED)
+
+    def test_each_act_of_the_owner_is_activity(self):
+        for name, act in {
+            "commit": lambda: git(self.ready, "commit", "-q", "--allow-empty", "-m", "x"),
+            "branch": lambda: git(self.ready, "branch", "topic"),
+            "renamed": lambda: git(self.ready, "branch", "-m", "topic"),
+            "stash": lambda: git(self.ready, "update-ref", "refs/stash", self.head),
+            "published": lambda: git(self.ready, "update-ref", "refs/remotes/origin/" + PATCH_BRANCH_PREFIX
+                                     + self.ID, self.head),
+        }.items():
+            with self.subTest(name):
+                self.ID = f"act-{name}"
+                self.ready = self.root / "state/patch/.ready" / self.ID
+                self.prepare(self.make_mission(f"act-{name}"))
+                self.assertEqual(self.resume().state, S.OWNER_OWNED)
+                act()
+                self.assertEqual(self.resume().state, S.OWNER_ACTIVE)
+
+
+class Consumption(PatchCase):
+    """Only a handed-off Candidate may be captured, changed, synced or committed."""
+
+    def assert_refused(self, folder, mission, pattern):
+        before = tree(self.root)
+        for name, operation in {
+            "snapshot": lambda: bridge.snapshot(folder, self.root / "x.zip", runtime=self.runtime,
+                                                storage=self.storage),
+            "apply": lambda: bridge.apply(folder, mission, runtime=self.runtime, storage=self.storage),
+            "sync": lambda: bridge.sync_repository(folder, storage=self.storage),
+            "patch": lambda: patch_candidate.prepare(folder, mission, runtime=self.runtime,
+                                                     storage=self.storage, launch=False),
+        }.items():
+            with self.subTest(operation=name), self.assertRaisesRegex(bridge.Rejected, pattern):
+                operation()
+        self.assertEqual(tree(self.root), before)
+
+    def test_the_allowlist_holds_exactly_the_handed_off_states(self):
+        self.assertEqual(patch_candidate.CONSUMABLE, {S.OWNER_OWNED, S.OWNER_ACTIVE})
+        for state in S:
+            report = patch_candidate.PatchReport(self.ID, state, self.ready)
+            self.assertEqual(report.consumable, state in {S.OWNER_OWNED, S.OWNER_ACTIVE}, state)
+            self.assertFalse(patch_candidate.PatchReport(
+                self.ID, state, self.ready, review_required=("x",)).consumable)
+
+    def test_a_quarantined_repository_is_refused_wherever_it_is(self):
+        self.crash("BRANCH_READY")
+        mission = self.root / "mission/out/mission.zip"
+        self.assert_refused(self.staging, mission, "is BRANCH_READY.*not handed to you")
+        (self.staging / "a.txt").write_bytes(b"foreign\n")
+        self.assert_quarantined()
+        git(self.staging, "checkout", "-q", "--", "a.txt")
+        # Clean, and on its own Candidate branch: nothing but the record says no.
+        self.assertEqual(git(self.staging, "status", "--porcelain"), "")
+        self.assert_refused(self.staging, mission, "is QUARANTINED")
+        linked = self.root / "linked"
+        git(self.staging, "worktree", "add", "-q", "-b", "work", str(linked))
+        self.assert_refused(linked, mission, "is QUARANTINED")
+        git(self.staging, "worktree", "remove", str(linked))
+        moved = self.staging.rename(self.root / "moved")
+        self.assert_refused(moved, mission, "is QUARANTINED")
+        git(moved, "switch", "-q", "work")
+        self.assert_refused(moved, mission, "is QUARANTINED")
+        # An ordinary clone that only contains the branch is not the Candidate.
+        clone = self.root / "clone"
+        git(self.root, "clone", "-q", "-b", PATCH_BRANCH_PREFIX + self.ID, str(moved), str(clone))
+        patch_candidate.require_consumable(clone, self.storage)
+
+    def test_an_unrecorded_folder_in_the_managed_area_is_refused(self):
+        self.crash("BRANCH_READY")
+        import shutil
+        shutil.copytree(self.staging, self.staging.with_name("copy"))
+        mission = self.root / "mission/out/mission.zip"
+        self.assert_refused(self.staging.with_name("copy"), mission, "has no record")
+
+    def test_unreadable_records_refuse_instead_of_allowing(self):
+        self.prepare()
+        record = sorted((self.root / "state/patch/journals" / self.ID).glob("record-*.json"))[-1]
+        record.write_bytes(record.read_bytes() + b" ")
+        self.assert_refused(self.ready, self.root / "mission/out/mission.zip", "cannot be read")
+
+    def test_a_handed_off_repository_continues_like_any_other(self):
+        self.prepare()
+        git(self.ready, "add", "-A")
+        git(self.ready, "commit", "-q", "-m", "mine")
+        bridge.snapshot(self.ready, self.root / "next.zip", runtime=self.runtime, storage=self.storage)
+        self.assertEqual(self.resume().state, S.OWNER_ACTIVE)
+        bridge.snapshot(self.ready, self.root / "active.zip", runtime=self.runtime, storage=self.storage)
+        moved = self.ready.rename(self.root / "mine")
+        self.assertEqual(self.resume().state, S.OWNER_REMOVED)
+        bridge.snapshot(moved, self.root / "moved.zip", runtime=self.runtime, storage=self.storage)
+
+    def test_the_interface_offers_a_commit_only_for_a_consumable_candidate(self):
+        import app
+        environment = {"LLM_BRIDGE_STATE_DIR": str(self.storage.root)}
+        opened = []
+        with patch.dict(os.environ, environment), patch.object(bridge, "open_folder", opened.append):
+            self.prepare()
+            report, commit, _, _ = app.App.open_patch_result(self.ID)
+            self.assertEqual((commit, opened), (self.MESSAGE, [self.ready]))
+            self.assertIn("Suggested commit message", report)
+            handed_off = self.ready
+            self.ID, self.staging, self.ready = (
+                "bad", self.staging.with_name("bad"), self.ready.with_name("bad"))
+            mission = self.root / "mission/out/mission.zip"
+            with self.assertRaises(Crash):
+                self.prepare(mission, checkpoint=self.crash_at("BRANCH_READY"))
+            (self.staging / "a.txt").write_bytes(b"foreign\n")
+            self.assert_quarantined()
+            report, commit, _, _ = app.App.open_patch_result("bad")
+            self.assertEqual((commit, opened), ("", [handed_off, self.staging]))
+            self.assertIn("review only", report)
+            self.assertNotIn("Suggested commit message", report)
+            remove_tree(self.staging)
+            report, commit, _, _ = app.App.open_patch_result("bad")
+            self.assertEqual((commit, len(opened)), ("", 2))
+            self.assertIn("no folder to open", report)
 
 
 class Desktop(PatchCase):

@@ -1,4 +1,6 @@
 """Owner interface for LLM Bridge."""
+import bridge  # First, because it stops with a clear message when Python is too old.
+
 from functools import partial
 from pathlib import Path
 import queue
@@ -8,8 +10,6 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
-
-import bridge
 
 
 class App:
@@ -66,7 +66,9 @@ class App:
 
     def close(self):
         if self.busy:
-            messagebox.showinfo("Operation running", "Wait for the result before closing Bridge.")
+            messagebox.showinfo("Bridge is still working", (
+                "Bridge may be changing files, so it cannot stop safely now. Wait for the result. "
+                "Then you can close this window."))
         else:
             self.window.destroy()
 
@@ -124,7 +126,7 @@ class App:
             self.launch(operation, self.repo, Path(selected))
 
     def recover(self):
-        self.launch(self.recover_result)
+        self.launch(self.recover_result, self.repo)
 
     @staticmethod
     def capture_result(repo, output):
@@ -186,7 +188,7 @@ class App:
             result = report.summary() + "\n\n" + "\n".join(f"{op} {name}" for op, name in report.changes)
             if report.path.is_dir():
                 candidate = partial(App.open_patch_result, report.candidate_id)
-            if candidate is not None and not report.review_required:
+            if candidate is not None and report.consumable:
                 commit = report.commit_message
                 result += f"\n\nSuggested commit message\n{commit}"
         context = operation_context("Patch Candidate", repo, path, identity)
@@ -203,24 +205,27 @@ class App:
         def operation(runtime):
             report = bridge.candidate_module("patch_candidate").resume(candidate_id, runtime=runtime)
             problem = ""
+            if not report.path.is_dir():
+                return report, f"There is no folder to open at {report.path}"
             try:
-                bridge.open_folder(report.path)
+                bridge.open_folder(report.path)  # Looking at files is allowed in every state.
             except Exception as error:
                 problem = f"The folder could not be opened. Open it yourself: {report.path} ({type(error).__name__})"
             return report, problem
         return open_result(candidate_id, App.open_patch_result, operation)
 
     @staticmethod
-    def recover_result():
+    def recover_result(repo=None):
         try:
             with bridge.GitRuntime() as runtime:
-                results = bridge.recover_candidates(runtime=runtime)
+                report = bridge.recover_candidates(runtime=runtime, repo=repo).summary()
         except bridge.Rejected as error:
             report = rejection(error)
         except Exception as error:
             report = uncertain_failure(error)
         else:
-            report = "\n\n".join(text for _, text in results) or "No Candidate is recorded."
+            if repo is None:
+                report += "\n\nTo check a Direct Apply too, select its repository and recover again."
         return f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nRecover Candidates", "", None
 
     def clear_result(self):
@@ -231,6 +236,8 @@ class App:
             button.configure(state="disabled")
 
     def launch(self, operation, *args):
+        if self.busy:
+            return  # A second event can arrive before the buttons are disabled.
         self.busy = True
         self.clear_result()
         self.show("Working… Keep editors and Git operations paused until the result appears.")
@@ -240,12 +247,12 @@ class App:
         def worker():
             try:
                 self.results.put(operation(*args))
-            except Exception as error:
-                message = uncertain_failure(error)
-                self.results.put((message, "", None))
+            except BaseException as error:
+                self.results.put((uncertain_failure(error), "", None))
 
         try:
-            threading.Thread(target=worker, daemon=True).start()
+            # Not a daemon: the interpreter waits for a running change to finish.
+            threading.Thread(target=worker, name="bridge-operation", daemon=False).start()
         except Exception as error:
             # A failed start must not leave the interface permanently busy.
             self.results.put((uncertain_failure(error), "", None))
@@ -306,9 +313,12 @@ def open_result(candidate_id, action, operation):
     except Exception as error:
         result = uncertain_failure(error)
     else:
-        commit = report.commit_message
         result = report.summary() + (f"\n{problem}" if problem else "")
-        result += f"\n\nSuggested commit message\n{commit}"
+        if report.consumable:
+            commit = report.commit_message
+            result += f"\n\nSuggested commit message\n{commit}"
+        else:
+            result += "\n\nOpen this folder for review only. Do not commit from it."
     result += f"\n\nLLM Bridge {bridge.VERSION}{source_label()}\nOpen Candidate · {candidate_id}"
     return result, commit, None, partial(action, candidate_id)
 
@@ -349,6 +359,19 @@ def source_label():
     return f" ({source[:12]})" if re.fullmatch(r"[a-f0-9]{40}", source) else ""
 
 
+def acquire_instance():
+    """Hold the one interface lock of this user until the process ends.
+
+    The descriptor is never closed here. So a running operation keeps the lock
+    even if the window has already disappeared.
+    """
+    root = bridge.candidate_module("journal_store").default_state_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return bridge.acquire_lock(root / "interface.lock", (
+        "LLM Bridge is already open. Use the open window. If it was just closed, it may still be "
+        "finishing an operation; wait a moment and start it again."))
+
+
 def main():
     window = tk.Tk()
     if sys.argv[1:] == ["--smoke"]:
@@ -356,10 +379,22 @@ def main():
         window.update()
         assert bridge.VERSION in window.title() and app.selection.get()
         window.destroy()
-        return
+        return 0
+    try:
+        acquire_instance()
+    except bridge.Busy as error:
+        window.withdraw()
+        messagebox.showinfo("LLM Bridge is already open", str(error))
+        return 0
+    except Exception as error:
+        window.withdraw()
+        messagebox.showerror("LLM Bridge could not start", (
+            f"Bridge cannot use its private data folder.\n{bridge.failure_detail(error)}"))
+        return 1
     App(window)
     window.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

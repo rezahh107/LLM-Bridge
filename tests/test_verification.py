@@ -98,21 +98,29 @@ class ExpectedTree(TreeCase):
                     self.compute(self.files({**base, name: data}), {name})
                 self.assertIsNone(recover_expected_tree(self.journal))
 
-    def test_undeclared_or_impossible_changes_are_rejected(self):
+    def test_the_changed_set_must_be_exact(self):
         files = self.files()
-        for changed, pattern in ((CHANGED - {"a.txt"}, "unrelated|inventory|differs"),
-                                 (CHANGED - {"new/added.txt"}, "path set"),
+        for changed, pattern in ((CHANGED - {"a.txt"}, "undeclared paths: .'a.txt'"),
+                                 (CHANGED - {"new/added.txt"}, "undeclared paths: .'new/added.txt'"),
+                                 (CHANGED - {"folder/gone.txt"}, "undeclared paths: .'folder/gone.txt'"),
+                                 (set(), "'a.txt', 'folder/gone.txt', 'new/added.txt'"),
                                  (CHANGED | {"absent.txt"}, "not in the baseline"),
                                  (CHANGED | {"keep.txt"}, "no change")):
             with self.subTest(changed=sorted(changed)):
                 self.open_journal()
-                if changed == CHANGED - {"a.txt"}:
-                    # Unlisted output bytes are caught by the byte verification below.
-                    result = self.compute(files, changed)
-                    self.assertNotEqual(result.tree_oid, self.oracle(files))
-                    continue
                 with self.assertRaisesRegex(VerificationFailed, pattern):
                     self.compute(files, changed)
+                self.assertIsNone(recover_expected_tree(self.journal))
+
+    def test_an_undeclared_mode_is_a_change_but_checkout_line_endings_are_not(self):
+        files = self.files()
+        keep = files["keep.txt"]
+        with self.assertRaisesRegex(VerificationFailed, "undeclared paths: .'keep.txt'"):
+            self.compute(files | {"keep.txt": ExpectedFile(keep.data, "100755")}, CHANGED)
+        self.open_journal()
+        converted = files | {"keep.txt": ExpectedFile(keep.data.replace(b"\n", b"\r\n"))}
+        self.assertNotEqual(converted["keep.txt"].data, keep.data)
+        self.assertEqual(self.compute(converted, CHANGED).tree_oid, self.oracle(files))
 
     def test_interrupted_workspace_is_kept_but_never_reused(self):
         for stage in ("intent", "workspace", "read-tree", "blobs", "write-tree"):

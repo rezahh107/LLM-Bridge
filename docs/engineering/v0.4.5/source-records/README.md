@@ -25,7 +25,7 @@ The following source texts were recovered from the project Library and copied as
 
 ## Missing artifact
 
-A distinct standalone document titled **Final Contract Clarification** was not located among accessible records. It is not fabricated here. The accepted Design Closure and later clarifications/errata are preserved; the Owner should provide the missing artifact if it contains additional normative material.
+A distinct standalone document titled **Final Contract Clarification** was not located among accessible records. It is not fabricated here. The accepted Design Closure and later clarifications/errata are preserved; the Owner should provide the missing artifact if it contains additional normative material. Its current status is in [final-contract-clarifications.md](../contracts/final-contract-clarifications.md).
 
 
 ## Additional recovered analysis and package-integrity records

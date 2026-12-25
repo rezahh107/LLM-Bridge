@@ -42,4 +42,4 @@ Design acceptance is not implementation. Source inspection is not test execution
 
 ## Source artifact gap
 
-A standalone source artifact explicitly titled **Final Contract Clarification** was not located in the supplied project records available during this transfer. Related accepted provisions are preserved in Design Closure and subsequent Contract Errata, but this missing standalone artifact is not reconstructed or represented as recovered. See [contract source map](contracts/contract-source-map.md).
+A standalone source artifact explicitly titled **Final Contract Clarification** was not located in the supplied project records available during this transfer. Related accepted provisions are preserved in Design Closure and subsequent Contract Errata, but this missing standalone artifact is not reconstructed or represented as recovered. Its status is **NOT RECOVERED**: see its [status record](contracts/final-contract-clarifications.md) and the [contract source map](contracts/contract-source-map.md).

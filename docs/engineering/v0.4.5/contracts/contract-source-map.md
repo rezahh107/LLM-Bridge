@@ -27,4 +27,4 @@ This is an index and interpretation guide. The complete recovered source texts a
 
 ## Missing source artifact
 
-A separate standalone artifact named **Final Contract Clarification** was not found in the accessible supplied records. The recovered Design Closure, Contract Errata and later accepted clarifications are preserved, but this index does not invent or reconstruct the missing standalone document. Owner should provide it if it contains additional approved requirements not already present in the recovered records.
+A separate standalone artifact named **Final Contract Clarification** was not found in the accessible supplied records. The recovered Design Closure, Contract Errata and later accepted clarifications are preserved, but this index does not invent or reconstruct the missing standalone document. Its single status record is [final-contract-clarifications.md](final-contract-clarifications.md): **NOT RECOVERED**, a known gap that does not block the implementation. The Handoff Receipt follows the Final Engineering Mission Errata §1.1 and §1.4, not this artifact.

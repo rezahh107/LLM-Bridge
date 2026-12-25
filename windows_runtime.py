@@ -28,6 +28,7 @@ _JOB_QUERY, _SYNCHRONIZE, _READ_CONTROL = 0x4, 0x100000, 0x20000
 _SESSION_ACCESS = _JOB_QUERY | _SYNCHRONIZE | _READ_CONTROL
 _JOB_ALL_ACCESS = 0x1F003F
 _DRAIN_GRACE_SECONDS = 15.0
+_VANISHED_JOB_SECONDS = 2.0
 _NAME_ATTEMPTS = 8
 _ERROR_FILE_NOT_FOUND, _ERROR_ACCESS_DENIED, _ERROR_ALREADY_EXISTS = 2, 5, 183
 
@@ -40,6 +41,7 @@ class JobStatus(str, Enum):
     JOB_DRAINED = "JOB_DRAINED"
     JOB_ACCESS_UNKNOWN = "JOB_ACCESS_UNKNOWN"
     JOB_OWNERSHIP_UNKNOWN = "JOB_OWNERSHIP_UNKNOWN"
+    JOB_DRAIN_UNPROVEN = "JOB_DRAIN_UNPROVEN"  # The Job has no name left, but a process may.
 
 
 class ContainmentUnavailable(OSError):
@@ -105,6 +107,15 @@ class _AceHeader(ctypes.Structure):
                 ("mask", ctypes.c_uint32)]  # The SID of an allow ACE follows directly.
 
 
+class _ProcessEntry(ctypes.Structure):
+    """The head of SYSTEM_PROCESS_INFORMATION, up to the parent's process ID."""
+
+    _fields_ = [("next", ctypes.c_uint32), ("threads", ctypes.c_uint32), ("reserved", ctypes.c_uint64 * 3),
+                ("created", ctypes.c_int64), ("times", ctypes.c_int64 * 2),
+                ("name_length", ctypes.c_uint16 * 2), ("name", ctypes.c_void_p), ("priority", ctypes.c_long),
+                ("pid", ctypes.c_size_t), ("parent", ctypes.c_size_t)]
+
+
 class _Api:
     """Typed Win32 entry points; created on first use on Windows only."""
 
@@ -153,6 +164,9 @@ class _Api:
         bind(security, "GetSecurityInfo", dword, handle, ctypes.c_int, dword, ctypes.POINTER(pointer),
              pointer, ctypes.POINTER(pointer), pointer, ctypes.POINTER(pointer))
         bind(security, "GetAce", boolean, pointer, dword, ctypes.POINTER(pointer))
+        bind(kernel, "GetTickCount64", ctypes.c_uint64)
+        bind(native, "NtQuerySystemInformation", ctypes.c_long, ctypes.c_int, pointer, ctypes.c_ulong,
+             ctypes.POINTER(ctypes.c_ulong))
         bind(native, "NtQueryObject", ctypes.c_long, handle, ctypes.c_int, pointer, ctypes.c_ulong, pointer)
 
 
@@ -645,6 +659,93 @@ def _root_running(pid: int, creation_time: str) -> bool:
         _api().CloseHandle(handle)
 
 
+def _process_table() -> dict[int, tuple[int, int]]:
+    """Return every running process as PID -> (parent PID, creation time)."""
+    size = 1 << 20
+    while True:
+        buffer, needed = ctypes.create_string_buffer(size), ctypes.c_ulong()
+        status = _api().NtQuerySystemInformation(5, buffer, size, ctypes.byref(needed)) & 0xFFFFFFFF
+        if status == 0:
+            break
+        if status != 0xC0000004 or size >= 1 << 28:  # STATUS_INFO_LENGTH_MISMATCH
+            raise ContainmentUnavailable("The process table cannot be read.")
+        size *= 2
+    table, offset = {}, 0
+    while True:
+        entry = _ProcessEntry.from_buffer(buffer, offset)
+        table[entry.pid] = (entry.parent, entry.created)
+        if not entry.next:
+            break
+        offset += entry.next
+    # The layout is not a documented promise, so prove it with a known process.
+    if table.get(os.getpid(), (0, 0))[1] != int(_creation_time(_api().GetCurrentProcess())):
+        raise ContainmentUnavailable("The process table has an unexpected layout.")
+    return table
+
+
+def _in_job(pid: int, creation_time: int) -> bool:
+    """Check whether this process of the own user runs in any Job. The recorded Job has no name."""
+    handle = _api().OpenProcess(_SYNCHRONIZE | 0x1000, False, pid)
+    if not handle:
+        return False  # Ended, or another user's: Bridge's tree runs as the own user.
+    try:
+        inside = wintypes.BOOL()
+        if _api().WaitForSingleObject(handle, 0) == 0 or int(_creation_time(handle)) != creation_time:
+            return False
+        return not _api().IsProcessInJob(handle, None, ctypes.byref(inside)) or bool(inside.value)
+    finally:
+        _api().CloseHandle(handle)
+
+
+def possible_members(table: dict[int, tuple[int, int]], root_created: int) -> set[int]:
+    """Return the processes that ancestry cannot exclude from a vanished Job.
+
+    A Job without breakaway holds only its root's descendants, all younger than
+    the root. A process whose living parent is outside the Job is outside too. An
+    orphan stays possible, because its parent may have been a member.
+    """
+    possible = {pid for pid, (_, created) in table.items() if created >= root_created}
+    while True:
+        outside = {pid for pid in possible for parent, created in (table[pid],)
+                   if parent in table and parent not in possible and table[parent][1] <= created}
+        if not outside:
+            return possible
+        possible -= outside
+
+
+def _boot_time() -> int:
+    """The boot time in FILETIME units, from the current clock."""
+    return time.time_ns() // 100 + 116444736000000000 - _api().GetTickCount64() * 10_000
+
+
+def _vanished_job(root: dict[str, object]) -> JobStatus:
+    """Decide whether the tree of a Job without a name has really ended.
+
+    The name disappears with the last handle, a moment before the kill has ended
+    every process. The Job's own counter cannot be asked any more, and the end of
+    the root says nothing about its descendants.
+    """
+    created = int(root["creation_time"])
+    deadline = time.monotonic() + _VANISHED_JOB_SECONDS
+    while True:
+        try:
+            if _root_running(int(root["pid"]), str(created)):
+                status = JobStatus.JOB_ACTIVE
+            else:
+                table = _process_table()
+                # PID 4 is the kernel. Both clocks must agree that Windows restarted.
+                if created < table.get(4, (0, 0))[1] and created < _boot_time():
+                    return JobStatus.JOB_DRAINED_AFTER_LAUNCH
+                if not any(_in_job(pid, table[pid][1]) for pid in possible_members(table, created)):
+                    return JobStatus.JOB_DRAINED_AFTER_LAUNCH
+                status = JobStatus.JOB_DRAIN_UNPROVEN
+        except OSError:
+            status = JobStatus.JOB_DRAIN_UNPROVEN
+        if time.monotonic() >= deadline:
+            return status
+        time.sleep(0.05)
+
+
 def _inspect_job(handle) -> tuple[str, int, int]:
     return security_fingerprint(_read_security(handle)), _limits(handle), _active_processes(handle)
 
@@ -663,10 +764,7 @@ def classify_job(records: dict[str, dict[str, object]]) -> JobStatus:
         root = records.get("ROOT_CREATED_SUSPENDED")
         if root is None:
             return JobStatus.LAUNCH_OUTCOME_UNKNOWN
-        # The name disappears with the last handle, a moment before the kill ends.
-        if _root_running(int(root["pid"]), str(root["creation_time"])):
-            return JobStatus.JOB_ACTIVE
-        return JobStatus.JOB_DRAINED_AFTER_LAUNCH
+        return _vanished_job(root)
     try:
         created = records.get("JOB_CREATED")
         security, limits, active = _inspect_job(handle)
@@ -692,6 +790,7 @@ def recorded_completion(records: dict[str, dict[str, object]]) -> str:
     status = classify_job(records)
     if status is JobStatus.JOB_ACTIVE:
         return "ACTIVE"
-    if status in {JobStatus.JOB_ACCESS_UNKNOWN, JobStatus.JOB_OWNERSHIP_UNKNOWN}:
+    if status in {JobStatus.JOB_ACCESS_UNKNOWN, JobStatus.JOB_OWNERSHIP_UNKNOWN,
+                  JobStatus.JOB_DRAIN_UNPROVEN}:
         return "UNKNOWN"
     return "ENDED"

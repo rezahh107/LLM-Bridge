@@ -197,6 +197,7 @@ class FilesystemTests(unittest.TestCase):
         kernel = SimpleNamespace(
             CreateFileW=Mock(return_value=12345),
             CloseHandle=Mock(return_value=1),
+            GetDriveTypeW=Mock(return_value=3),
         )
         api = {"kernel": kernel, "wintypes": wintypes}
 
@@ -224,6 +225,36 @@ class FilesystemTests(unittest.TestCase):
             with self.assertRaises(FilesystemIntegrityError):
                 SafeFile(self.root, "untrusted.bin", 34567)
         self.assertEqual(kernel.CloseHandle.call_count, 1)
+
+    def test_windows_drive_types_are_qualified_before_the_volume_is_opened(self):
+        """Scripted native answers on any host. A mapped Z: may itself report NTFS."""
+        import ntpath
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import filesystem
+
+        for kind, reason in ((0, "unknown type"), (1, "without a volume"), (2, None), (3, None),
+                             (4, "network drive"), (5, "optical"), (6, "RAM disk"), (99, "unknown type")):
+            kernel = SimpleNamespace(GetDriveTypeW=Mock(return_value=kind), CreateFileW=Mock(return_value=77),
+                                     CloseHandle=Mock())
+            with self.subTest(kind=kind), patch.object(
+                    filesystem, "_win_api", return_value={"kernel": kernel, "wintypes": None}), patch.object(
+                    filesystem, "_win_identity"), patch.object(
+                    filesystem, "_win_filesystem_name", return_value="NTFS"), patch.object(
+                    filesystem.os, "path", ntpath), patch.object(
+                    ntpath, "abspath", side_effect=lambda path: path):
+                if reason is None:
+                    self.assertEqual(filesystem._win_root_handle("Z:\\state"), (77, "Z:\\"))
+                else:
+                    with self.assertRaisesRegex(FilesystemCapabilityError, "Z:.*" + reason):
+                        filesystem._win_root_handle("Z:\\state")
+                    kernel.CreateFileW.assert_not_called()
+                kernel.GetDriveTypeW.assert_called_once_with("Z:\\")
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS qualification only.")
+    def test_the_native_drive_type_of_the_test_volume_is_accepted(self):
+        import filesystem
+        filesystem._win_require_local_drive(os.path.splitdrive(os.path.abspath(self.path))[0] + "\\")
 
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)

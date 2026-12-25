@@ -641,12 +641,12 @@ class Exchange(unittest.TestCase):
         self.prepare()
         self.changes()
         self.make()
-        save, rename = bridge.save_file, Path.rename
+        save, rename = bridge.save_file, os.rename
         recovery = self.repo / ".git/llm-bridge-recovery"
         notices = []
 
         def locked_recovery(path, *args, **kwargs):
-            if path == recovery:
+            if Path(path).name == recovery.name:
                 raise PermissionError("test: cleanup blocked")
             return rename(path, *args, **kwargs)
 
@@ -655,7 +655,7 @@ class Exchange(unittest.TestCase):
                 raise PermissionError("test: write blocked")
             return save(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", locked_recovery):
+        with patch.object(os, "rename", locked_recovery):
             with patch.object(bridge, "save_file", side_effect=fail_bin):
                 with self.assertRaises(bridge.ApplyFailed) as outcome:
                     bridge.apply(self.repo, self.output, operational=self.operational,
@@ -787,14 +787,14 @@ class Exchange(unittest.TestCase):
         expected = self.changes()
         self.make()
         recovery = self.repo / ".git/llm-bridge-recovery"
-        rename = Path.rename
+        rename = os.rename
 
         def lock_recovery(path, *args, **kwargs):
-            if path == recovery:
+            if Path(path).name == recovery.name:
                 raise PermissionError("test: active backup is held")
             return rename(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", lock_recovery), patch.object(
+        with patch.object(os, "rename", lock_recovery), patch.object(
             sys, "argv", ["bridge.py", "apply", str(self.repo), str(self.output)]
         ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
             code = bridge.main()
@@ -1214,14 +1214,14 @@ class Exchange(unittest.TestCase):
         interface.copy.invoke()
         self.assertIn("PermissionError errno=13", window.clipboard_get())
 
-        rename = Path.rename
+        rename = os.rename
 
         def held_recovery(path, *args, **kwargs):
-            if path.name == "llm-bridge-recovery":
+            if Path(path).name == "llm-bridge-recovery":
                 raise PermissionError("test: temporarily held recovery")
             return rename(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", held_recovery):
+        with patch.object(os, "rename", held_recovery):
             with patch.object(app.filedialog, "askopenfilename", return_value=str(self.output)):
                 interface.receive()
             report = finish()

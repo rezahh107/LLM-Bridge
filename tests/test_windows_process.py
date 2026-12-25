@@ -36,7 +36,7 @@ class RecoveryTable(unittest.TestCase):
     """The accepted decision table, with scripted native answers on any host."""
 
     def classify(self, evidence, *, error=0, job=("s", w._KILL_ON_JOB_CLOSE, 0),
-                 root_running=False):
+                 root_running=False, table=None, jobs=(), boot=0):
         closed = []
 
         class Api:
@@ -45,10 +45,20 @@ class RecoveryTable(unittest.TestCase):
         opened = (None, error) if error else (object(), 0)
         with patch.object(w, "_open_recorded_job", return_value=opened), \
                 patch.object(w, "_root_running", return_value=root_running), \
+                patch.object(w, "_VANISHED_JOB_SECONDS", 0), \
+                patch.object(w, "_process_table", side_effect=lambda: self.table(table)), \
+                patch.object(w, "_boot_time", return_value=boot), \
+                patch.object(w, "_in_job", side_effect=lambda pid, created: pid in jobs), \
                 patch.object(w, "_inspect_job", return_value=job), patch.object(w, "_api", return_value=Api):
             status, completion = classify_job(evidence), recorded_completion(evidence)
         self.assertEqual(len(closed), 0 if error else 2)
         return status, completion
+
+    @staticmethod
+    def table(table):
+        if isinstance(table, Exception):
+            raise table
+        return {4: (0, 0)} | (table or {})
 
     def test_absent_job(self):
         for last, status in (
@@ -61,6 +71,36 @@ class RecoveryTable(unittest.TestCase):
     def test_absent_job_with_its_recorded_root_still_running_is_active(self):
         self.assertEqual(self.classify(records("ROOT_RESUMED"), error=2, root_running=True),
                          (J.JOB_ACTIVE, "ACTIVE"))
+
+    def test_an_ended_root_does_not_prove_that_its_descendants_ended(self):
+        evidence = records("ROOT_RESUMED")
+        orphan = {70: (4242, 5)}
+        unproven, ended = (J.JOB_DRAIN_UNPROVEN, "UNKNOWN"), (J.JOB_DRAINED_AFTER_LAUNCH, "ENDED")
+        self.assertEqual(self.classify(evidence, error=2, table=orphan, jobs={70}), unproven)
+        self.assertEqual(self.classify(evidence, error=2, table=orphan), ended)
+        self.assertEqual(self.classify(evidence, error=2, table=OSError("denied")), unproven)
+
+    def test_only_two_agreeing_clocks_prove_a_restart(self):
+        evidence, orphan = records("ROOT_RESUMED"), {70: (4242, 9)}
+        for kernel, boot, status in ((5, 5, J.JOB_DRAINED_AFTER_LAUNCH), (5, 0, J.JOB_DRAIN_UNPROVEN),
+                                     (0, 5, J.JOB_DRAIN_UNPROVEN)):
+            self.assertEqual(self.classify(evidence, error=2, table=orphan | {4: (0, kernel)}, jobs={70},
+                                           boot=boot)[0], status, (kernel, boot))
+
+    def test_ancestry_excludes_only_what_cannot_be_a_member(self):
+        table = {4: (0, 0), 10: (4, 1),     # Older than the root.
+                 20: (10, 60), 21: (20, 61),  # A living outside parent, and its child.
+                 30: (999, 70), 31: (30, 71),  # An orphan, and its child.
+                 40: (41, 50), 41: (4, 80)}  # The parent's PID was reused later.
+        self.assertEqual(w.possible_members(table, 50), {30, 31, 40})
+
+    def test_a_vanished_job_is_observed_until_its_kill_has_ended(self):
+        answers = [{4: (0, 0), 70: (4242, 5)}] * 3 + [{4: (0, 0)}]
+        with patch.object(w, "_open_recorded_job", return_value=(None, 2)), \
+                patch.object(w, "_root_running", side_effect=[True, False, False, False, False]), \
+                patch.object(w, "_process_table", side_effect=answers), \
+                patch.object(w, "_boot_time", return_value=0), patch.object(w, "_in_job", return_value=True):
+            self.assertEqual(classify_job(records("ROOT_RESUMED")), J.JOB_DRAINED_AFTER_LAUNCH)
 
     def test_existing_job(self):
         evidence = records("ROOT_RESUMED")
@@ -360,10 +400,36 @@ class NativeJob(unittest.TestCase):
             with self.subTest(stop):
                 evidence = self.crash_bridge(stop)
                 deadline = time.monotonic() + 20
-                while (status := classify_job(evidence)) in {J.JOB_ACTIVE, J.JOB_DRAINED}:
+                while (status := classify_job(evidence)) in {
+                        J.JOB_ACTIVE, J.JOB_DRAINED, J.JOB_DRAIN_UNPROVEN}:
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
                 self.assertEqual(status, final)
+
+    def test_a_living_descendant_is_never_reported_as_ended(self):
+        """A real orphan in a real Job whose recorded name is gone."""
+        ready = self.root / "ready"
+        seen = []
+
+        def inspect(name, fields):
+            if name != "LAUNCH_GATE_CLOSED":
+                return
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            with patch.object(w, "_open_recorded_job", return_value=(None, 2)):
+                evidence = dict(self.events)
+                root = evidence["ROOT_CREATED_SUSPENDED"]
+                while w._root_running(int(root["pid"]), str(root["creation_time"])):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                seen.append(recorded_completion(evidence))
+        child = f"import time; open({str(ready)!r}, 'w').close(); time.sleep(8)"
+        self.run_code("import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+                      f"{child!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+                      "stderr=subprocess.DEVNULL)", observer=inspect)
+        self.assertEqual(seen, ["UNKNOWN"])
 
     def test_recovery_sees_a_live_job_as_active_and_a_changed_one_as_unknown(self):
         seen = []

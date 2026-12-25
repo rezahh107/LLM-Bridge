@@ -6,9 +6,10 @@ Only this file asserts a gate. Each result names the commit and the run that pro
 
 - Repository: `rezahh107/LLM-Bridge`, [PR #11](https://github.com/rezahh107/LLM-Bridge/pull/11)
 - Base: `3fd555637174b29c74d5f3a7a3f1755427907254`
-- **Qualified implementation commit:** `e3a4d21324d3456972f4a326ceeb9e1754a70270`
-- **Run:** [51599148983](https://github.com/rezahh107/LLM-Bridge/actions/runs/51599148983), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `66452a42e76fa10663a1cfb5b2e14e6be280d914`).
-- **Later commits:** they change only documentation, the version and its mirrors. The version changes the name and the bytes of the package, so the release commit needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
+- **Qualified implementation commit:** `b5c2a8485a01b4a0243894901d15ab47e4427a5c`
+- **Run:** [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (tree `dbfa392740f0fc3de2dca30e0da924a1deec8dbe`).
+- **Later changes: PENDING.** The changes after `b5c2a84` affect code, tests and the package: repository lock, recovery, path containment, handoff receipt, usable Candidate states and the Windows Job and drive checks. **No CI run has tested them.** They were tested on Linux only. Sections 2 to 4 do not apply to them, and the Windows results in particular must be repeated.
+- **Release commit:** it needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
 
 | Environment | Ubuntu | Windows |
 | --- | --- | --- |
@@ -55,10 +56,9 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 ## 5. Limits of this evidence
 
 - The Desktop check uses a new disposable profile without a GitHub account and without network name resolution. It covers version 4.0.1 only. The Owner's own installation, sign-in and publishing are **NOT RUN**. `qualify_github_desktop.py owner` is available for them.
-- XFS and Btrfs are accepted but **NOT RUN**. ReFS and network drives are refused.
+- XFS and Btrfs are accepted but **NOT RUN**. ReFS and network drives are refused, including mapped ones. The refusal of a mapped drive is tested with a scripted drive type only; a real one is **NOT RUN**.
 - Power loss is **NOT RUN**. The tests end processes, not the machine.
 - Hosted runners are Windows Server and x64. Windows on ARM and client editions are **NOT RUN**.
-- `ISS-pr10-005` is **OPEN**: its text was not found, so its acceptance cannot be confirmed. See the [implementation status](../implementation/implementation-status.md).
 - Sync keeps its earlier trust boundary and Git route. It is regression-tested only.
 
 ## 6. Adverse results on the way

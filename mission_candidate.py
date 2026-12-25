@@ -7,7 +7,8 @@ candidate_registry only and shares no state with Patch Candidates.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import re
@@ -53,6 +54,11 @@ class MissionReport:
     reconstructed: bool = False
     operation_id: str = ""
 
+    @property
+    def consumable(self) -> bool:
+        """Only a finished and verified Candidate may be offered for a commit."""
+        return self.state in {S.READY_FOR_OWNER_REVIEW, S.OWNER_OWNED} and not self.review_required
+
     def summary(self) -> str:
         text = {
             S.READY_FOR_OWNER_REVIEW: "Mission Candidate ready for your review. Your main checkout is unchanged.",
@@ -85,6 +91,7 @@ class _Mission:
         self.path = self.root / "mission" / "worktrees" / candidate_id
         self.registry: CandidateRegistry | None = None
         self.journal: JournalStore | None = None
+        self.lock: bridge.MutationLock | None = None  # Held for every repository change.
 
     def create(self, request: dict[str, object], mission: bytes) -> None:
         with self.storage.directory("mission", "missions") as directory:
@@ -227,6 +234,9 @@ class _Mission:
                 "candidate_path": str(self.path), "candidate_path_identity": candidate_identity,
                 "parent_directory_identity": parent_identity,
                 "expected_worktree_identity": candidate_identity,
+                # ``owner`` and the registrations below are compared before each step.
+                # The digest of all references is evidence for a review only: the
+                # Owner may fetch, tag or branch elsewhere without any conflict.
                 "git_metadata_snapshot": {
                     "references_sha256": bridge.digest(repr(sorted(references.items())).encode("utf-8")),
                     "owner": self.owner_fingerprint(facts),
@@ -263,7 +273,7 @@ class _Mission:
             run_recorded(
                 self.journal, self.runtime, "WORKTREE_REGISTRATION",
                 ("worktree", "add", "--quiet", "-b", data["candidate_branch"], str(self.path), commit),
-                cwd=repo, profile="worktree-registration",
+                cwd=repo, profile="worktree-registration", lock=self.lock,
                 runner=lambda args, **options: lease.execute(self.runtime, args, **options))
             self.checkpoint("worktree-added")
             evidence = self.verify_registration(repo, common, commit, before)
@@ -292,7 +302,8 @@ class _Mission:
                 raise Rejected("The Candidate worktree is not on its own branch and commit.")
             if self.restore_line_endings(manifest, state[2]):
                 run_recorded(self.journal, self.runtime, "INDEX_REFRESH",
-                             ("read-tree", snapshot.data["source_tree_oid"]), cwd=self.path, profile="worktree-registration",
+                             ("read-tree", snapshot.data["source_tree_oid"]), cwd=self.path,
+                             profile="worktree-registration", lock=self.lock,
                              runner=lambda args, **options: lease.execute(self.runtime, args, **options))
             state = bridge.git_state(self.path, clean=True, runtime=self.runtime)
             result = bridge.apply_changes(
@@ -330,7 +341,7 @@ class _Mission:
                 raise Rejected("The complete tracked file inventory differs from the mission base.")
             full, current, mode = bridge.read_current(self.path, name)
             bridge.save_file(
-                full, converted, mode, replace=True,
+                full, converted, mode, root=self.path, replace=True,
                 before_publish=lambda: bridge.confirm_target(self.path, name, current, mode),
                 on_publish=lambda published: None)
             restored += 1
@@ -408,10 +419,17 @@ def _reconcile(mission: _Mission) -> bool:
 
 def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorage | None = None,
             notify=None, operational=None, candidate_id: str | None = None,
-            checkpoint=lambda stage: None) -> bridge.ApplyResult:
+            lock: bridge.MutationLock | None = None, checkpoint=lambda stage: None) -> bridge.ApplyResult:
     """Apply a mission for main or master in its own linked worktree."""
     storage = storage or CandidateStorage.default()
     repo = bridge.directory(repo)
+    with bridge.mutation_lock(repo, lock) as lock:
+        return _prepare(repo, mission_path, runtime, storage, notify, operational,
+                        candidate_id, lock, checkpoint)
+
+
+def _prepare(repo, mission_path, runtime, storage, notify, operational, candidate_id, lock,
+             checkpoint) -> bridge.ApplyResult:
     manifest, payload = bridge.package(mission_path, "manifest.json")
     facts = qualify_source(repo, runtime, reject_ignored=False)
     storage.require_separate(repo, facts.git_common_dir,
@@ -425,6 +443,7 @@ def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorag
         raise Rejected("Invalid Mission Candidate identifier.")
     raw = Path(mission_path).read_bytes()
     mission = _Mission(storage, runtime, candidate_id, checkpoint)
+    mission.lock = lock
     try:
         mission.create({"mission_sha256": sha256_bytes(raw), "source_branch": facts.identity["branch"],
                         "source_repository": str(repo), "commit_message": manifest["commit"]}, raw)
@@ -458,51 +477,69 @@ def recover(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage
     mission = _Mission(storage, runtime, candidate_id, checkpoint)
     try:
         mission.open()
-        state = mission.registry.current().state
-        if state in {S.REQUESTED, S.CREATING}:
-            if state is S.REQUESTED:
-                mission.registry.transition(S.CREATING, event="PREPARATION_RECOVERED")
-            mission.registry.transition(S.CREATION_FAILED, event="PREPARATION_INTERRUPTED", data={
-                "git_mutation_possible": False, "reason": "Preparation ended before any Git change."})
-            return mission.report(reconstructed=True)
-        if state not in {S.REGISTERING, S.REGISTERED, S.APPLYING}:
+        snapshot = mission.registry.current()
+        if snapshot.state not in {S.REQUESTED, S.CREATING, S.REGISTERING, S.REGISTERED, S.APPLYING}:
             return mission.report()
-        if not _reconcile(mission):
-            return mission.report()  # Still active or not provable: observe only.
-        leases = mission.registry.leases()
-        last = leases[-1] if leases else None
-        if state is S.REGISTERING:
-            data = mission.registry.current().data
-            source = data["source_repository_identity"]
-            # Repository evidence counts even when Bridge itself started nothing.
-            effect, evidence = mission.inspect_effect(
-                Path(source["repository"]), Path(source["git_common_dir"]), data["source_commit_oid"],
-                data["worktree_registration_snapshot"]["registrations"])
-            if last is None and effect is not LeaseEffect.NO_EFFECT:
-                mission.require_review("REGISTRATION_UNPROVEN", str(evidence.get(
-                    "reason", "Another program created this Candidate's branch or registration.")))
-                return mission.report(reconstructed=True)
-            if last is None or (last.reconciliation or {}).get("effect") == LeaseEffect.NO_EFFECT.value:
-                if retry:
-                    return _retry(mission, notify)
-                return mission.report(reconstructed=True)
-            if (last.reconciliation or {}).get("effect") == LeaseEffect.COMPLETE.value:
-                evidence = mission.verify_registration(
-                    Path(source["repository"]), Path(source["git_common_dir"]),
-                    data["source_commit_oid"], data["worktree_registration_snapshot"]["registrations"])
-                mission.registry.transition(S.REGISTERED, event="REGISTRATION_RECONSTRUCTED", data=evidence)
-                if retry:
-                    return _retry(mission, notify)
-                return mission.report(reconstructed=True)
-            mission.require_review("REGISTRATION_UNPROVEN",
-                                   "The worktree registration has no proven complete result.")
-        elif state is S.APPLYING:
-            mission.require_review("APPLY_INTERRUPTED", "The mission application was interrupted.")
-        elif retry:
-            return _retry(mission, notify)
-        return mission.report(reconstructed=True)
+        with ExitStack() as held:
+            try:
+                mission.lock = held.enter_context(bridge.mutation_lock(
+                    bridge.directory(snapshot.data["source_repository"])))
+            except bridge.Busy:
+                raise  # The operation that owns this Candidate may still be running.
+            except (Rejected, OSError):
+                if snapshot.state not in {S.REQUESTED, S.CREATING}:
+                    return replace(mission.report(), review_required=(
+                        "The source repository could not be opened. Make it available, then recover again.",))
+            return _recover(mission, notify, retry)
     finally:
         mission.close()
+
+
+def _recover(mission: _Mission, notify, retry: bool) -> MissionReport:
+    """Continue one unfinished Candidate while its repository is locked."""
+    state = mission.registry.current().state  # Read again: the lock is held only now.
+    if state in {S.REQUESTED, S.CREATING}:
+        if state is S.REQUESTED:
+            mission.registry.transition(S.CREATING, event="PREPARATION_RECOVERED")
+        mission.registry.transition(S.CREATION_FAILED, event="PREPARATION_INTERRUPTED", data={
+            "git_mutation_possible": False, "reason": "Preparation ended before any Git change."})
+        return mission.report(reconstructed=True)
+    if state not in {S.REGISTERING, S.REGISTERED, S.APPLYING}:
+        return mission.report()
+    if not _reconcile(mission):
+        return mission.report()  # Still active or not provable: observe only.
+    leases = mission.registry.leases()
+    last = leases[-1] if leases else None
+    if state is S.REGISTERING:
+        data = mission.registry.current().data
+        source = data["source_repository_identity"]
+        # Repository evidence counts even when Bridge itself started nothing.
+        effect, evidence = mission.inspect_effect(
+            Path(source["repository"]), Path(source["git_common_dir"]), data["source_commit_oid"],
+            data["worktree_registration_snapshot"]["registrations"])
+        if last is None and effect is not LeaseEffect.NO_EFFECT:
+            mission.require_review("REGISTRATION_UNPROVEN", str(evidence.get(
+                "reason", "Another program created this Candidate's branch or registration.")))
+            return mission.report(reconstructed=True)
+        if last is None or (last.reconciliation or {}).get("effect") == LeaseEffect.NO_EFFECT.value:
+            if retry:
+                return _retry(mission, notify)
+            return mission.report(reconstructed=True)
+        if (last.reconciliation or {}).get("effect") == LeaseEffect.COMPLETE.value:
+            evidence = mission.verify_registration(
+                Path(source["repository"]), Path(source["git_common_dir"]),
+                data["source_commit_oid"], data["worktree_registration_snapshot"]["registrations"])
+            mission.registry.transition(S.REGISTERED, event="REGISTRATION_RECONSTRUCTED", data=evidence)
+            if retry:
+                return _retry(mission, notify)
+            return mission.report(reconstructed=True)
+        mission.require_review("REGISTRATION_UNPROVEN",
+                               "The worktree registration has no proven complete result.")
+    elif state is S.APPLYING:
+        mission.require_review("APPLY_INTERRUPTED", "The mission application was interrupted.")
+    elif retry:
+        return _retry(mission, notify)
+    return mission.report(reconstructed=True)
 
 
 def open_candidate(candidate_id: str, *, runtime: GitRuntime, opener,

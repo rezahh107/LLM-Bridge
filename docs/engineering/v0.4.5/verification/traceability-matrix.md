@@ -18,7 +18,17 @@ Each row links a requirement to its code and to the tests that execute it. Wheth
 | --- | --- | --- |
 | NS-01 to NS-08: Snapshot, Mission and Apply | `read-only`, `temporary-init`, `object-write` | T: bridge; Q: operation |
 | NS-09: release package tree and blob reads | `release-read` | T: release (`test_release_package_uses_only_the_scoped_runtime_profile`); Q: delivery as the independent oracle |
-| Sync | Unchanged approved route | T: sync; Q: operation `--gui` |
+| Sync | Approved route with the repository lock and Git 2.40.0 | T: sync, coordination (`LinuxSyncTracking`, `SyncGitVersion`); Q: operation `--gui` |
+
+## Coordination and recovery
+
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| One changing operation per repository, shared by linked worktrees; a second one is busy | `bridge.mutation_lock` | T: coordination (`RepositoryLock`) |
+| No new operation while a process of the previous one can still write | `bridge.MutationLock.settle`, `linux_runtime.py`, `windows_runtime.classify_job` | T: coordination (`ProcessDeath`, `LinuxSyncTracking`), windows_process (`RecoveryTable`, `test_a_living_descendant_is_never_reported_as_ended`) |
+| Source pins are created, settled and removed under the lock; only proven orphans are removed | `source_snapshot.py` | T: source_snapshot, coordination (`PinRecovery`) |
+| Each part is recovered on its own; an incomplete run is reported | `bridge.recover_candidates` | T: coordination (`RecoveryIsolation`) |
+| One window; it does not close during an operation | `app.acquire_instance`, `app.App.close` | T: coordination (`InterfaceProcess`), bridge (Tk tests) |
 
 ## Source (B)
 
@@ -45,7 +55,9 @@ Each row links a requirement to its code and to the tests that execute it. Wheth
 | Standalone repository from the verified bundle; exact baseline and local commit | `patch_candidate.py` | T: patch_candidate (`Lifecycle`); Q: candidate_lifecycles, desktop_git |
 | Canonical states and transitions only | `patch_candidate.TRANSITIONS` | T: patch_candidate (`test_registry_is_exactly_the_canonical_one`) |
 | Marker integrity; a marker implies no state | `patch_candidate.py` | T: patch_candidate |
-| No-replace activation, second verification, receipt | `patch_candidate.py`, `filesystem.py` | T: patch_candidate, filesystem; Q: candidate_lifecycles |
+| No-replace activation, receipt with its contract content, then a second verification | `patch_candidate.py`, `filesystem.py` | T: patch_candidate (`Handoff`), filesystem; Q: candidate_lifecycles |
+| Only a handed-off Candidate is a source or offers a commit | `patch_candidate.CONSUMABLE`, `require_consumable` | T: patch_candidate (`Consumption`) |
+| A background fetch is not Owner activity | `patch_candidate.py` | T: patch_candidate (`OwnerActivity`) |
 | Remote only from a usable origin; no guess and no credentials | `patch_candidate.py`, `bridge.py` | T: patch_candidate (`Remotes`) |
 | Real GitHub Desktop: command line, recognition in its window, commit; a failed launch keeps the handoff | `patch_candidate.find_desktop`, `launch_desktop` | T: patch_candidate; Q: github_desktop |
 
@@ -54,9 +66,10 @@ Each row links a requirement to its code and to the tests that execute it. Wheth
 | Requirement | Source | Checks |
 | --- | --- | --- |
 | Every Git metadata entry is classified by phase; unknown is drift | `git_metadata.py` | T: git_metadata |
-| Expected Tree independent of the Candidate's index and objects | `verification.py` | T: verification, compared with plain Git |
+| Expected Tree independent of the Candidate's index and objects; the declared changes are exact | `verification.py` | T: verification, compared with plain Git |
 | Handle-relative access, no-replace publication, durable storage only | `filesystem.py` | T: filesystem; Q: windows_ntfs |
-| Every removal stays inside the checked directory | `bridge.remove_entry` | T: findings (`ParentSwap`) |
+| Every publication, removal and cleanup stays inside the checked directory | `bridge.pinned`, `save_file`, `remove_entry`, `new_archive`, `retire_recovery` | T: findings (`ParentSwap`), containment |
+| Candidate state only on a local disk | `filesystem._win_require_local_drive` | T: filesystem (scripted drive types; the real drive in the Windows job) |
 | Linux process tree drained before completion | `linux_runtime.py` | T: linux_process |
 | Windows Job Object: security, limits, handle policy, membership, drain and recovery | `windows_runtime.py` | T: windows_process; Q: windows_ntfs |
 

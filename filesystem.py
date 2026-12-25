@@ -467,6 +467,8 @@ def _win_api():
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     kernel.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     kernel.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel.GetDriveTypeW.restype = wintypes.UINT
     kernel.GetVolumeInformationW.argtypes = [
         wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
@@ -662,6 +664,19 @@ def _win_filesystem_name(handle: int) -> str:
     return fs_name.value.upper()
 
 
+_WIN_DRIVE_TYPES = {0: "of an unknown type", 1: "without a volume", 4: "a network drive",
+                    5: "an optical drive", 6: "a RAM disk"}
+
+
+def _win_require_local_drive(root: str) -> None:
+    """Refuse mapped network drives, which can also report NTFS, and volatile or unclear ones."""
+    kind = _win_api()["kernel"].GetDriveTypeW(root)
+    if kind not in {2, 3}:  # DRIVE_REMOVABLE and DRIVE_FIXED: a local disk.
+        raise FilesystemCapabilityError(
+            f"Windows Candidate state requires a local NTFS disk; {root} is "
+            f"{_WIN_DRIVE_TYPES.get(kind, 'of an unknown type')}.")
+
+
 def _win_root_handle(path: str) -> tuple[int, str]:
     api = _win_api()
     kernel = api["kernel"]
@@ -671,6 +686,7 @@ def _win_root_handle(path: str) -> tuple[int, str]:
     if not drive or not tail.startswith("\\") or drive.startswith("\\\\"):
         raise FilesystemCapabilityError("Only local drive-letter NTFS paths are supported on Windows.")
     root = drive + "\\"
+    _win_require_local_drive(root)  # Before anything is opened over a network.
     handle = kernel.CreateFileW(
         root, 0x0001 | 0x0020 | 0x0080 | 0x00100000, 0x7, None, 3,
         0x02000000 | 0x00200000 | 0x80000000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT | WRITE_THROUGH

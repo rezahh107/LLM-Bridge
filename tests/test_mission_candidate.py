@@ -231,6 +231,15 @@ class Recovery(MissionCase):
         self.assertEqual(self.recover(retry=True).state, S.READY_FOR_OWNER_REVIEW)
         self.assert_output()
 
+    def test_other_references_are_recorded_evidence_and_never_a_conflict(self):
+        """The Owner may fetch and tag between an interruption and its recovery."""
+        self.crash("registering")
+        git(self.repo, "tag", "owner-tag")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", self.head)
+        self.assertEqual(self.recover(retry=True).state, S.READY_FOR_OWNER_REVIEW)
+        records = b"".join(tree(self.root / "state/mission/registry" / self.ID).values())
+        self.assertRegex(records, rb'"references_sha256":"[0-9a-f]{64}"')
+
     def test_durable_success_with_matching_postconditions_reconstructs_registered(self):
         self.crash("worktree-added")
         report = self.recover()

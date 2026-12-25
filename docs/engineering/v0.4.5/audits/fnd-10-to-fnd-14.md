@@ -46,15 +46,15 @@ All five are recorded as **MITIGATED** and not as RESOLVED, because each one kee
 
 - **Property:** no change leaves the selected directory.
 - **Adverse evidence in this version:** a probe reproduced the defect in the shared v0.4.5 transaction. A parent that was swapped for a link after the last check let a *deletion* remove a file with the same name outside the repository. Replacements and additions were already contained, because their staged file stays in the original directory.
-- **Implementation:** `bridge.remove_entry` holds every parent directory during a removal, in Direct Apply, its rollback and both Candidates. `filesystem.SafeDirectory` does the same for all durable state.
-- **Evidence:** `test_findings.ParentSwap` fails without the fix and passes with it. `test_filesystem` has the symlink and NTFS junction swaps of the storage layer.
+- **Implementation:** `bridge.remove_entry` holds every parent directory during a removal, in Direct Apply, its rollback and both Candidates. `bridge.save_file`, `new_archive` and `retire_recovery` hold their directory in the same way, so staging files, incomplete packages and retired backups are also created and removed only there. `filesystem.SafeDirectory` does the same for all durable state.
+- **Evidence:** `test_findings.ParentSwap` fails without the fix and passes with it. `test_containment` swaps the parent during a publication, a failed export and the cleanup of a backup. `test_filesystem` has the symlink and NTFS junction swaps of the storage layer.
 - **Limit:** the last path component, as in FND-11, and the pre-first-pin interval in the [Linux boundary record](linux-filesystem-race-boundaries.md).
 - **Further action:** none.
 
 ### FND-13: success after a later change — MITIGATED
 
 - **Property:** success is reported only for a verified final state.
-- **Implementation:** `verification.py` computes the Expected Tree from the baseline and the mission in a separate object store. Working-tree bytes, modes, the index and the Git metadata are checked before activation, and again after it. A Patch Candidate reports a completed handoff only with a durable receipt after that second check. Otherwise it keeps the Owner's ownership and asks for review.
+- **Implementation:** `verification.py` computes the Expected Tree from the baseline and the mission in a separate object store. Working-tree bytes, modes, the index and the Git metadata are checked before activation, and again after it. The receipt records only the first check; the second one has its own journal record. A Patch Candidate reports a completed handoff only with both. Otherwise it keeps the Owner's ownership and asks for review.
 - **Evidence:** `test_verification`, `test_patch_candidate` (`test_working_tree_byte_change_stops_activation`, `test_post_activation_failure_keeps_ownership_and_requests_review`, `test_receipt_failure_keeps_ownership_and_never_fabricates_one`) and `tests/qualify_candidate_lifecycles.py`, which ends the process at six points of each lifecycle.
 - **Limit:** a report describes the moment of its last check. A change after that moment cannot be excluded.
 - **Further action:** none.

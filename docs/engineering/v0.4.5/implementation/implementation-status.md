@@ -36,10 +36,15 @@ The letters are those of the approved Engineering Mission. The Phase 2 assignmen
 
 - **Two state machines.** The Mission Candidate uses `CandidateRegistry`. The Patch Candidate has its own states and transitions. They share only the neutral, append-only `JournalStore`.
 - **Protection at the mutation boundary.** `bridge.require_mutable_checkout` runs inside the one tracked-file transaction. A switch to `main` during Direct Apply is stopped there too.
-- **Handoff is not acceptance.** A marker alone changes no state. `OWNER_OWNED` needs the activated directory, and the receipt needs a second complete check after that.
+- **Handoff is not acceptance.** A marker alone changes no state. `OWNER_OWNED` needs the activated directory. The [Final Engineering Mission Errata](../contracts/final-engineering-mission-errata.md) then fix the order: the Handoff Receipt first, the Post-Activation Verification second. The receipt holds the digests of the Expected Tree, the Working Tree and the metadata, and the outcome of the verification **before** activation. The later check has its own journal record, so a receipt never stands for a check that failed. The older order in the transition table of Contract Errata §4.1 is superseded by the later accepted text.
+- **An allowlist decides what may be used.** Only `OWNER_OWNED` and `OWNER_ACTIVE` make a Patch Candidate a source or offer a commit. `patch_candidate.require_consumable` decides from the managed path, the journal and the recorded directory identity, not from a branch name. Opening a folder for review stays possible in every state.
+- **One changing operation per repository.** `bridge.mutation_lock` uses an operating system lock in the Git common directory, so linked worktrees share it. The lock file also records the running Git process. After a crash, the next operation starts only when the whole process tree of that record has proven to have ended. A review or an idle window holds no lock.
+- **`references_sha256` is evidence, not a guard.** Errata §2.2 asks for a recorded initial metadata snapshot and names no comparison of all references. The Owner may fetch and tag at any time, so a difference is not a conflict. The Candidate's own branch and worktree registration are compared.
+- **A fetch is not Owner activity.** GitHub Desktop fetches by itself. Remote branches and tags therefore do not turn `OWNER_OWNED` into `OWNER_ACTIVE`; a new or moved branch, a stash or a published Candidate branch does.
+- **The changed set is exact.** `verification.compute_expected_tree` rejects a changed path that is not declared and a declared path that does not change.
 - **No automatic destruction.** Bridge deletes no branch, worktree, Candidate directory, pin or bundle after the first possible Git change.
-- **Sync is unchanged.** It keeps its approved trust boundary and its direct Git route.
-- **Protocol 3 is unchanged.** Only the generator and Apply now accept `main` and `master`, and an unusable `origin` is recorded as an empty string.
+- **Sync keeps its approved trust boundary** and its direct Git route. It now also holds the repository lock, records its Git processes there and requires Git 2.40.0.
+- **Protocol 3 is unchanged.** Only the generator and Apply now accept `main` and `master`, and an unusable `origin` is recorded as an empty string. v0.4.4 rejects such a package, and it does not apply a mission for `main` or `master`. This was checked by running both versions against each other.
 
 ## 4. Phase 1 issues
 
@@ -48,7 +53,7 @@ The letters are those of the approved Engineering Mission. The Phase 2 assignmen
 | ISS-pr10-008, ISS-pr10-019 | IMPLEMENTED | Durable Git-mutation leases and refusal of volatile storage: `candidate_registry.py`, `filesystem.py` |
 | ISS-pr10-009 | IMPLEMENTED | Process supervision and proven process-tree drain: `linux_runtime.py`, `windows_runtime.py` |
 | ISS-pr10-012 | IMPLEMENTED | Rejection of `core.fsmonitor`, exact read-only configuration queries and bounded NTFS stream enumeration: `git_runtime.py`, `filesystem.py` |
-| ISS-pr10-005 | OPEN — DEFINITION MISSING | No text of this issue exists in the repository or in PR #10. The outdated `NOT RUN` and `NOT MIGRATED` entries of the three status documents are corrected, but this record cannot confirm that this is what the issue asks for. |
+| ISS-pr10-005 | RESOLVED | An internal audit ID of PR #10. The Owner supplied its definition on PR #11: this file, the qualification matrix and the traceability matrix must match the actual code and evidence. They were compared at `b5c2a84` and updated with the changes after it. |
 | NS-09 | RESOLVED | `scripts/release_package.py` reads Git only through the `release-read` profile. `tests/test_release.py` proves it. |
 
 ## 5. Known limits
@@ -56,4 +61,7 @@ The letters are those of the approved Engineering Mission. The Phase 2 assignmen
 - The five audit findings are [dispositioned individually](../audits/fnd-10-to-fnd-14.md) as MITIGATED, with their limits.
 - The GitHub Desktop check uses the published version 4.0.1 in a disposable profile on a hosted Windows runner. The Owner's own installation, other Desktop versions, a GitHub sign-in and publishing are not covered.
 - A Patch Candidate stops at ignored Owner files, except known caches.
+- After an interruption on Windows, the name of a Job Object can be gone before its processes have ended. Bridge then looks for processes that could still belong to it. If one cannot be excluded, the repository stays busy until that process ends or Windows restarts. An unrelated process can cause this too.
+- The repository lock coordinates Bridge operations only. Git, GitHub Desktop, editors and v0.4.4 do not know it.
+- CI does not publish the verified ZIP as an artifact. The Release workflow builds it again from the same commit and compares the download.
 - Candidate state needs NTFS, ext4, XFS or Btrfs. Only NTFS and ext4 are exercised.

@@ -23,7 +23,7 @@ from filesystem import FileIdentity, FilesystemError, SafeDirectory
 from git_metadata import GitEffectUnproven, last_operation_completion, run_recorded
 from git_runtime import PIN_PREFIX, GitRuntime, GitRuntimeError, resolve_git_directory
 from journal_store import (
-    CandidateStorage, JournalError, JournalStore, identity_matches, stable_identity,
+    CandidateStorage, JournalBusy, JournalError, JournalStore, identity_matches, stable_identity,
 )
 
 JOURNAL_TYPE = "SOURCE_SNAPSHOT"
@@ -37,6 +37,14 @@ class SnapshotStatus(str, Enum):
     BUNDLE_READY = "BUNDLE_READY"
     NOT_PERSISTED = "NOT_PERSISTED"
     REVIEW_REQUIRED = "REVIEW_REQUIRED"
+
+
+class PinStatus(str, Enum):
+    """What the journal proves about the temporary pin reference."""
+
+    SETTLED = "SETTLED"      # Never created, or proven to be gone.
+    UNSETTLED = "UNSETTLED"  # It may still exist.
+    CONFLICT = "CONFLICT"    # The name was used for another commit; Bridge leaves it.
 
 
 class SnapshotReviewRequired(Rejected):
@@ -119,14 +127,6 @@ def remote_policy(repo: Path, runtime: GitRuntime) -> RemotePolicy:
     return RemotePolicy(fetch[0], push[0] if push and push[0] != fetch[0] else "")
 
 
-def _common_directory(git_dir: Path) -> Path:
-    marker = git_dir / "commondir"
-    if not marker.exists():
-        return git_dir
-    value = Path(marker.read_text(encoding="utf-8").strip())
-    return (value if value.is_absolute() else git_dir / value).resolve()
-
-
 def _require_complete_object_store(repo: Path, common: Path, runtime: GitRuntime) -> None:
     for relative, reason in (
         ("shallow", "a shallow history"), ("objects/info/alternates", "an alternate object store"),
@@ -153,7 +153,7 @@ def qualify_source(repo, runtime: GitRuntime, *, reject_ignored: bool = True) ->
     meta, index, paths = bridge.git_state(repo, clean=True, runtime=runtime)
     bridge.verify_index_bytes(repo, index, runtime=runtime)
     git_dir = resolve_git_directory(repo)
-    common = _common_directory(git_dir)
+    common = bridge.common_directory(git_dir)
     _require_complete_object_store(repo, common, runtime)
 
     def read(*args: str) -> str:
@@ -229,7 +229,7 @@ def import_command(bundle: Path, pin: str) -> tuple[str, ...]:
 
 
 def _release_pin(journal: JournalStore, repo: Path, snapshot_id: str, commit: str,
-                 runtime: GitRuntime) -> bool:
+                 runtime: GitRuntime, lock: bridge.MutationLock) -> bool:
     """Delete only the exact recorded pin. A changed or missing pin is reported."""
     current = pin_target(repo, snapshot_id, runtime)
     if current != commit:
@@ -238,7 +238,7 @@ def _release_pin(journal: JournalStore, repo: Path, snapshot_id: str, commit: st
     run_recorded(
         journal, runtime, "SOURCE_PIN_DELETE",
         ("update-ref", "--no-deref", "-d", PIN_PREFIX + snapshot_id, commit),
-        cwd=repo, profile="source-pin")
+        cwd=repo, profile="source-pin", lock=lock)
     if pin_target(repo, snapshot_id, runtime) is not None:
         journal.append("PIN_CONFLICT", {"expected": None, "actual": "present"})
         return False
@@ -248,8 +248,18 @@ def _release_pin(journal: JournalStore, repo: Path, snapshot_id: str, commit: st
 
 def create_snapshot(repo, storage: CandidateStorage, runtime: GitRuntime, *,
                     snapshot_id: str | None = None, facts: SourceFacts | None = None,
+                    lock: bridge.MutationLock | None = None,
                     checkpoint=lambda stage: None) -> SourceSnapshot:
-    """Create one durable, independently verified Source bundle."""
+    """Create one durable, independently verified Source bundle.
+
+    The repository lock covers the complete life of the pin reference.
+    """
+    repo = facts.repository if facts else bridge.directory(repo)
+    with bridge.mutation_lock(repo, lock) as lock:
+        return _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoint)
+
+
+def _create_snapshot(repo, storage, runtime, snapshot_id, facts, lock, checkpoint) -> SourceSnapshot:
     first = facts or qualify_source(repo, runtime)
     repo = first.repository
     storage.require_separate(repo, first.git_common_dir)
@@ -268,7 +278,7 @@ def create_snapshot(repo, storage: CandidateStorage, runtime: GitRuntime, *,
         checkpoint("qualified")
         run_recorded(journal, runtime, "SOURCE_PIN_CREATE",
                      ("update-ref", "--no-deref", pin, first.commit, zero),
-                     cwd=repo, profile="source-pin")
+                     cwd=repo, profile="source-pin", lock=lock)
         checkpoint("pinned")
         if pin_target(repo, snapshot_id, runtime) != first.commit:
             raise SnapshotReviewRequired("The Source pin does not name the captured commit.")
@@ -311,10 +321,10 @@ def create_snapshot(repo, storage: CandidateStorage, runtime: GitRuntime, *,
         except GitEffectUnproven:
             raise  # A Git process may still use the pin; leave it for recovery.
         except Exception:
-            _release_pin(journal, repo, snapshot_id, first.commit, runtime)
+            _release_pin(journal, repo, snapshot_id, first.commit, runtime, lock)
             raise
         checkpoint("persisted")
-        _release_pin(journal, repo, snapshot_id, first.commit, runtime)
+        _release_pin(journal, repo, snapshot_id, first.commit, runtime, lock)
         return snapshot
 
 
@@ -331,53 +341,89 @@ def revalidate_bundle(snapshot: SourceSnapshot) -> None:
         raise SnapshotReviewRequired("The Source bundle differs from its durable record.")
 
 
+def list_snapshots(storage: CandidateStorage) -> tuple[str, ...]:
+    if not storage.path("snapshots").is_dir():
+        return ()
+    with storage.directory("snapshots") as directory:
+        return tuple(directory.list_names())
+
+
+def _pin_status(records) -> PinStatus:
+    kinds = {record.kind for record in records}
+    if "PIN_CONFLICT" in kinds:
+        return PinStatus.CONFLICT
+    if kinds & {"PIN_DELETED", "PIN_ABSENT"} or "GIT_OPERATION_INTENT" not in kinds:
+        return PinStatus.SETTLED
+    return PinStatus.UNSETTLED
+
+
+def pin_status(storage: CandidateStorage, snapshot_id: str) -> tuple[PinStatus, str]:
+    """Return the recorded end of one pin and the repository that held it."""
+    with storage.directory("snapshots") as parent, JournalStore.open(
+            parent, JOURNAL_TYPE, snapshot_id, durability=storage.durability) as journal:
+        records = journal.records()
+        return _pin_status(records), str(records[0].data["repository"])
+
+
+def _settle_pin(journal: JournalStore, snapshot_id: str, runtime: GitRuntime) -> None:
+    """Remove one orphaned pin. Any doubt leaves the pin and its record unchanged.
+
+    The pin is an orphan only when nothing else holds the repository lock, no
+    recorded Git process remains, and it still names the exact recorded commit.
+    """
+    source = journal.records()[0].data
+    common = Path(source["git_common_dir"])
+    try:
+        with SafeDirectory.open(common) as directory:
+            if not identity_matches(source["git_common_dir_identity"], directory.identity):
+                return  # The source repository was replaced.
+        # The common directory remains even if the captured worktree was removed.
+        with bridge.common_lock(common) as lock, journal.exclusive():
+            if (_pin_status(journal.records()) is not PinStatus.UNSETTLED
+                    or last_operation_completion(journal) != "ENDED"):
+                return
+            if pin_target(common, snapshot_id, runtime) is None:
+                journal.append("PIN_ABSENT", {})
+            else:
+                _release_pin(journal, common, snapshot_id, source["commit"], runtime, lock)
+    except bridge.Busy:
+        raise
+    except (Rejected, GitRuntimeError, FilesystemError, OSError):
+        return
+
+
 def recover_snapshot(storage: CandidateStorage, snapshot_id: str, runtime: GitRuntime
                      ) -> tuple[SnapshotStatus, SourceSnapshot | None]:
     """Reconcile an interrupted snapshot from durable evidence only.
 
     A complete bundle is reused after revalidation. Partial files stay in place.
-    A leftover pin is removed only while the recorded repository still has it at
-    the recorded commit and no recorded Git process may still be running.
+    A running operation is reported as busy, never as damaged evidence.
     """
     with storage.directory("snapshots") as parent:
         try:
             journal = JournalStore.open(parent, JOURNAL_TYPE, snapshot_id,
                                         durability=storage.durability)
+        except JournalBusy as error:
+            raise bridge.Busy(bridge.BUSY) from error
         except (JournalError, FilesystemError):
             return SnapshotStatus.REVIEW_REQUIRED, None
-        with journal, journal.exclusive():
-            records = journal.records()
-            by_kind = {record.kind: record.data for record in records}
-            source = records[0].data
-            snapshot = None
-            if "BUNDLE_PERSISTED" in by_kind:
-                try:
-                    snapshot = SourceSnapshot.from_dict(by_kind["BUNDLE_PERSISTED"])
-                    revalidate_bundle(snapshot)
-                except SnapshotReviewRequired:
-                    return SnapshotStatus.REVIEW_REQUIRED, None
-            status = (SnapshotStatus.BUNDLE_READY if snapshot
-                      else SnapshotStatus.NOT_PERSISTED)
-            if "PIN_DELETED" in by_kind:
-                return status, snapshot
-            if "PIN_CONFLICT" in by_kind:
-                return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
-            if not any(r.kind == "GIT_OPERATION_INTENT" for r in records):
-                return status, snapshot
-            if last_operation_completion(journal) != "ENDED":
-                return SnapshotStatus.REVIEW_REQUIRED, snapshot
-            repo = Path(source["repository"])
+        with journal:
             try:
-                with SafeDirectory.open(source["git_common_dir"]) as common:
-                    same = identity_matches(source["git_common_dir_identity"], common.identity)
-                if not same:
-                    raise Rejected("The source repository was replaced.")
-                current = pin_target(repo, snapshot_id, runtime)
-                if current is None:
-                    journal.append("PIN_ABSENT", {})
-                elif not _release_pin(journal, repo, snapshot_id, source["commit"], runtime):
-                    return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
-            except (Rejected, GitRuntimeError, FilesystemError, OSError):
-                # The bundle never depends on the source; only the pin remains unresolved.
-                return (status if snapshot else SnapshotStatus.REVIEW_REQUIRED), snapshot
-            return status, snapshot
+                persisted = next((record.data for record in journal.records()
+                                  if record.kind == "BUNDLE_PERSISTED"), None)
+                snapshot = None
+                if persisted is not None:
+                    try:
+                        snapshot = SourceSnapshot.from_dict(persisted)
+                        revalidate_bundle(snapshot)
+                    except SnapshotReviewRequired:
+                        return SnapshotStatus.REVIEW_REQUIRED, None
+                if _pin_status(journal.records()) is PinStatus.UNSETTLED:
+                    _settle_pin(journal, snapshot_id, runtime)
+                if snapshot is not None:
+                    # The bundle never depends on the source; at most the pin is left.
+                    return SnapshotStatus.BUNDLE_READY, snapshot
+                settled = _pin_status(journal.records()) is PinStatus.SETTLED
+                return (SnapshotStatus.NOT_PERSISTED if settled else SnapshotStatus.REVIEW_REQUIRED), None
+            except JournalBusy as error:
+                raise bridge.Busy(bridge.BUSY) from error

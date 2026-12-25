@@ -664,6 +664,17 @@ class ProcessSupervisor(Protocol):
             observer: LifecycleObserver | None = None) -> SpawnResult: ...
 
 
+def require_git_version(output: bytes) -> str:
+    """Return the version of a supported Git from the output of ``git --version``."""
+    match = re.search(rb"git version (\d+)\.(\d+)\.(\d+)", output)
+    if not match:
+        raise GitRuntimeError("Git returned an unrecognized version.")
+    version = tuple(map(int, match.groups()))
+    if version < (2, 40, 0):
+        raise GitRuntimeError("Git 2.40.0+ is required by the Bridge Git Runtime contract.")
+    return ".".join(map(str, version))
+
+
 class DirectProcessSupervisor:
     """Existing root-process execution; it makes no claim about descendants."""
 
@@ -750,13 +761,7 @@ class GitRuntime:
             env, _ = self._build_environment(PROFILES["version-probe"], RepositoryEnvironment())
             probe = subprocess.run([self.executable, "--version"], env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-            match = re.search(rb"git version (\d+)\.(\d+)\.(\d+)", probe.stdout)
-            if probe.returncode or not match:
-                raise GitRuntimeError("Git returned an unrecognized version.")
-            version = tuple(map(int, match.groups()))
-            if version < (2, 40, 0):
-                raise GitRuntimeError("Git 2.40.0+ is required by the Bridge Git Runtime contract.")
-            self.git_version = ".".join(map(str, version))
+            self.git_version = require_git_version(b"" if probe.returncode else probe.stdout)
         except (OSError, subprocess.TimeoutExpired, GitRuntimeError):
             self._runtime_temp.cleanup()
             raise

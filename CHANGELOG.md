@@ -6,10 +6,14 @@ Changes are recorded by release version. Only confirmed project changes belong h
 
 - Apply missions on `main` and `master` without changing the checkout: Bridge prepares a **Mission Candidate**, a linked worktree on its own branch. The file transaction refuses a protected branch at the point of change. Other branches keep direct Apply.
 - Add **Prepare Patch Candidate**: an independent repository with the finished changes on the exact baseline commit, handed to GitHub Desktop for review and commit. A network `origin` is optional.
-- Add **Open Candidate folder** and **Recover Candidates**. Recovery continues only from complete records, otherwise it asks for review and keeps every file. Bridge never commits, pushes, merges or deletes a Candidate.
-- Missions can now be built for `main` and `master`. Capture also accepts a repository without a usable `origin`. The Protocol 3 format is unchanged.
-- Remove files only relative to their checked parent folder. Before this change, a parent folder swapped for a link at the last moment could redirect a deletion outside the repository.
-- Run every Git operation except Sync through a controlled runtime that requires Git 2.40.0 or newer. Candidate operations also prove that every process they started has ended, with a Job Object on Windows and a child subreaper on Linux.
+- Add **Open Candidate folder** and **Recover Candidates**. Recovery continues only from complete records, otherwise it asks for review and keeps every file. It handles each Candidate on its own, removes proven leftover references, closes a verified Direct Apply and reports an incomplete run. Bridge never commits, pushes, merges or deletes a Candidate.
+- Missions can now be built for `main` and `master`. Capture also accepts a repository without a usable `origin`. The Protocol 3 format is unchanged, but v0.4.4 rejects a package with an empty `origin` and does not apply a mission for `main` or `master`.
+- Allow only one changing operation per repository at a time, across linked worktrees, and report **busy** otherwise. A new operation also waits for Git processes that an interrupted one left behind. Open only one Bridge window.
+- Refuse a Patch Candidate that was not handed over as a source for Capture, Apply, Sync or another Candidate, and offer no commit message for it.
+- Record the Expected Tree, the Working Tree, the metadata and the verification result in the handoff receipt.
+- Write, remove and clean up files only relative to their checked parent folder. Before this change, a parent folder swapped for a link at the last moment could redirect a deletion outside the repository.
+- Refuse Candidate storage on mapped network drives, optical drives and RAM disks.
+- Run every Git operation except Sync through a controlled runtime. Bridge now requires Git 2.40.0 or newer, also for Sync. Candidate operations also prove that every process they started has ended, with a Job Object on Windows and a child subreaper on Linux.
 - Candidates need NTFS on Windows, or ext4, XFS or Btrfs on Linux.
 - CI now fails on unexpected skipped tests and operates the window of the real GitHub Desktop.
 

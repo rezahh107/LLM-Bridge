@@ -145,8 +145,8 @@ def compute_expected_tree(
 ) -> ExpectedTreeResult:
     """Compute the output tree in a fresh workspace and record it durably.
 
-    ``expected`` is the complete output; ``changed`` names added, modified and
-    deleted paths. Each attempt uses a new workspace; failed ones are preserved.
+    ``expected`` is the complete output; ``changed`` names exactly the added,
+    modified and deleted paths. A missing or an extra name fails. Each attempt uses a new workspace; failed ones are preserved.
     """
     verification_id = secrets.token_hex(8)
     manifest = worktree_manifest(expected)
@@ -184,6 +184,14 @@ def compute_expected_tree(
         run("READ_BASELINE", "read-tree", baseline_tree)
         checkpoint("read-tree")
         baseline = _tree_entries(runtime, candidate_root, baseline_tree, environment, context)
+        undeclared = sorted(
+            name for name in (baseline.keys() | expected.keys()) - changed
+            if name not in baseline or name not in expected
+            or baseline[name][0] != expected[name].mode
+            or baseline[name][1] not in {object_id("blob", data, object_format) for data in (
+                expected[name].data, expected[name].data.replace(b"\r\n", b"\n"))})
+        if undeclared:
+            raise VerificationFailed(f"The output changes undeclared paths: {undeclared}.")
         written: dict[str, str] = {}
         normalized, records = [], []
         width = len(baseline_tree)

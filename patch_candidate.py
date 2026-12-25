@@ -32,7 +32,7 @@ from git_metadata import (
 )
 from git_runtime import PATCH_BRANCH_PREFIX, PIN_PREFIX, GitRuntime, GitRuntimeError
 from journal_store import (
-    CandidateStorage, JournalError, JournalRecord, JournalStore, canonical_json,
+    CandidateStorage, JournalBusy, JournalError, JournalRecord, JournalStore, canonical_json,
     identity_matches, stable_identity, strict_json,
 )
 from source_snapshot import (
@@ -46,6 +46,7 @@ from verification import (
 
 JOURNAL_TYPE = "PATCH_CANDIDATE"
 MARKER_SCHEMA = 1
+RECEIPT_SCHEMA = 2
 _MARKER_DIR = ("bridge-meta", "patch-candidate")
 _MARKER_NAME = "handoff-marker.v1.json"
 _CANDIDATE_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
@@ -84,6 +85,9 @@ TRANSITIONS: Mapping[PatchState, frozenset[PatchState]] = {
     S.OWNER_REMOVED: frozenset(), S.HANDOFF_UNKNOWN: frozenset(), S.QUARANTINED: frozenset(),
 }
 OWNER_STATES = frozenset({S.OWNER_OWNED, S.OWNER_ACTIVE, S.OWNER_REMOVED})
+# Only a completed handoff makes the repository usable. Every other state, also a
+# future one, keeps the folder for review.
+CONSUMABLE = frozenset({S.OWNER_OWNED, S.OWNER_ACTIVE})
 STOPPED = frozenset({*OWNER_STATES, S.HANDOFF_UNKNOWN, S.QUARANTINED})
 
 
@@ -94,8 +98,10 @@ class PatchTransitionError(RuntimeError):
 class PatchCandidateStopped(Rejected):
     """Automation stopped; the Candidate and all evidence are preserved."""
 
-    def __init__(self, message: str, *, candidate_id: str, state: PatchState, path: Path | None):
+    def __init__(self, message: str, *, candidate_id: str, state: PatchState, path: Path | None,
+                 recorded: bool = True):
         super().__init__(message)
+        self.settled = recorded and state in STOPPED  # A durable end, not an open question.
         self.candidate_id = candidate_id
         self.state = state
         self.path = path
@@ -128,6 +134,11 @@ class PatchReport:
     recorded_state: str = ""
     operation_id: str = ""
 
+    @property
+    def consumable(self) -> bool:
+        """Only a handed-off Candidate without open questions may be offered for a commit."""
+        return self.state in CONSUMABLE and not self.review_required
+
     def summary(self) -> str:
         if self.state is S.OWNER_REMOVED:
             text = "Patch Candidate was handed off and is no longer at its managed path."
@@ -138,6 +149,8 @@ class PatchReport:
         lines = [text, f"Candidate {self.candidate_id} · {self.state.value} · receipt {self.receipt}"]
         if self.operation_id:
             lines.append(f"Last operation {self.operation_id}")
+        if self.state not in OWNER_STATES:
+            lines.append(f"Folder for review only, not for a commit: {self.path}")
         lines += [f"Review required: {reason}" for reason in self.review_required]
         if self.state in {S.OWNER_OWNED, S.OWNER_ACTIVE}:
             lines.append({
@@ -423,11 +436,12 @@ class PatchCandidate:
     def _stopped(self, error: BaseException | str) -> PatchCandidateStopped:
         detail = error if isinstance(error, str) else bridge.failure_detail(error)
         state = self.state
+        path = self.staging if self.staging.exists() else None
         return PatchCandidateStopped(
             f"Patch Candidate {self.candidate_id} stopped as {state.value}: {detail} "
-            "All evidence is preserved; prepare a new Candidate after review.",
-            candidate_id=self.candidate_id, state=state,
-            path=self.staging if self.staging.exists() else None)
+            "All evidence is preserved; prepare a new Candidate after review."
+            + (f" Folder for review only: {path}" if path else ""),
+            candidate_id=self.candidate_id, state=state, path=path)
 
     def _begin_allocation(self) -> None:
         revalidate_bundle(self.snapshot)
@@ -574,17 +588,19 @@ class PatchCandidate:
 
     def _write_changes(self) -> None:
         root = self.staging
+        self.checkpoint("transform-file")  # Before the first byte, line endings included.
         for name, item in self._base.items():  # Restore the snapshot's own line endings.
             full, current, mode = bridge.read_current(root, name)
             if current != item.data:
                 if current is None or current != item.data.replace(b"\r\n", b"\n"):
                     raise VerificationFailed(f"The checked-out baseline differs: {name!r}.")
                 self._save(full, name, current, item.data, mode)
+                self.checkpoint("transform-line-ending")
         for change in sorted(self._plan, key=lambda row: row.new is not None):
             full, current, mode = bridge.read_current(root, change.path)
             if current != change.old:
                 raise VerificationFailed(f"A target changed during transformation: {change.path!r}.")
-            self.checkpoint("transform-file")
+            self.checkpoint("transform-change")
             if change.new is None:
                 bridge.remove_entry(root, change.path, confirm=lambda: bridge.confirm_target(
                     root, change.path, current, mode))
@@ -599,7 +615,7 @@ class PatchCandidate:
 
     def _save(self, full: Path, name: str, current: bytes | None, data: bytes, mode) -> None:
         bridge.save_file(
-            full, data, mode, replace=current is not None,
+            full, data, mode, root=self.staging, replace=current is not None,
             before_publish=lambda: bridge.confirm_target(
                 self.staging, name, current, mode if current is not None else None),
             on_publish=lambda published: None)
@@ -772,10 +788,12 @@ class PatchCandidate:
 
     def _begin_handoff(self) -> None:
         self._check_all(self.staging)
+        metadata = inventory_digest(self._require_stable_git(self.staging, marker=True))
         self.transition(
             S.HANDOFF_PENDING, staging=str(self.staging), ready=str(self.ready),
             candidate_directory_identity=self.last("STAGING_CREATED").data["identity"],
-            handoff_token=self.last("MARKER_DURABLE").data["handoff_token"])
+            handoff_token=self.last("MARKER_DURABLE").data["handoff_token"],
+            metadata_sha256=metadata)
 
     def _presence(self, path: Path) -> bool | None:
         """True: the recorded directory. False: absent. None: something else."""
@@ -848,57 +866,93 @@ class PatchCandidate:
         if finish:
             self._finish_handoff()
 
-    def _finish_handoff(self) -> None:
-        """Post-activation checks and the receipt; failures only request a review."""
+    def _handoff_finished(self) -> bool:
         checked = self.last("POST_ACTIVATION_CHECKED")
-        problems = list(checked.data["problems"]) if checked is not None else []
+        return self.last("REVIEW_REQUIRED") is not None or (
+            self.last("HANDOFF_RECEIPT") is not None and checked is not None
+            and not checked.data["problems"])
+
+    def _finish_handoff(self) -> None:
+        """Register the receipt, then verify after the activation. Failures only request a review.
+
+        The receipt states what was verified before the rename. The later check
+        has its own record, so a receipt can never stand for a check that failed.
+        """
+        problems = []
+        if self.last("HANDOFF_RECEIPT") is None:
+            try:
+                self._write_receipt()
+            except Exception as error:
+                problems.append("The handoff receipt could not be recorded. " + bridge.failure_detail(error))
+        self.checkpoint("receipt")
+        checked = self.last("POST_ACTIVATION_CHECKED")
         if checked is None:
+            found = []
             try:
                 checks = self._check_all(self.ready)
             except Exception as error:
                 checks = {"post_activation": False}
-                problems.append("Post-activation verification failed. " + bridge.failure_detail(error))
-            self.journal.append("POST_ACTIVATION_CHECKED", {"checks": checks, "problems": problems})
+                found.append("Post-activation verification failed. " + bridge.failure_detail(error))
+            checked = self.journal.append("POST_ACTIVATION_CHECKED", {"checks": checks, "problems": found})
+        problems += checked.data["problems"]
         self.checkpoint("post-activation")
-        try:
-            self._write_receipt()
-        except Exception as error:
-            problems.append("The handoff receipt could not be recorded. " + bridge.failure_detail(error))
         if problems:
             self.journal.append("REVIEW_REQUIRED", {"reasons": problems})
 
     def _receipt_body(self) -> dict[str, object]:
+        """The accepted Candidate, its three output digests and the verification outcome."""
         marker = self.last("MARKER_DURABLE").data
+        attested = dict(self.last("ATTESTATION").data)
+        tree = attested.pop("expected_tree")
         return {
-            "schema_version": 1, "candidate_id": self.candidate_id,
+            "schema_version": RECEIPT_SCHEMA, "candidate_id": self.candidate_id,
             "generation_id": self.journal.generation_id, "handoff_token": marker["handoff_token"],
             "marker_sha256": marker["sha256"], "ready": str(self.ready),
             "candidate_directory_identity": self.last("STAGING_CREATED").data["identity"],
+            "expected_tree_oid": tree,
+            "worktree_manifest_sha256": self.state_data(S.TRANSFORMED)["expected_manifest_sha256"],
+            "metadata_sha256": self.state_data(S.HANDOFF_PENDING)["metadata_sha256"],
+            "verification": {"stage": "BEFORE_ACTIVATION", "checks": attested,
+                             "result": "PASSED" if all(v is True for v in attested.values()) else "FAILED"},
         }
 
     def _write_receipt(self) -> None:
+        body = self._receipt_body()
+        if body["verification"]["result"] != "PASSED":
+            raise VerificationFailed("The Candidate has no complete verification to record.")
+        document = canonical_json(body)
         if self._receipt() != "VALID":  # Else a crash came between file and journal.
             with self.storage.directory("patch", "receipts") as directory:
-                atomic_write_no_replace(directory, self.candidate_id + ".receipt.v1.json",
-                                        canonical_json(self._receipt_body()))
-        self.journal.append("HANDOFF_RECEIPT", {"sha256": sha256_bytes(canonical_json(self._receipt_body()))})
+                atomic_write_no_replace(directory, self._receipt_name, document)
+            self.checkpoint("receipt-written")
+        self.journal.append("HANDOFF_RECEIPT", {"sha256": sha256_bytes(document)})
+
+    @property
+    def _receipt_name(self) -> str:
+        return f"{self.candidate_id}.receipt.v{RECEIPT_SCHEMA}.json"
 
     def _receipt(self) -> str:
+        """VALID, ABSENT or INVALID, from the file and the journal and in every state."""
+        recorded = self.last("HANDOFF_RECEIPT")
         try:
-            with self.storage.directory("patch", "receipts") as directory:
-                name = self.candidate_id + ".receipt.v1.json"
-                if name not in directory.list_names():
-                    return "ABSENT"
-                with directory.open_file(name) as file:
-                    raw = file.read_all(1024 * 1024)
-            return "VALID" if raw == canonical_json(self._receipt_body()) else "INVALID"
-        except (FilesystemError, OSError, AttributeError):
-            return "INVALID"
+            raw = None
+            if self.storage.path("patch", "receipts").is_dir():
+                with self.storage.directory("patch", "receipts") as directory:
+                    if self._receipt_name in directory.list_names():
+                        with directory.open_file(self._receipt_name) as file:
+                            raw = file.read_all(1024 * 1024)
+            if raw is None:
+                return "ABSENT" if recorded is None else "INVALID"
+            valid = raw == canonical_json(self._receipt_body()) and (
+                recorded is None or recorded.data["sha256"] == sha256_bytes(raw))
+            return "VALID" if valid else "INVALID"
+        except (FilesystemError, JournalError, OSError, AttributeError, KeyError):
+            return "INVALID"  # Including a receipt without the evidence that it needs.
 
     # ------------------------------------------------------------------ owner phase
 
     def audit(self) -> PatchReport:
-        """Observe an Owner-owned Candidate without judging ordinary Git activity."""
+        """Observe a Candidate. After the handoff, ordinary Git activity is not judged."""
         state, recorded = self.state, self.state
         review = [reason for r in self.journal.records() if r.kind == "REVIEW_REQUIRED"
                   for reason in r.data["reasons"]]
@@ -920,6 +974,11 @@ class PatchCandidate:
                 if state is S.OWNER_OWNED and self._owner_activity():
                     self.transition(S.OWNER_ACTIVE, evidence="The Candidate branch or reference set moved.")
                     state = S.OWNER_ACTIVE
+        elif state in {S.QUARANTINED, S.HANDOFF_UNKNOWN}:
+            review += self._preserved_defects()
+        receipt = self._receipt()
+        if receipt == "INVALID":
+            review.append("The handoff receipt is missing or does not match its record.")
         owned = [r for r in self.journal.records() if r.kind == "STATE"
                  and r.data["state"] == S.OWNER_OWNED.value]
         marker = self.last("MARKER_DURABLE")
@@ -935,11 +994,27 @@ class PatchCandidate:
             path=self.ready if state in OWNER_STATES else self.staging,
             commit_message=str(self.initial["commit_message"]),
             changes=tuple((op, path) for op, path in (transforming[-1].data["changes"] if transforming else [])),
-            review_required=tuple(review + reasons), receipt=self._receipt() if owned else "ABSENT",
+            review_required=tuple(reasons + review), receipt=receipt,
             remote_note=note, checks=checks,
             reconstructed=bool(owned and owned[-1].data.get("reconstructed")),
             handoff_token=marker.data["handoff_token"] if marker else "", recorded_state=recorded.value,
             operation_id=last_operation_id(self.journal))
+
+    def _preserved_defects(self) -> list[str]:
+        """Name what is wrong with the preserved folders themselves; change nothing."""
+        if self.last("STAGING_CREATED") is None:
+            return []
+        staging, ready = self._presence(self.staging), self._presence(self.ready)
+        defects = [f"Another object is at {path}. Bridge did not create it."
+                   for path, presence in ((self.staging, staging), (self.ready, ready)) if presence is None]
+        if staging is not True and ready is not True:
+            defects.append(f"The Candidate folder is not at {self.staging} or {self.ready} any more.")
+        elif staging is True:
+            try:
+                self._require_directory(self.staging)
+            except (MetadataDrift, FilesystemError, OSError):
+                defects.append("The Git directory of the Candidate is missing or was replaced.")
+        return defects
 
     def _read_marker_quietly(self) -> None:
         durable = self.last("MARKER_DURABLE").data
@@ -952,11 +1027,19 @@ class PatchCandidate:
                 raise MetadataDrift("The handoff marker changed.")
 
     def _owner_activity(self) -> bool:
-        """Positive evidence only: references that Bridge did not create or move."""
+        """Positive evidence only: branches or a stash that Bridge did not create or move.
+
+        GitHub Desktop fetches remote branches and tags on its own, so those say
+        nothing about the Owner. The one exception is this Candidate's own branch
+        on a remote: it exists there only after somebody published it.
+        """
         try:
             with self._open_child(self.ready) as root, root.open_directory(".git") as git_dir:
                 refs = effective_references(git_dir, take_inventory(git_dir))
-            return refs != {self.branch: self.snapshot.source_commit}
+            published = re.compile("refs/remotes/[^/]+/" + re.escape(self.branch.removeprefix("refs/heads/")))
+            return {name: oid for name, oid in refs.items()
+                    if not name.startswith(("refs/remotes/", "refs/tags/")) or published.fullmatch(name)
+                    } != {self.branch: self.snapshot.source_commit}
         except Exception:
             return False
 
@@ -970,19 +1053,23 @@ def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorag
     """Build, verify and hand off one Patch Candidate from a matching mission."""
     storage = storage or CandidateStorage.default()
     repo = bridge.directory(repo)
+    require_consumable(repo, storage)
     operational = Path(operational or Path(__file__).parent).resolve()
     storage.require_separate(repo, operational)
-    manifest, payload = bridge.package(mission_path, "manifest.json")
-    facts = qualify_source(repo, runtime)
-    if describe is not None:
-        describe({key: facts.identity[key] for key in ("repo", "branch", "head")})
-    bridge.require_mission_identity(repo, facts.identity, manifest, runtime=runtime)
-    # Reject an unusable mission before any durable or Git effect exists.
-    bridge.plan_changes(manifest, payload, bridge.read_tree(repo, facts.paths))
-    candidate_id = candidate_id or secrets.token_hex(8)
-    if not _CANDIDATE_ID.match(candidate_id):
-        raise Rejected("Invalid Patch Candidate identifier.")
-    snapshot = create_snapshot(repo, storage, runtime, facts=facts, checkpoint=checkpoint)
+    # The bundle is independent, so the source stays locked only until it exists.
+    with bridge.mutation_lock(repo) as lock:
+        manifest, payload = bridge.package(mission_path, "manifest.json")
+        facts = qualify_source(repo, runtime)
+        if describe is not None:
+            describe({key: facts.identity[key] for key in ("repo", "branch", "head")})
+        bridge.require_mission_identity(repo, facts.identity, manifest, runtime=runtime)
+        # Reject an unusable mission before any durable or Git effect exists.
+        bridge.plan_changes(manifest, payload, bridge.read_tree(repo, facts.paths))
+        candidate_id = candidate_id or secrets.token_hex(8)
+        if not _CANDIDATE_ID.match(candidate_id):
+            raise Rejected("Invalid Patch Candidate identifier.")
+        snapshot = create_snapshot(repo, storage, runtime, facts=facts, lock=lock,
+                                   checkpoint=checkpoint)
     mission_bytes = Path(mission_path).read_bytes()
     with storage.directory("patch", "missions") as directory:
         atomic_write_no_replace(directory, candidate_id + ".zip", mission_bytes)
@@ -1020,8 +1107,7 @@ def resume(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage 
                         "only observes until it has ended.", candidate_id=candidate_id,
                         state=candidate.state, path=candidate.staging)
                 candidate.advance()
-            elif (candidate.state is S.OWNER_OWNED and candidate.last("HANDOFF_RECEIPT") is None
-                    and candidate.last("REVIEW_REQUIRED") is None
+            elif (candidate.state is S.OWNER_OWNED and not candidate._handoff_finished()
                     and candidate._presence(candidate.ready) is True):
                 candidate._finish_handoff()
             return _present(candidate, launch=launch, desktop=desktop)
@@ -1030,7 +1116,7 @@ def resume(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage 
         raise PatchCandidateStopped(
             f"Patch Candidate {candidate_id} evidence is inconsistent. {bridge.failure_detail(error)} "
             "All files are preserved for review.", candidate_id=candidate_id,
-            state=S.QUARANTINED, path=None) from error
+            state=S.QUARANTINED, path=None, recorded=False) from error
 
 
 def _present(candidate: PatchCandidate, *, launch: bool, desktop: DesktopCli | None) -> PatchReport:
@@ -1053,3 +1139,92 @@ def list_candidates(storage: CandidateStorage | None = None) -> tuple[str, ...]:
         return ()
     with storage.directory("patch", "journals") as directory:
         return tuple(name for name in directory.list_names() if _CANDIDATE_ID.match(name))
+
+
+# ------------------------------------------------------------------ repository consumption
+
+
+def _managed_candidate(paths, storage: CandidateStorage) -> str | None:
+    """Return the ID when a path lies inside a managed Patch Candidate folder."""
+    root = storage.root.resolve() / "patch"
+    for path in paths:
+        for area in (root / ".staging", root / ".ready"):
+            if path != area and path.is_relative_to(area):
+                return path.relative_to(area).parts[0]
+    return None
+
+
+def _named_candidates(git_dir: Path, common: Path) -> set[str]:
+    """Collect Candidate IDs that a repository names itself. They are hints, not proof."""
+    found = set()
+    try:
+        for directory in {git_dir, common}:
+            head = (directory / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+            found.add(head.removeprefix("ref: refs/heads/" + PATCH_BRANCH_PREFIX))
+        branches = common / "refs/heads" / PATCH_BRANCH_PREFIX
+        if branches.is_dir():
+            found.update(entry.name for entry in branches.iterdir())
+        marker = common / MARKER_PATH
+        if marker.is_file():
+            found.add(str(strict_json(marker.read_bytes())["candidate_id"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {name for name in found if _CANDIDATE_ID.match(name)}
+
+
+def require_consumable(repo, storage: CandidateStorage | None = None) -> None:
+    """Allow a Patch Candidate repository only after its recorded handoff.
+
+    The decision comes from the managed path, the journal and the recorded
+    directory identity. A branch name alone decides nothing: an ordinary clone
+    that contains a Candidate branch stays usable.
+    """
+    try:
+        storage = storage or CandidateStorage.default()
+    except JournalError as error:
+        raise Rejected(str(error)) from error
+    repo = Path(repo).resolve()
+    git_dir = bridge.git_directory(repo)
+    common = bridge.common_directory(git_dir)
+    managed = _managed_candidate((repo, common), storage)
+    names = {managed} if managed is not None else _named_candidates(git_dir, common)
+    if not names:
+        return
+    recorded = set(list_candidates(storage))
+    for name in names:
+        if name in recorded:
+            state, same = _recorded_repository(storage, name, common)
+            if managed is None and not same:
+                continue  # A clone or a fetched branch, not the Candidate itself.
+            # The Owner may move the folder; Bridge then records it as removed.
+            allowed = CONSUMABLE if managed is not None else OWNER_STATES
+            if same and state in allowed:
+                continue
+            reason = f"is {state.value}" if same else "was replaced by another folder"
+        elif managed is None:
+            continue
+        else:
+            reason = "has no record"
+        raise Rejected(
+            f"This folder belongs to Patch Candidate {name}, which {reason}. It was not handed to you, so "
+            "Bridge uses it for review only. Choose Recover Candidates, or prepare a new Candidate.")
+
+
+def _recorded_repository(storage: CandidateStorage, candidate_id: str, common: Path
+                         ) -> tuple[PatchState | None, bool]:
+    """Read the recorded state, and whether this Git directory is the recorded one."""
+    try:
+        with storage.directory("patch", "journals") as parent, JournalStore.open(
+                parent, JOURNAL_TYPE, candidate_id, durability=storage.durability) as journal, \
+                journal.exclusive():
+            candidate = PatchCandidate(storage, journal, None)
+            record = candidate.last("GIT_DIRECTORY_CREATED")
+            with SafeDirectory.open(common) as directory:
+                same = record is not None and identity_matches(record.data["identity"], directory.identity)
+            return candidate.state, same
+    except JournalBusy as error:
+        raise bridge.Busy(f"Another Bridge operation is using Patch Candidate {candidate_id}. "
+                          "Wait until it has finished, then try again.") from error
+    except (JournalError, FilesystemError, OSError) as error:
+        raise Rejected(f"The records of Patch Candidate {candidate_id} cannot be read, so Bridge does not "
+                       "use its folder. Choose Recover Candidates.") from error
