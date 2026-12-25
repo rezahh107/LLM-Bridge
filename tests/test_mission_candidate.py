@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 import bridge
 import mission_candidate
-from candidate_fixtures import CandidateCase, Crash, git, tree
+from candidate_fixtures import CandidateCase, Crash, git, remove_tree, tree
 from candidate_registry import CandidateRegistry, CandidateState as S
+from journal_store import JournalStore
 from mission_candidate import MissionCandidateStopped, open_candidate, prepare, recover
 
 
@@ -72,6 +73,48 @@ class Routing(MissionCase):
                                  " M a.txt\n D folder/gone.txt\n?? new/added.txt\n")
                 self.assertNotIn("dedicated branch", result.summary())
                 self.assertIn(str(report.path), result.summary())
+
+    def test_a_mission_swapped_after_validation_has_no_effect(self):
+        """The bytes that were checked are the bytes that are hashed, stored and applied."""
+        for direct in (False, True):
+            with self.subTest(direct_apply_entry=direct):
+                self.reinitialize()
+                self.ID = f"swap-{direct}".lower()
+                original, swap = self.swap_after_first_read(self.make_mission(f"m-{direct}"))
+                with swap:
+                    mission = self.root / f"m-{direct}/out/mission.zip"
+                    if direct:
+                        report = bridge.apply(self.repo, mission, runtime=self.runtime,
+                                              storage=self.storage).candidate
+                        self.ID = report.candidate_id
+                    else:
+                        report = self.prepare(mission).candidate
+                self.assertNotEqual(mission.read_bytes(), original)  # The swap did happen.
+                self.path = report.path
+                self.assertEqual((report.state, report.commit_message),
+                                 (S.READY_FOR_OWNER_REVIEW, self.MESSAGE))
+                self.assert_output()
+                stored = self.root / "state/mission/missions" / (self.ID + ".zip")
+                self.assertEqual(stored.read_bytes(), original)
+                with CandidateRegistry.open(self.root / "state/mission/registry", self.ID,
+                                            durability=self.storage.durability) as registry:
+                    self.assertEqual(registry.current().data["mission_sha256"], bridge.digest(original))
+                remove_tree(self.root / "swapped")
+
+    def test_a_stored_mission_swapped_after_its_check_is_not_applied(self):
+        mission = self.make_mission()
+        other = self.make_mission("other", {**self.OUTPUT, "a.txt": b"swapped\n"}).read_bytes()
+        stored = self.root / "state/mission/missions" / (self.ID + ".zip")
+        real = bridge.package
+
+        def package(source, metadata):
+            if stored.exists():
+                stored.write_bytes(other)
+            return real(source, metadata)
+        with patch.object(bridge, "package", package):
+            self.assertEqual(self.prepare(mission).candidate.state, S.READY_FOR_OWNER_REVIEW)
+        self.assertEqual(stored.read_bytes(), other)
+        self.assert_output()
 
     def test_ordinary_branch_keeps_direct_apply(self):
         git(self.repo, "switch", "-q", "-c", "main-work")
@@ -224,6 +267,114 @@ class Recovery(MissionCase):
                 self.crash(stage, mission)
                 self.assertEqual(self.recover().state, S.CREATION_FAILED)
                 self.assertEqual(self.refs(), refs)
+
+    def recover_all(self):
+        return bridge.recover_candidates(runtime=self.runtime, storage=self.storage, repo=self.repo)
+
+    def test_death_before_the_operation_journal_is_a_proven_creation_failure(self):
+        """The request is durable first, so its journal can be absent or without a record."""
+        mission, refs = self.make_mission(), self.refs()
+        real = JournalStore.append
+
+        def no_record(journal, *args, **options):
+            if journal.journal_type == mission_candidate.OPERATION_JOURNAL:
+                raise Crash("before the first record")
+            return real(journal, *args, **options)
+        for number, (name, effect) in enumerate((("create", Crash("no journal")), ("append", no_record))):
+            with self.subTest(name):
+                self.ID = f"request-{number}"
+                options = {"new": effect} if callable(effect) else {"side_effect": effect}
+                with patch.object(JournalStore, name, **options), self.assertRaises(Crash):
+                    self.prepare(mission)
+                self.assertEqual(self.registry_state(), S.REQUESTED)
+                for _ in range(2):
+                    report = self.recover_all()
+                    self.assertTrue(report.complete, report.summary())
+                    self.assertEqual((self.registry_state(), self.refs()), (S.CREATION_FAILED, refs))
+
+    def test_a_later_missing_journal_still_stops_recovery(self):
+        self.crash("registering")
+        (self.root / "state/mission/operations" / self.ID).rename(self.root / "taken")
+        report = self.recover_all()
+        self.assertFalse(report.complete)
+        self.assertIn("could not be recovered", report.summary())
+        self.assertEqual(self.registry_state(), S.REGISTERING)
+
+    def test_a_finished_candidate_that_the_owner_removed_needs_no_recovery(self):
+        """README.md tells the Owner to use exactly this Git command."""
+        for opened in (False, True):
+            with self.subTest(opened=opened):
+                self.ID = f"removed-{opened}".lower()
+                self.path = self.path.with_name(self.ID)
+                self.prepare(self.make_mission(self.ID))
+                if opened:
+                    open_candidate(self.ID, runtime=self.runtime, storage=self.storage, opener=lambda path: None)
+                git(self.path, "add", "-A")
+                git(self.path, "commit", "-q", "-m", self.MESSAGE)
+                git(self.repo, "worktree", "remove", str(self.path))
+                records = tree(self.root / "state/mission/registry" / self.ID)
+                report = self.recover_all()
+                self.assertTrue(report.complete, report.summary())
+                self.assertEqual(report.entries, [])
+                self.assertFalse(self.path.exists())
+                self.assertEqual(tree(self.root / "state/mission/registry" / self.ID), records)
+                with self.assertRaisesRegex(bridge.Rejected, "removed or moved"):
+                    open_candidate(self.ID, runtime=self.runtime, storage=self.storage, opener=self.fail)
+
+    def test_a_removed_unfinished_candidate_is_named_and_a_replaced_one_still_stops(self):
+        self.crash("applying")
+        self.path.rename(self.root / "moved")
+        report = self.recover_all()
+        self.assertTrue(report.complete)
+        self.assertRegex(report.summary(), "removed or moved")
+        self.path.mkdir()  # Another object at the recorded place is never accepted.
+        report = self.recover_all()
+        self.assertFalse(report.complete)
+        self.assertIn("could not be recovered", report.summary())
+        self.assertEqual(os.listdir(self.path), [])
+
+    def test_a_short_block_of_the_backup_does_not_leave_cleanup_pending(self):
+        """A Windows scanner holds a new file open for a moment, and its folder cannot be renamed."""
+        real, blocked = os.rename, []
+
+        def rename(source, *args, **options):
+            if str(source).endswith("llm-bridge-recovery") and len(blocked) < 2:
+                blocked.append(source)
+                raise PermissionError(13, "in use")
+            return real(source, *args, **options)
+        notices = []
+        with patch.object(os, "rename", rename):
+            result = self.prepare(notify=notices.append)
+        self.assertEqual((len(blocked), result.candidate.state, notices),
+                         (2, S.READY_FOR_OWNER_REVIEW, []))
+
+    def test_pending_cleanup_is_finished_by_recovery(self):
+        with patch.object(bridge, "retire_recovery", return_value=False):
+            result = self.prepare()
+            self.assertEqual(result.candidate.state, S.CLEANUP_PENDING)
+            self.assertIn("choose Recover Candidates", result.summary())
+            report = self.recover_all()
+            self.assertFalse(report.complete)
+            self.assertNotIn(self.MESSAGE, report.summary())
+        slot = self.repo / ".git/worktrees" / self.ID / "llm-bridge-recovery"
+        self.assertTrue(slot.exists())
+        for _ in range(2):
+            report = self.recover_all()
+            self.assertTrue(report.complete, report.summary())
+            self.assertIn(f"Suggested commit message: {self.MESSAGE}", report.summary())
+        self.assertFalse(slot.exists())
+        self.assert_output()
+
+    def test_an_unverified_recovery_slot_is_never_closed(self):
+        with patch.object(bridge, "finish_recovery", return_value=bridge.Readiness.REVIEW_REQUIRED):
+            self.assertEqual(self.prepare().candidate.state, S.CLEANUP_PENDING)
+        slot = self.repo / ".git/worktrees" / self.ID / "llm-bridge-recovery"
+        before = tree(slot)
+        report = self.recover_all()
+        self.assertFalse(report.complete)
+        self.assertIn("REVIEW_REQUIRED", report.summary())
+        self.assertNotIn(self.MESSAGE, report.summary())
+        self.assertEqual(tree(slot), before)
 
     def test_proven_no_effect_is_retried_only_on_request(self):
         self.crash("registering")

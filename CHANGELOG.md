@@ -10,6 +10,8 @@ Changes are recorded by release version. Only confirmed project changes belong h
 - Missions can now be built for `main` and `master`. Capture also accepts a repository without a usable `origin`. The Protocol 3 format is unchanged, but v0.4.4 rejects a package with an empty `origin` and does not apply a mission for `main` or `master`.
 - Allow only one changing operation per repository at a time, across linked worktrees, and report **busy** otherwise. A new operation also waits for Git processes that an interrupted one left behind. Open only one Bridge window.
 - Refuse a Patch Candidate that was not handed over as a source for Capture, Apply, Sync or another Candidate, and offer no commit message for it.
+- Read a mission file only once, so the checked bytes are exactly the bytes that a Candidate stores and applies. A file that is replaced meanwhile has no effect.
+- Finish the pending cleanup of a Mission Candidate with **Recover Candidates**, and do not report a finished Candidate that the Owner removed as incomplete.
 - Record the Expected Tree, the Working Tree, the metadata and the verification result in the handoff receipt.
 - Write, remove and clean up files only relative to their checked parent folder. Before this change, a parent folder swapped for a link at the last moment could redirect a deletion outside the repository.
 - Refuse Candidate storage on mapped network drives, optical drives and RAM disks.

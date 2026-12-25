@@ -9,6 +9,7 @@ from enum import Enum
 import errno
 import hashlib
 import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,7 @@ from git_runtime import (
 
 VERSION = "0.4.5"
 LIMIT = 256 * 1024 * 1024
+PACKAGE_LIMIT = 2 * LIMIT  # A stored archive with its own headers and names.
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024
 JUNK_DIRS = {".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
@@ -668,9 +670,24 @@ def json_object(pairs):
     return result
 
 
-def package(path, metadata):
+def package_bytes(source):
+    """Read a mission exactly once. What is checked, hashed and stored are these same bytes."""
+    if isinstance(source, bytes):
+        return source
     try:
-        with zipfile.ZipFile(path) as archive:
+        with open(source, "rb") as stream:
+            data = stream.read(PACKAGE_LIMIT + 1)
+    except OSError as error:
+        raise Rejected(f"Cannot read the mission ZIP. {diagnostic(error)}") from error
+    if len(data) > PACKAGE_LIMIT:
+        raise Rejected("The archive exceeds the file count or 256 MiB limit.")
+    return data
+
+
+def package(source, metadata):
+    """Check and decode one package from a path, or from bytes that were already read."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(source) if isinstance(source, bytes) else source) as archive:
             members = archive.infolist()
             if len(members) > MAX_FILES + 1 or sum(i.file_size for i in members) > LIMIT:
                 raise Rejected("The archive exceeds the file count or 256 MiB limit.")
@@ -1015,17 +1032,20 @@ def recover_candidates(*, runtime, storage=None, repo=None):
             return None
 
     def candidates(kind, module, recover, unfinished, absent):
+        """Report what is present. A finished Candidate that the Owner removed needs nothing."""
         for name in attempt(f"{kind}s could not be listed", module.list_candidates, storage) or ():
             result = attempt(f"{kind} {name} could not be recovered", recover, name,
                              runtime=runtime, storage=storage)
-            if result is not None and result.state.value != absent:
+            if result is not None and not absent(result):
                 report.entries.append(result.summary())
-                report.complete = report.complete and result.state.value not in unfinished
+                report.complete = report.complete and not unfinished(result)
 
     candidates("Mission Candidate", missions, lambda *args, **options: missions.recover(
-        *args, retry=True, **options), {"REGISTERING", "REGISTERED", "APPLYING", "CLEANUP_PENDING"},
-        "CREATION_FAILED")
-    candidates("Patch Candidate", patches, patches.resume, set(), "OWNER_REMOVED")
+        *args, retry=True, **options), lambda result: result.unfinished,
+        lambda result: result.state.value == "CREATION_FAILED"
+        or result.removed and result.state.value in {"READY_FOR_OWNER_REVIEW", "OWNER_OWNED"})
+    candidates("Patch Candidate", patches, patches.resume, lambda result: False,
+               lambda result: result.state.value == "OWNER_REMOVED")
     for name in attempt("Source snapshots could not be listed", snapshots.list_snapshots, storage) or ():
         attempt(f"Source snapshot {name} could not be recovered", _recover_pin, snapshots, storage,
                 name, runtime, report)
@@ -1382,7 +1402,14 @@ def retire_recovery(recovery, notify):
     try:
         with pinned(recovery.parent) as parent:
             old, new = (recovery.name, retired.name) if parent is not None else (recovery, retired)
-            os.rename(old, new, src_dir_fd=parent, dst_dir_fd=parent)
+            for delay in (0.2, 0.4, 0.8, None):
+                try:
+                    os.rename(old, new, src_dir_fd=parent, dst_dir_fd=parent)
+                    break
+                except OSError:  # On Windows a scanner may still hold the new backup open.
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
             try:
                 shutil.rmtree(new, dir_fd=parent)
             except OSError as error:
@@ -1511,14 +1538,15 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
     require_consumable(repo, storage)
     with mutation_lock(repo) as lock:
         require_ready(repo, notify)
-        manifest, payload = package(mission_path, "manifest.json")
+        raw = package_bytes(mission_path)
+        manifest, payload = package(raw, "manifest.json")
         meta, index, paths = git_state(repo, clean=True, runtime=runtime)
         if describe is not None:
             describe({key: meta[key] for key in ("repo", "branch", "head")})
         require_mission_identity(repo, meta, manifest, runtime=runtime)
         if protected_branch(meta["branch"]):
             return candidate_module("mission_candidate").prepare(
-                repo, mission_path, runtime=runtime, storage=storage, notify=notify,
+                repo, raw, runtime=runtime, storage=storage, notify=notify,
                 operational=operational, lock=lock)
         return apply_changes(repo, manifest, payload, (meta, index, paths), notify=notify, runtime=runtime)
 

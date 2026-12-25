@@ -17,8 +17,8 @@ import secrets
 import bridge
 from bridge import Rejected
 from candidate_registry import (
-    CandidateRegistry, CandidateRegistryError, CandidateSnapshot, CandidateState, LeaseEffect,
-    LeaseReconciliation, ProcessCompletion, RegistryRecoveryRequired,
+    CandidateRegistry, CandidateRegistryError, CandidateRemoved, CandidateSnapshot, CandidateState,
+    LeaseEffect, LeaseReconciliation, ProcessCompletion, RegistryRecoveryRequired,
 )
 from filesystem import FilesystemError, SafeDirectory, atomic_write_no_replace, sha256_bytes
 from git_metadata import GitEffectUnproven, last_operation_completion, last_operation_id, run_recorded
@@ -53,24 +53,38 @@ class MissionReport:
     review_required: tuple[str, ...] = ()
     reconstructed: bool = False
     operation_id: str = ""
+    removed: bool = False  # The folder is gone, so nothing is left to recover.
+    cleaned: bool = False  # CLEANUP_PENDING was recorded, and the cleanup has finished since.
 
     @property
     def consumable(self) -> bool:
         """Only a finished and verified Candidate may be offered for a commit."""
-        return self.state in {S.READY_FOR_OWNER_REVIEW, S.OWNER_OWNED} and not self.review_required
+        return (self.state in {S.READY_FOR_OWNER_REVIEW, S.OWNER_OWNED} and not self.review_required
+                and not self.removed)
+
+    @property
+    def unfinished(self) -> bool:
+        """Another recovery attempt may still change something."""
+        return (self.state in {S.REGISTERING, S.REGISTERED, S.APPLYING, S.CLEANUP_PENDING}
+                and not self.removed and not self.cleaned)
 
     def summary(self) -> str:
-        text = {
+        text = "Mission Candidate folder was removed or moved. Bridge changes nothing." if self.removed else (
+            "Mission Candidate was applied and verified, and its cleanup has finished. Review its changes "
+            "in GitHub Desktop, then commit them there.") if self.cleaned else {
             S.READY_FOR_OWNER_REVIEW: "Mission Candidate ready for your review. Your main checkout is unchanged.",
             S.OWNER_OWNED: "You own this Mission Candidate. Bridge will not change it.",
             S.REVIEW_REQUIRED: "Mission Candidate requires review. Everything is preserved.",
-            S.CLEANUP_PENDING: "Mission Candidate has recovery or cleanup pending. Everything is preserved.",
+            S.CLEANUP_PENDING: "Mission Candidate has recovery or cleanup pending. Everything is preserved. "
+                               "Close other programs that use its folder, then choose Recover Candidates.",
             S.CREATION_FAILED: "Mission Candidate was not created. No Git change was made.",
         }.get(self.state, "Mission Candidate is incomplete. Everything is preserved.")
         lines = [text, f"Candidate {self.candidate_id} · {self.state.value}", f"Folder {self.path}",
                  f"Branch {self.branch}"]
         if self.operation_id:
             lines.append(f"Last operation {self.operation_id}")
+        if self.cleaned:
+            lines.append(f"Suggested commit message: {self.commit_message}")
         return "\n".join(lines + [f"Review required: {reason}" for reason in self.review_required])
 
 
@@ -110,9 +124,17 @@ class _Mission:
     def open(self) -> None:
         self.registry = CandidateRegistry.open(
             self.root / "mission" / "registry", self.candidate_id, durability=self.storage.durability)
-        with self.storage.directory("mission", "operations") as parent:
-            self.journal = JournalStore.open(parent, OPERATION_JOURNAL, self.candidate_id,
-                                             durability=self.storage.durability)
+        self.open_journal()
+
+    def open_journal(self) -> None:
+        try:
+            with self.storage.directory("mission", "operations") as parent:
+                self.journal = JournalStore.open(parent, OPERATION_JOURNAL, self.candidate_id,
+                                                 durability=self.storage.durability)
+        except (JournalError, FilesystemError, OSError):
+            if self.registry.current().cleanup_prohibited:
+                raise
+            return  # Creation ended before the journal existed, so no Git step can have begun.
         if self.journal.records()[0].data != {"registry_generation": self.registry.generation_id}:
             raise RegistryRecoveryRequired("The operation journal belongs to another Candidate generation.")
 
@@ -323,10 +345,10 @@ class _Mission:
     def load_mission(self, data: dict[str, object]):
         with self.storage.directory("mission", "missions") as directory, \
                 directory.open_file(self.candidate_id + ".zip") as file:
-            if file.sha256() != data["mission_sha256"]:
-                raise Rejected("The stored mission differs from its durable record.")
-        return bridge.package(self.root / "mission" / "missions" / (self.candidate_id + ".zip"),
-                              "manifest.json")
+            stored = file.read_all(bridge.PACKAGE_LIMIT)
+        if sha256_bytes(stored) != data["mission_sha256"]:
+            raise Rejected("The stored mission differs from its durable record.")
+        return bridge.package(stored, "manifest.json")
 
     def restore_line_endings(self, manifest, paths) -> int:
         """Reproduce the source checkout's CRLF form where only that differs."""
@@ -359,14 +381,16 @@ class _Mission:
             f"{bridge.failure_detail(error)} Your main checkout was not changed by Bridge. "
             f"Candidate folder: {self.path}", candidate_id=self.candidate_id, state=state, path=self.path)
 
-    def report(self, *, reconstructed: bool = False) -> MissionReport:
-        snapshot = self.registry.current()
+    def report(self, *, reconstructed: bool = False, removed: CandidateSnapshot | None = None
+               ) -> MissionReport:
+        snapshot = removed or self.registry.current()
         reason = snapshot.data.get("reason")
         return MissionReport(
             self.candidate_id, snapshot.state, self.path, MISSION_BRANCH_PREFIX + self.candidate_id,
             str(snapshot.data.get("commit_message", "")),
             (str(reason),) if reason and snapshot.state in {S.REVIEW_REQUIRED, S.CREATION_FAILED} else (),
-            reconstructed, last_operation_id(self.journal))
+            reconstructed, last_operation_id(self.journal) if self.journal is not None else "",
+            removed=removed is not None)
 
 
 def _continue(mission: _Mission, notify) -> bridge.ApplyResult:
@@ -420,7 +444,10 @@ def _reconcile(mission: _Mission) -> bool:
 def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorage | None = None,
             notify=None, operational=None, candidate_id: str | None = None,
             lock: bridge.MutationLock | None = None, checkpoint=lambda stage: None) -> bridge.ApplyResult:
-    """Apply a mission for main or master in its own linked worktree."""
+    """Apply a mission for main or master in its own linked worktree.
+
+    ``mission_path`` may also be the bytes of a mission that was already read.
+    """
     storage = storage or CandidateStorage.default()
     repo = bridge.directory(repo)
     with bridge.mutation_lock(repo, lock) as lock:
@@ -430,7 +457,8 @@ def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorag
 
 def _prepare(repo, mission_path, runtime, storage, notify, operational, candidate_id, lock,
              checkpoint) -> bridge.ApplyResult:
-    manifest, payload = bridge.package(mission_path, "manifest.json")
+    raw = bridge.package_bytes(mission_path)
+    manifest, payload = bridge.package(raw, "manifest.json")
     facts = qualify_source(repo, runtime, reject_ignored=False)
     storage.require_separate(repo, facts.git_common_dir,
                              Path(operational or Path(__file__).parent).resolve())
@@ -441,7 +469,6 @@ def _prepare(repo, mission_path, runtime, storage, notify, operational, candidat
     candidate_id = candidate_id or secrets.token_hex(8)
     if not _CANDIDATE_ID.match(candidate_id):
         raise Rejected("Invalid Mission Candidate identifier.")
-    raw = Path(mission_path).read_bytes()
     mission = _Mission(storage, runtime, candidate_id, checkpoint)
     mission.lock = lock
     try:
@@ -478,7 +505,8 @@ def recover(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage
     try:
         mission.open()
         snapshot = mission.registry.current()
-        if snapshot.state not in {S.REQUESTED, S.CREATING, S.REGISTERING, S.REGISTERED, S.APPLYING}:
+        if snapshot.state not in {S.REQUESTED, S.CREATING, S.REGISTERING, S.REGISTERED, S.APPLYING,
+                                  S.CLEANUP_PENDING}:
             return mission.report()
         with ExitStack() as held:
             try:
@@ -490,7 +518,11 @@ def recover(candidate_id: str, *, runtime: GitRuntime, storage: CandidateStorage
                 if snapshot.state not in {S.REQUESTED, S.CREATING}:
                     return replace(mission.report(), review_required=(
                         "The source repository could not be opened. Make it available, then recover again.",))
+            if mission.journal is None:
+                mission.open_journal()  # Another process may just have finished creating it.
             return _recover(mission, notify, retry)
+    except CandidateRemoved as error:
+        return mission.report(removed=error.snapshot)
     finally:
         mission.close()
 
@@ -504,6 +536,13 @@ def _recover(mission: _Mission, notify, retry: bool) -> MissionReport:
         mission.registry.transition(S.CREATION_FAILED, event="PREPARATION_INTERRUPTED", data={
             "git_mutation_possible": False, "reason": "Preparation ended before any Git change."})
         return mission.report(reconstructed=True)
+    if state is S.CLEANUP_PENDING:
+        try:
+            with bridge.mutation_lock(mission.path, mission.lock):  # Still the same repository.
+                bridge.require_ready(mission.path, notify or (lambda message: None))
+        except (Rejected, OSError) as error:
+            return replace(mission.report(), review_required=(bridge.failure_detail(error),))
+        return replace(mission.report(), cleaned=True)
     if state not in {S.REGISTERING, S.REGISTERED, S.APPLYING}:
         return mission.report()
     if not _reconcile(mission):
@@ -561,6 +600,9 @@ def open_candidate(candidate_id: str, *, runtime: GitRuntime, opener,
             raise Rejected(f"Mission Candidate {candidate_id} is {state.value}, not ready to open. "
                            f"Folder: {mission.path}")
         report = mission.report()
+    except CandidateRemoved as error:
+        raise Rejected(f"The folder of Mission Candidate {candidate_id} was removed or moved. "
+                       f"There is nothing to open at {mission.path}") from error
     finally:
         mission.close()
     try:

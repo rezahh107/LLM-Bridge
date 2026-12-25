@@ -359,9 +359,10 @@ class PatchCandidate:
             return
         mission = Path(self.initial["mission_path"])
         with SafeDirectory.open(mission.parent) as directory, directory.open_file(mission.name) as file:
-            if file.sha256() != self.initial["mission_sha256"]:
-                raise VerificationFailed("The stored mission differs from its durable record.")
-        manifest, payload = bridge.package(mission, "manifest.json")
+            stored = file.read_all(bridge.PACKAGE_LIMIT)
+        if sha256_bytes(stored) != self.initial["mission_sha256"]:
+            raise VerificationFailed("The stored mission differs from its durable record.")
+        manifest, payload = bridge.package(stored, "manifest.json")
         tree = self._verify_read(path, "ls-tree", "-r", "-z", "--full-tree", self.snapshot.source_tree)
         entries = {}
         for entry in tree.decode("utf-8").split("\0")[:-1]:
@@ -1058,7 +1059,8 @@ def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorag
     storage.require_separate(repo, operational)
     # The bundle is independent, so the source stays locked only until it exists.
     with bridge.mutation_lock(repo) as lock:
-        manifest, payload = bridge.package(mission_path, "manifest.json")
+        mission = bridge.package_bytes(mission_path)
+        manifest, payload = bridge.package(mission, "manifest.json")
         facts = qualify_source(repo, runtime)
         if describe is not None:
             describe({key: facts.identity[key] for key in ("repo", "branch", "head")})
@@ -1070,14 +1072,13 @@ def prepare(repo, mission_path, *, runtime: GitRuntime, storage: CandidateStorag
             raise Rejected("Invalid Patch Candidate identifier.")
         snapshot = create_snapshot(repo, storage, runtime, facts=facts, lock=lock,
                                    checkpoint=checkpoint)
-    mission_bytes = Path(mission_path).read_bytes()
     with storage.directory("patch", "missions") as directory:
-        atomic_write_no_replace(directory, candidate_id + ".zip", mission_bytes)
+        atomic_write_no_replace(directory, candidate_id + ".zip", mission)
         stored = Path(directory.path_hint) / (candidate_id + ".zip")
     with storage.directory("patch", "journals") as parent, JournalStore.create(
             parent, JOURNAL_TYPE, candidate_id, "STATE", {
                 "state": S.BUNDLE_PERSISTED.value, "previous": None, "snapshot": asdict(snapshot),
-                "mission_path": str(stored), "mission_sha256": sha256_bytes(mission_bytes),
+                "mission_path": str(stored), "mission_sha256": sha256_bytes(mission),
                 "commit_message": manifest["commit"], "platform": sys.platform,
             }, durability=storage.durability) as journal, journal.exclusive():
         candidate = PatchCandidate(storage, journal, runtime, checkpoint=checkpoint)

@@ -153,6 +153,48 @@ class Lifecycle(PatchCase):
         self.assertEqual(git(self.repo, "for-each-ref", "refs/bridge"), "")
 
 
+    def test_a_mission_swapped_after_validation_has_no_effect(self):
+        """The bytes that were checked are the bytes that are hashed, stored and applied."""
+        mission = self.make_mission()
+        original, swap = self.swap_after_first_read(mission)
+        with swap:
+            report = self.prepare(mission)
+        self.assertNotEqual(mission.read_bytes(), original)  # The swap did happen.
+        self.assertEqual((report.state, report.commit_message, report.review_required),
+                         (S.OWNER_OWNED, self.MESSAGE, ()))
+        self.assert_output(self.ready)
+        stored = self.root / "state/patch/missions" / (self.ID + ".zip")
+        self.assertEqual(stored.read_bytes(), original)
+        with self.storage.directory("patch", "journals") as parent, JournalStore.open(
+                parent, patch_candidate.JOURNAL_TYPE, self.ID, durability=self.storage.durability) as journal:
+            self.assertEqual(journal.records()[0].data["mission_sha256"], bridge.digest(original))
+
+    def test_a_stored_mission_swapped_after_its_check_is_not_applied(self):
+        mission = self.make_mission()
+        other = self.make_mission("other", {**self.OUTPUT, "a.txt": b"swapped\n"}).read_bytes()
+        stored = self.root / "state/patch/missions" / (self.ID + ".zip")
+        real = bridge.package
+
+        def package(source, metadata):
+            if stored.exists():
+                stored.write_bytes(other)
+            return real(source, metadata)
+        with patch.object(bridge, "package", package):
+            self.assertEqual(self.prepare(mission).state, S.OWNER_OWNED)
+        self.assertEqual(stored.read_bytes(), other)
+        self.assert_output(self.ready)
+
+    def test_an_unreadable_mission_is_rejected_before_any_effect(self):
+        before = self.owner_state()
+        for operation in (self.prepare, lambda mission: bridge.apply(
+                self.repo, mission, runtime=self.runtime, storage=self.storage)):
+            for mission in (self.root / "missing.zip", self.root):
+                with self.subTest(mission.name), self.assertRaisesRegex(bridge.Rejected, "Cannot read"):
+                    operation(mission)
+        self.assertEqual(self.owner_state(), before)
+        self.assertFalse((self.root / "state").exists())
+
+
 class Remotes(PatchCase):
     def test_unusable_origins_are_omitted_without_guessing(self):
         cases = {

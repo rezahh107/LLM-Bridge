@@ -28,6 +28,7 @@ Each row links a requirement to its code and to the tests that execute it. Wheth
 | No new operation while a process of the previous one can still write | `bridge.MutationLock.settle`, `linux_runtime.py`, `windows_runtime.classify_job` | T: coordination (`ProcessDeath`, `LinuxSyncTracking`), windows_process (`RecoveryTable`, `test_a_living_descendant_is_never_reported_as_ended`) |
 | Source pins are created, settled and removed under the lock; only proven orphans are removed | `source_snapshot.py` | T: source_snapshot, coordination (`PinRecovery`) |
 | Each part is recovered on its own; an incomplete run is reported | `bridge.recover_candidates` | T: coordination (`RecoveryIsolation`) |
+| A mission is read once; the checked bytes are the hashed, stored and applied bytes in both lifecycles | `bridge.package_bytes`, `mission_candidate.py`, `patch_candidate.py` | T: mission_candidate, patch_candidate (`test_a_mission_swapped_after_validation_has_no_effect`, `test_a_stored_mission_swapped_after_its_check_is_not_applied`) |
 | One window; it does not close during an operation | `app.acquire_instance`, `app.App.close` | T: coordination (`InterfaceProcess`), bridge (Tk tests) |
 
 ## Source (B)
@@ -45,6 +46,7 @@ Each row links a requirement to its code and to the tests that execute it. Wheth
 | `main` and `master` in any case give a Candidate; other branches keep Direct Apply | `bridge.apply` | T: mission_candidate (`Routing`); Q: operation, candidate_lifecycles |
 | No file transaction runs in a protected checkout | `bridge.require_mutable_checkout` in `apply_changes` | T: mission_candidate (`test_transaction_itself_refuses_a_protected_checkout`, `test_switch_to_main_during_direct_apply_is_stopped_before_the_first_write`) |
 | Durable `REGISTERING` before the first Git change; no automatic cleanup after it | `mission_candidate.py`, `candidate_registry.py` | T: mission_candidate (`Recovery`), candidate_registry; Q: candidate_lifecycles |
+| A dead preparation, a pending cleanup and a removed folder do not leave recovery incomplete for ever | `mission_candidate.recover`, `candidate_registry.CandidateRemoved`, `bridge.retire_recovery` | T: mission_candidate (`Recovery`) |
 | Bounded Git-mutation leases with truthful outcomes | `candidate_registry.py` | T: candidate_registry |
 | Ownership is durable before the folder opens | `mission_candidate.open_candidate` | T: mission_candidate (`Handoff`) |
 

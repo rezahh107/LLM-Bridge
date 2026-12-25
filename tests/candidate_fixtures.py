@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bridge
 from git_runtime import GitRuntime
@@ -135,3 +136,23 @@ class CandidateCase(unittest.TestCase):
             if current == stage:
                 raise Crash(stage)
         return checkpoint
+
+    def swap_after_first_read(self, mission):
+        """Another matching mission takes the place of ``mission`` as soon as it was read once.
+
+        Every way to read the original path counts, so a second read cannot go unnoticed.
+        """
+        message, self.MESSAGE = self.MESSAGE, "Swapped message"
+        other = self.make_mission("swapped", {**self.OUTPUT, "a.txt": b"swapped\n"})
+        self.MESSAGE = message
+        original, swapped, reads = mission.read_bytes(), other.read_bytes(), []
+        real = bridge.package
+
+        def package(source, metadata):
+            result = real(source, metadata)
+            if not isinstance(source, bytes) and Path(source) == mission or source == original:
+                reads.append(1)
+                mission.write_bytes(swapped)
+            return result
+        self.addCleanup(lambda: self.assertTrue(reads))
+        return original, patch.object(bridge, "package", package)

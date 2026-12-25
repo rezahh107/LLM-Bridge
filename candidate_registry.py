@@ -69,6 +69,15 @@ class RegistryRecoveryRequired(CandidateRegistryError):
     """Incomplete or ambiguous artifacts exist; automatic recovery is prohibited."""
 
 
+class CandidateRemoved(RegistryRecoveryRequired):
+    """The Candidate folder is absent below its unchanged parent, for example after
+    ``git worktree remove``. The recorded state stays valid evidence."""
+
+    def __init__(self, message: str, snapshot: "CandidateSnapshot"):
+        super().__init__(message)
+        self.snapshot = snapshot
+
+
 class RegistryBusy(CandidateRegistryError):
     """Another registry writer currently holds the cooperative writer lock."""
 
@@ -743,6 +752,8 @@ class CandidateRegistry:
                     raise RegistryRecoveryRequired(
                         "Candidate parent directory identity changed; preserve the Candidate and review."
                     )
+                if candidate_name.casefold() not in {name.casefold() for name in parent.list_names()}:
+                    raise CandidateRemoved("The Candidate folder was removed or moved.", snapshot)
                 with parent.open_directory(candidate_name) as candidate:
                     if not _identity_dict_matches(candidate_evidence, candidate.identity):
                         raise RegistryRecoveryRequired(
