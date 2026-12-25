@@ -6,15 +6,15 @@ Only this file asserts a gate. Each result names the commit and the run that pro
 
 - Repository: `rezahh107/LLM-Bridge`, [PR #11](https://github.com/rezahh107/LLM-Bridge/pull/11)
 - Base: `3fd555637174b29c74d5f3a7a3f1755427907254`
-- **Qualified implementation commit:** `c51b28f6c8316e6038b19946ac8b354e0fbc516a`
-- **Run:** [51827255948](https://github.com/rezahh107/LLM-Bridge/actions/runs/51827255948), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `bc34b3a288fe97b081d67e70e3fc020d47889b85`).
-- **Later commits:** `a2d8b8a`, which records this result, changes only this file. The later changes that bind recovery to the recorded repository are not covered by this run. They need their own green run on both platforms.
-- **Earlier green runs:** [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321) for `eed4868`, before the single read of a mission and the recovery fixes of the Mission Candidate. [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
+- **Qualified implementation commit:** `9d48586ec67851890020a3e835248e52f221e3b4`
+- **Run:** [51841744790](https://github.com/rezahh107/LLM-Bridge/actions/runs/51841744790), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `846125703317347de2bad8ce81c4b0c47b1fdd8c`).
+- **Later commits:** the commit that records this result changes only this file.
+- **Earlier green runs:** [51827255948](https://github.com/rezahh107/LLM-Bridge/actions/runs/51827255948) for `c51b28f`, before recovery was bound to the recorded repository. [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321) for `eed4868`, before the single read of a mission and the recovery fixes of the Mission Candidate. [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
 - **Release commit:** it needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
 
 | Environment | Ubuntu | Windows |
 | --- | --- | --- |
-| System | Linux 7.0.0-1024-azure, x86_64 | Windows Server 2025, 10.0.26100, x64 |
+| System | Linux 7.0.0-1021-aws, x86_64 | Windows Server 2025, 10.0.26100, x64 |
 | Python | 3.12.16 | 3.12.16 for the qualifiers; the first environment step reports 3.12.10 |
 | Git | 2.56.1 | 2.56.1.windows.2; the Desktop checks use the Git of GitHub Desktop 4.0.1 |
 | Test volume | ext4 | NTFS |
@@ -35,9 +35,9 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 | Requirement | Evidence in the run | Status |
 | --- | --- | --- |
 | Python 3.12 | Environment step of both jobs | PASS |
-| Linux regression | `run_suite.py`: 424 tests, 395 passed, 0 failed, 29 skipped | PASS |
-| Windows runtime | `run_suite.py`: 424 tests, 394 passed, 0 failed, 30 skipped | PASS |
-| Actual NTFS | `qualify_windows_ntfs.py`: 84 tests ran on NTFS with real junctions and Job Objects. It fails on a skipped mandatory test. | PASS |
+| Linux regression | `run_suite.py`: 442 tests, 413 passed, 0 failed, 29 skipped | PASS |
+| Windows runtime | `run_suite.py`: 442 tests, 412 passed, 0 failed, 30 skipped | PASS |
+| Actual NTFS | `qualify_windows_ntfs.py`: 102 tests ran on NTFS with real junctions and Job Objects. It fails on a skipped mandatory test. | PASS |
 | Job Object and process tree | The same step and `test_windows_process`; on Linux `test_linux_process` | PASS |
 | Real GitHub Desktop | `qualify_github_desktop.py package`: the window of the published Desktop 4.0.1 receives the folder from Bridge, shows the right repository, branch and changes, and makes the commit | PASS |
 | Desktop Git without another Git | `qualify_desktop_git.py`: a normal round and both Candidates | PASS |
@@ -45,6 +45,7 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 | Exact baseline, end to end | `qualify_candidate_lifecycles.py --reference`: one mission on `78cf41866b11bb9d18804b8e66c988fcbd6241a5` as Mission and as Patch Candidate, 26 files each | PASS |
 | Interruptions | The same script ends the process at six points of each lifecycle | PASS |
 | Operational package | `qualify_delivery.py` (21 files against the commit) and two rounds with the extracted Handoff | PASS |
+| Recovery keeps to the recorded repository | `test_repository_identity`, 18 tests on both platforms, on Windows also in the NTFS step. A second process keeps replacing the repository. Ubuntu: 196 replacements. Windows: 315 and 201 replacements, and every attempt on a held directory was refused. The replacement was never changed. The defect in the earlier code was reproduced on Linux only. | PASS, with the limits of the [race boundary record](../audits/linux-filesystem-race-boundaries.md) |
 | FND-10 to FND-14 | [Individual dispositions](../audits/fnd-10-to-fnd-14.md) | All five MITIGATED, with limits |
 
 ## 4. Skipped tests
