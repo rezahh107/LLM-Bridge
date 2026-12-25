@@ -6,15 +6,16 @@ Only this file asserts a gate. Each result names the commit and the run that pro
 
 - Repository: `rezahh107/LLM-Bridge`, [PR #11](https://github.com/rezahh107/LLM-Bridge/pull/11)
 - Base: `3fd555637174b29c74d5f3a7a3f1755427907254`
-- **Qualified implementation commit:** `b5c2a8485a01b4a0243894901d15ab47e4427a5c`
-- **Run:** [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (tree `dbfa392740f0fc3de2dca30e0da924a1deec8dbe`).
-- **Later changes: PENDING.** The changes after `b5c2a84` affect code, tests and the package: repository lock, recovery, path containment, handoff receipt, usable Candidate states and the Windows Job and drive checks. **No CI run has tested them.** They were tested on Linux only. Sections 2 to 4 do not apply to them, and the Windows results in particular must be repeated.
+- **Qualified implementation commit:** `eed486828fb2c19a76341a12cbc2e57326cc8b7b`
+- **Run:** [51807864321](https://github.com/rezahh107/LLM-Bridge/actions/runs/51807864321), workflow `Verify`. A pull request run tests GitHub's merge of this commit into the base. The base is an ancestor, so the tested files are exactly the files of the commit (both have the tree `5db8edcdbdba6f76b838ea1837d8a90d9b2b93a7`).
+- **Later commits:** the commit that records this result changes only this file.
+- **Earlier green run:** [51605600765](https://github.com/rezahh107/LLM-Bridge/actions/runs/51605600765) for `b5c2a84`, before the repository lock, path containment, receipt and Windows changes.
 - **Release commit:** it needs its own green run. A commit cannot contain its own result: see the checks of PR #11 for its last commit. The Release workflow refuses a `main` commit without a successful run on both platforms.
 
 | Environment | Ubuntu | Windows |
 | --- | --- | --- |
 | System | Linux 7.0.0-1024-azure, x86_64 | Windows Server 2025, 10.0.26100, x64 |
-| Python | 3.12.16 | 3.12.16 |
+| Python | 3.12.16 | 3.12.16 for the qualifiers; the first environment step reports 3.12.10 |
 | Git | 2.56.1 | 2.56.1.windows.2; the Desktop checks use the Git of GitHub Desktop 4.0.1 |
 | Test volume | ext4 | NTFS |
 | User | not root | hosted runner account |
@@ -34,9 +35,9 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 | Requirement | Evidence in the run | Status |
 | --- | --- | --- |
 | Python 3.12 | Environment step of both jobs | PASS |
-| Linux regression | `run_suite.py`: 357 tests, 330 passed, 0 failed, 27 skipped | PASS |
-| Windows runtime | `run_suite.py`: 357 tests, 331 passed, 0 failed, 26 skipped | PASS |
-| Actual NTFS | `qualify_windows_ntfs.py`: 83 tests ran on NTFS with real junctions and Job Objects. It fails on a skipped mandatory test. | PASS |
+| Linux regression | `run_suite.py`: 412 tests, 383 passed, 0 failed, 29 skipped | PASS |
+| Windows runtime | `run_suite.py`: 412 tests, 382 passed, 0 failed, 30 skipped | PASS |
+| Actual NTFS | `qualify_windows_ntfs.py`: 84 tests ran on NTFS with real junctions and Job Objects. It fails on a skipped mandatory test. | PASS |
 | Job Object and process tree | The same step and `test_windows_process`; on Linux `test_linux_process` | PASS |
 | Real GitHub Desktop | `qualify_github_desktop.py package`: the window of the published Desktop 4.0.1 receives the folder from Bridge, shows the right repository, branch and changes, and makes the commit | PASS |
 | Desktop Git without another Git | `qualify_desktop_git.py`: a normal round and both Candidates | PASS |
@@ -50,8 +51,8 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 
 `tests/run_suite.py` accepts only an exact list of reasons per platform and fails on any other skip. No test was missing, and no skip was unexpected.
 
-- **Ubuntu, 27 skipped:** 25 tests need Windows (Job Objects, NTFS, share modes) and run in the Windows job. 2 need a Tk display and run there too.
-- **Windows, 26 skipped:** all need Linux or POSIX (child subreaper, `renameat2`, mounts, ACLs, modes, symlinks) and run in the Ubuntu job. Real NTFS junctions replace the symlink tests of Candidate state.
+- **Ubuntu, 29 skipped:** 27 tests need Windows (Job Objects, NTFS, share modes) and run in the Windows job. 2 need a Tk display and run there too.
+- **Windows, 30 skipped:** all need Linux or POSIX (child subreaper, `renameat2`, mounts, ACLs, modes, symlinks) and run in the Ubuntu job. Real NTFS junctions replace the symlink tests of Candidate state.
 
 ## 5. Limits of this evidence
 
@@ -59,6 +60,7 @@ Release ready does not mean released. Merge, tag and publication stay with the O
 - XFS and Btrfs are accepted but **NOT RUN**. ReFS and network drives are refused, including mapped ones. The refusal of a mapped drive is tested with a scripted drive type only; a real one is **NOT RUN**.
 - Power loss is **NOT RUN**. The tests end processes, not the machine.
 - Hosted runners are Windows Server and x64. Windows on ARM and client editions are **NOT RUN**.
+- The tests that follow leftover Git processes of a Sync by their marker exist only on Linux. On Windows, the process death tests cover Sync with a Job Object.
 - Sync keeps its earlier trust boundary and Git route. It is regression-tested only.
 
 ## 6. Adverse results on the way
