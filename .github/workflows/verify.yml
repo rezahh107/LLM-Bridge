@@ -1,197 +1,57 @@
 name: Verify
 on:
   push:
-    branches: [main, feat/v0.4.5-hybrid-candidate-lifecycle]
+    branches:
+      - main
+      - 'stage/**'
+      - feat/v0.4.5-hybrid-candidate-lifecycle
+      - feat/v0.5.0-minimal-native-exchange
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env:
-      PYTHONUTF8: '1'
+  verify_ubuntu:
+    uses: ./.github/workflows/verify-platform.yml
+    with:
+      platform: ubuntu
+      runner: ubuntu-latest
+  verify_windows:
+    uses: ./.github/workflows/verify-platform.yml
+    with:
+      platform: windows
+      runner: windows-latest
+  aggregate_ci_result:
+    needs: [verify_ubuntu, verify_windows]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # One standard-library file is enough, so there is no checkout and no setup.
+      - name: Classify both platforms and write the CI result
+        id: result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/ci_result.py?ref=$GITHUB_SHA" > ci_result.py
+          python3 ci_result.py aggregate --output ci-result.json
+      - name: Store the CI result
+        id: upload
+        if: ${{ !cancelled() && steps.result.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          persist-credentials: false
-          fetch-depth: 0  # The exact v0.4.5 baseline commit is a qualification input.
-      - name: Remove checkout-only temporary credential includes before isolated Git
-        shell: pwsh
-        run: |
-          $root = $env:GITHUB_WORKSPACE
-          $git = (Get-Command git -ErrorAction Stop).Source
-          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
-          $prefix = $temp + [IO.Path]::DirectorySeparatorChar
-          $keyOutput = @(& $git -C $root config --local --no-includes --name-only --get-regexp '^[Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff]\.gitdir:')
-          $keyExit = $LASTEXITCODE
-          if ($keyExit -notin @(0, 1)) { throw 'Unable to inspect checkout-local includeIf configuration.' }
-
-          $records = @()
-          $credentialFiles = @()
-          foreach ($key in $keyOutput) {
-            Write-Output "Found checkout-generated include key: $key"
-            $values = @(& $git -C $root config --local --no-includes --get-all $key)
-            if ($LASTEXITCODE -ne 0 -or $values.Count -eq 0) {
-              throw 'Unable to read an includeIf value without following included configuration.'
-            }
-            foreach ($value in $values) {
-              $normalized = ([string]$value).Replace('\', '/')
-              $name = [IO.Path]::GetFileName($normalized)
-              if ($name -notmatch '^git-credentials-[0-9a-f-]+\.config$') {
-                throw 'An includeIf entry is not a recognized temporary checkout credential route; refusing to remove it.'
-              }
-              if ($normalized.StartsWith('/github/runner_temp/', [StringComparison]::OrdinalIgnoreCase)) {
-                if ($normalized.Substring('/github/runner_temp/'.Length) -ne $name) {
-                  throw 'Unexpected container credential path.'
-                }
-              } else {
-                $fullPath = [IO.Path]::GetFullPath([string]$value)
-                if (-not $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-                  throw 'A checkout credential path resolves outside RUNNER_TEMP; refusing to remove it.'
-                }
-                $credentialFiles += $fullPath
-              }
-            }
-            $records += [pscustomobject]@{ Key = [string]$key }
-          }
-
-          foreach ($record in $records) {
-            & $git -C $root config --local --no-includes --unset-all $record.Key
-            if ($LASTEXITCODE -ne 0) { throw 'Unable to remove a verified temporary checkout credential include.' }
-          }
-          foreach ($path in ($credentialFiles | Select-Object -Unique)) {
-            if (Test-Path -LiteralPath $path -PathType Leaf) {
-              Remove-Item -LiteralPath $path -Force
-            }
-          }
-
-          $remaining = @(& $git -C $root config --local --no-includes --name-only --get-regexp '^[Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff]\.gitdir:')
-          $remainingExit = $LASTEXITCODE
-          if ($remainingExit -eq 0 -or $remainingExit -notin @(0, 1)) {
-            throw 'Unrecognized checkout-local includeIf configuration remains; isolated Git must reject it.'
-          }
-          Write-Output "Removed $($records.Count) verified temporary checkout credential include entries; no other includeIf configuration was changed."
-          exit 0
-      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
-      - name: Record the qualification environment
-        shell: pwsh
-        run: |
-          uv run --locked python -c "import platform, sys; assert sys.version_info[:2] == (3, 12); print(platform.platform(), 'Python', platform.python_version())"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git --version
-          if ($env:RUNNER_OS -eq 'Windows') {
-            foreach ($path in @([IO.Path]::GetTempPath(), $env:RUNNER_TEMP)) {
-              $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
-              Write-Output "$path is on $($drive.DriveFormat)"
-              if ($drive.DriveFormat -ne 'NTFS') { throw 'Windows qualification requires NTFS.' }
-            }
-          } else {
-            uname -srm
-            findmnt --noheadings --output FSTYPE,OPTIONS --target /tmp
-          }
-      - name: Qualify the exact operational ZIP and independently extracted Handoff
+          name: ${{ steps.result.outputs.name }}
+          path: ci-result.json
+          if-no-files-found: error
+      - name: Fail unless the execution is complete, passed and stored
+        if: ${{ always() }}
         env:
-          UV_PYTHON_PREFERENCE: only-managed
-        shell: pwsh
-        run: |
-          $head = $env:GITHUB_SHA
-          $version = uv run --locked python -c "import tomllib; print(tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']['version'])"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dist = Join-Path $env:RUNNER_TEMP 'Bridge Distribution'
-          uv run --locked python scripts/release_package.py build "v$version" $head $dist
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = Join-Path $dist "LLM-Bridge-v$version-Windows.zip"
-          uv run --locked python tests/qualify_delivery.py $zip $head --operational --repository $env:GITHUB_WORKSPACE
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mode = @()
-          if ($env:RUNNER_OS -eq 'Windows') { $mode = @('--gui') }
-          $result = uv run --locked python tests/qualify_operation.py $zip $head @mode 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-          if ($env:RUNNER_OS -eq 'Windows') {
-            $destination = Join-Path $env:RUNNER_TEMP 'Bridge Qualification'
-            Expand-Archive -LiteralPath $zip -DestinationPath $destination
-            $stable = Join-Path $destination "LLM-Bridge-v$version"
-            & (Join-Path $stable 'Launch.cmd') --smoke
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
-          }
-          "BRIDGE_ZIP=$zip" >> $env:GITHUB_ENV
-          $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
-      - name: Exchange using the published GitHub Desktop Git without PATH Git
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
-          $url = 'https://github.com/desktop/desktop/releases/download/release-4.0.1/GitHubDesktop-4.0.1-x64-full.nupkg'
-          $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
-          curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "BRIDGE_DESKTOP=$package" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "BRIDGE_DESKTOP_SHA256=$sha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-      - name: Hand over, review and commit in the window of the published GitHub Desktop
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $result = uv run --locked python tests/qualify_github_desktop.py package $env:BRIDGE_DESKTOP $env:BRIDGE_STABLE $env:BRIDGE_DESKTOP_SHA256 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-      - name: Qualify both Candidate lifecycles and the exact baseline from the operational ZIP
-        shell: pwsh
-        run: |
-          $result = uv run --locked python tests/qualify_candidate_lifecycles.py $env:BRIDGE_ZIP $env:GITHUB_SHA --reference $env:GITHUB_WORKSPACE 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
-            exit $exit
-          }
-      - name: Qualify native NTFS and Job Object behaviour without skips
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $result = uv run --locked python tests/qualify_windows_ntfs.py 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|MANDATORY|The test volume)' |
-              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
-            exit $exit
-          }
-      - name: Run the complete suite and refuse unexpected skips
-        if: ${{ !cancelled() }}
-        env:
-          BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
-        shell: pwsh
-        run: |
-          $result = uv run --locked python tests/run_suite.py 2>&1
-          $exit = $LASTEXITCODE
-          $result | Write-Output
-          if ($exit -ne 0) {
-            $result | Select-String '^(FAIL:|AssertionError:|ValueError:|SUITE )' |
-              Select-Object -Last 9 | ForEach-Object { Write-Output "::error::$($_.Line)" }
-            exit $exit
-          }
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: python3 ci_result.py gate ci-result.json --upload "$UPLOAD"
