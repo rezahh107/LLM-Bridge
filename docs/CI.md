@@ -14,7 +14,7 @@ Each step is separate evidence. A later one never follows from an earlier one.
 1. **Qualification.** Each platform job runs its steps. The step ids in `verify-platform.yml` and `STEPS` in `ci_result.py` are the same list.
 2. **Result.** The last job runs even if a platform failed. It checks the evidence, classifies it and writes `ci-result.json` and the summary page.
 3. **Upload.** The file is stored as the only artifact of the run: `ci-result_<7 digits of the commit>_a<attempt>`.
-4. **Gate.** The last step makes the run red unless the result is complete, passed and stored. It never changes the result.
+4. **Gate.** The last step checks the whole contract again and makes the run red unless the result is valid, complete, passed and stored. It never changes the result.
 5. **Readback and decision.** A Consumer downloads the artifact and decides. HOLD is a decision of a Consumer, not an outcome.
 
 The last job needs one file, so it reads `ci_result.py` of the tested commit through the GitHub API instead of a checkout. Only that step has a token, and it runs no project code. A pull request can change `ci_result.py` too, so the steps that run it have none.

@@ -30,8 +30,13 @@ BINARY_PROBE = 8000  # Git looks for a NUL in the same number of leading bytes.
 CI_DIRECTORIES = (".github/workflows/", ".github/actions/", "ci/", ".circleci/", ".buildkite/", ".woodpecker/")
 CI_FILES = {".gitlab-ci.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "jenkinsfile", ".travis.yml",
             "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml"}
-# Written so that Python and Git's extended regular expressions read it alike.
+# Written so that Python and Git's extended regular expressions read it alike. These forms almost never
+# occur in ordinary code. ci_result.SECRETS also has "://user:password@" and "password=", but only to
+# redact short messages: here a match refuses a transfer, and normal code, tests and documentation
+# are full of both. The history of Bridge itself has such URLs and could not be bundled any more.
 CREDENTIAL_PATTERN = ("gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60}|AKIA[0-9A-Z]{16}"
+                      "|xox[abeprs]-[0-9]+-[0-9A-Za-z-]{20,}"
+                      "|eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{20,}"
                       "|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----")
 CREDENTIAL = re.compile(CREDENTIAL_PATTERN.encode("ascii"))
 

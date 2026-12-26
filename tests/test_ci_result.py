@@ -389,6 +389,25 @@ class Finalization(unittest.TestCase):
         self.assertEqual(self.gate(combine(job("ubuntu", "failure", uv="failure"), job("windows"))), 1)
         self.assertEqual(self.gate(combine(None, job("windows"))), 1)
         self.assertEqual(self.gate({**passing(), "execution_state": "incomplete"}), 1)
+        run = {**RUN, "event": "pull_request", "branch": "12/merge", "pr_number": 12, "base_sha": OTHER,
+               "head_sha": "d" * 40}
+        compatible = combine(job("ubuntu", run=run), job("windows", run=run), run)
+        self.assertEqual(self.gate(compatible), 0)
+        self.assertEqual(self.gate(combine(job("ubuntu", "failure", run=run, suite="failure", tests=FAILED),
+                                           job("windows", run=run), run)), 1)
+        # A complete PASS is not enough: every required field must be there and agree.
+        for good, extra in ((passing(), ("branch",)), (compatible, ("pr_number", "base_sha", "merge_commit_sha"))):
+            for key in ("schema", "head_sha", "checkout_sha", "event", "run_id", "run_attempt", "finished_at",
+                        "platforms", *extra):
+                for bad in ({name: value for name, value in good.items() if name != key}, {**good, key: None}):
+                    with self.subTest(schema=good["schema"], key=key):
+                        self.assertEqual(self.gate(bad), 1)
+            for key in ("tests", "package", "environment", "evidence", "checkout_sha"):
+                bad = copy.deepcopy(good)
+                bad["platforms"]["windows"][key] = None
+                with self.subTest(schema=good["schema"], platform=key):
+                    self.assertEqual(self.gate(bad), 1)
+        self.assertEqual(self.gate({**compatible, "merge_commit_sha": OTHER}), 1)
         self.path.unlink()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ci_result.main(["gate", str(self.path), "--upload", "success"]), 1)

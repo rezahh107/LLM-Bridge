@@ -50,7 +50,7 @@ SHA1, SHA256 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
 PACKAGE_NAME = re.compile(r"LLM-Bridge-v[0-9.]+-Windows\.zip")
 SAFE_TEXT = re.compile(r"[\w .,:;()/+@#=\[\]'\"!?-]{1,300}")
 SECRETS = re.compile(
-    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|-----BEGIN|xox[abpr]-[\w-]{8,}"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|-----BEGIN|xox[abeprs]-[\w-]{8,}"
     r"|eyJ[\w-]{8,}\.[\w-]{8,}\.|://[^/\s:@]+:[^/\s@]+@"
     r"|(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[=:]\s*\S+", re.IGNORECASE)
 MAX_FAILURES = 20
@@ -313,9 +313,14 @@ def gate(path: Path, upload: str) -> list[str]:
     try:
         document = json.loads(path.read_bytes())
         state, outcome = document["execution_state"], document["outcome"]
+        supplemental = document["schema"] == SUPPLEMENTAL
     except (OSError, ValueError, KeyError, TypeError):
         return ["No CI result was written."]
     problems = []
+    try:
+        (validate_compatibility if supplemental else validate)(document)
+    except EvidenceError as error:
+        problems.append(f"The result is invalid. {error}")
     if state != "complete":
         problems.append(f"The execution is {state}.")
     if outcome != "PASS":
@@ -345,7 +350,27 @@ def validate(document: object) -> dict[str, object]:
             raise EvidenceError(f"The result is {document['schema']!r}, not the reference contract {REFERENCE}.")
         if document["event"] not in REFERENCE_EVENTS or not isinstance(document["branch"], str):
             raise EvidenceError("The result does not belong to a reference event.")
-        if not SHA1.fullmatch(document["head_sha"]) or not (_count(document["run_id"]) and _count(document["run_attempt"])):
+    except (KeyError, TypeError, AttributeError) as error:
+        raise EvidenceError("The result is incomplete or malformed.") from error
+    return _validate_execution(document, "head_sha")
+
+
+def validate_compatibility(document: object) -> dict[str, object]:
+    """Check the result of a pull request as completely. No Consumer accepts it as a reference."""
+    try:
+        if (document["schema"] != SUPPLEMENTAL or document["event"] != "pull_request"
+                or not _count(document["pr_number"])
+                or not all(SHA1.fullmatch(document[key]) for key in ("base_sha", "head_sha"))):
+            raise EvidenceError("The identity of the pull request is malformed.")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise EvidenceError("The result is incomplete or malformed.") from error
+    return _validate_execution(document, "merge_commit_sha")
+
+
+def _validate_execution(document: dict[str, object], tested: str) -> dict[str, object]:
+    """Check what both contracts share. ``tested`` names the field with the commit that the jobs ran."""
+    try:
+        if not SHA1.fullmatch(document[tested]) or not (_count(document["run_id"]) and _count(document["run_attempt"])):
             raise EvidenceError("The identity of the result is malformed.")
         timestamp(document["finished_at"])
         state, outcome = document["execution_state"], document["outcome"]
@@ -356,14 +381,14 @@ def validate(document: object) -> dict[str, object]:
         if document["platforms"].keys() != set(PLATFORMS):
             raise EvidenceError("The result does not have exactly both platforms.")
         for name, item in document["platforms"].items():
-            _validate_platform(name, item, state, outcome, document["head_sha"])
+            _validate_platform(name, item, state, outcome, document[tested])
         phases = {entry["phase"] for item in document["platforms"].values() for entry in item["failures"]}
         if (outcome == "TEST_FAILED" and not phases & {"build", "test"}
                 or outcome == "INFRA_FAILED" and phases != {"setup"} or outcome == "PASS" and phases):
             raise EvidenceError("The recorded failures do not explain the outcome.")
         if outcome == "PASS":
             packages = [document["platforms"][name]["package"] for name in PLATFORMS]
-            if packages[0] != packages[1] or document["checkout_sha"] != document["head_sha"]:
+            if packages[0] != packages[1] or document["checkout_sha"] != document[tested]:
                 raise EvidenceError("The passing platforms differ in package or commit.")
     except (KeyError, TypeError, AttributeError) as error:
         raise EvidenceError("The result is incomplete or malformed.") from error

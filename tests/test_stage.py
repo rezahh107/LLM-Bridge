@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import bridge
+import ci_result
 from candidate_fixtures import git, tree
 import stage_lifecycle
 import stage_package
@@ -426,7 +427,7 @@ class Preconditions(StageCase):
 
     def test_a_manifest_carries_no_credential_and_only_valid_text(self):
         secret = "ghp_" + "a1B2" * 9
-        key = "-----BEGIN RSA PRIVATE KEY-----"
+        key = "-----BEGIN RSA PRIVATE" + " KEY-----"  # Assembled, so that this file has no match itself.
         for manifest in ({"commit": f"use {secret}"}, {"note": [{"deep": key}]}, {secret: 1}):
             self.rejected("CREDENTIAL_FOUND", self.make(ALPHA, manifest=manifest))
             with self.assertRaisesRegex(bridge.Rejected, "CREDENTIAL_FOUND"):
@@ -444,6 +445,19 @@ class Preconditions(StageCase):
         self.apply(self.make({"new.txt": ("A", secret.encode())}), notify=notices.append)
         self.assertIn("new.txt", notices[0])
         self.assertNotIn(secret, "".join(notices))
+
+    def test_credential_forms_are_precise(self):
+        """The samples are assembled, so that this file does not look like it has a credential itself."""
+        slack = "xoxb-" + "123456789012-" + "a1B2" * 6
+        token = ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0In0", "aB3_" * 8))
+        for sample in (slack, slack.replace("xoxb", "xoxp"), token, f"Authorization: Bearer {token}"):
+            self.assertEqual(stage_package.credential_parts({"a": f"x = '{sample}'".encode()}), ["a"], sample)
+        for ordinary in ("xoxb-your-token-goes-right-here-please", "xoxb-1234", "eyJhbGciOiJIUzI1NiJ9",
+                         token.rsplit(".", 1)[0], token.replace(".eyJ", ".abc"), "password=hunter2",
+                         "api_key: str = os.environ['KEY']", "postgres://user:password@localhost/db"):
+            self.assertEqual(stage_package.credential_parts({"a": ordinary.encode()}), [], ordinary)
+        for sample in (slack, token, "ghp_" + "a1B2" * 9, "AKIA" + "A" * 16, "-----BEGIN PRIVATE" + " KEY-----"):
+            self.assertRegex(sample, ci_result.SECRETS)  # A CI result redacts at least the same forms.
 
     def test_ci_files_need_an_approved_key(self):
         guarded = (".github/workflows/ci.yml", ".github/actions/x/action.yml", "ci/run.sh", ".circleci/config.yml",
@@ -752,6 +766,21 @@ class DirectCandidate(StageCase):
         with counted, self.assertRaisesRegex(bridge.Rejected, "CANDIDATE_MISMATCH"):
             self.push_candidate()
         self.assertEqual((sent, self.remote()), ([], self.head))
+
+    def test_a_local_commit_after_the_candidate_stops_the_push(self):
+        """origin has not moved, but the push would make the local branch and origin diverge."""
+        head = self.head
+        candidate = self.create(self.make(ALPHA))
+        self.commit({"keep.txt": b"later\n"}, "local work")
+        before = self.everything()
+        sent, counted = self.pushes()
+        with counted, self.assertRaisesRegex(bridge.Rejected, "LOCAL_BRANCH_MOVED"):
+            self.push_candidate()
+        self.assertEqual((sent, self.remote(), self.everything()), ([], head, before))
+        # On top of the Candidate the same work does not diverge, and only the Candidate is pushed.
+        git(self.repo, "reset", "-q", "--hard", candidate.commit)
+        self.commit({"keep.txt": b"later\n"}, "local work")
+        self.assertEqual((self.push_candidate().status, self.remote()), ("PUSHED", candidate.commit))
 
     def test_a_candidate_that_could_not_be_kept_is_not_recorded(self):
         execute = self.runtime.execute

@@ -118,7 +118,7 @@ The Expected Tree is computed with a temporary index. The index of the checkout 
 
 ## Candidate commit
 
-`git.candidate` in the [general exchange](EXCHANGE.md) builds the commit of a Stage Mission without the checkout. The same checks apply. The commit uses the Owner's Git name and email address, and `refs/bridge/stage/<Stage-ID>` keeps it. The stage record names this commit. Before it contacts `origin`, `git.push` checks the commit against the record. If they do not agree, for example after an interruption, it reports `CANDIDATE_NOT_RECORDED` or `CANDIDATE_MISMATCH` and pushes nothing. Build the Candidate again then.
+`git.candidate` in the [general exchange](EXCHANGE.md) builds the commit of a Stage Mission without the checkout. The same checks apply. The commit uses the Owner's Git name and email address, and `refs/bridge/stage/<Stage-ID>` keeps it. The stage record names this commit. Before it contacts `origin`, `git.push` checks the commit against the record. If they do not agree, for example after an interruption, it reports `CANDIDATE_NOT_RECORDED` or `CANDIDATE_MISMATCH` and pushes nothing. Build the Candidate again then. If the local stage branch got another commit after the Candidate was built, it reports `LOCAL_BRANCH_MOVED` and pushes nothing, because the branch and `origin` would diverge.
 
 `git.push` pushes it to `stage/<Stage-ID>` without force. Only when `origin` reports that commit does Bridge update the same stage record. After a timeout it reads `origin` once and never pushes again by itself.
 
@@ -131,6 +131,6 @@ A classic Snapshot of another branch has the extra field `unpushed: true` if HEA
 ## Limits
 
 - Stages need a repository with SHA-1 commit identifiers and a remote named `origin` with the branch `main`.
-- Bridge recognizes common credential forms in every part of a Snapshot and in the files of a mission, and warns about them. An exchange refuses to send such a Snapshot. Bridge cannot find every secret. Review a Snapshot before you share it.
+- Bridge recognizes tokens of GitHub, AWS and Slack, JSON Web Tokens and private keys in every part of a Snapshot and in the files of a mission, and warns about them. An exchange refuses to send such a Snapshot. Passwords in a URL and forms such as `password=` are not recognized on purpose, because ordinary code and tests are full of them. Bridge cannot find every secret. Review a Snapshot before you share it.
 - Line-ending rules must be in `.gitattributes`. If only `core.autocrlf` converts a file, Bridge reports it as an uncommitted change, as in earlier versions.
 - The record is local. A new clone starts without it.

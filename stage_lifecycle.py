@@ -698,6 +698,12 @@ def confirm_candidate(reader: Reader, common: Path, state: dict[str, object], br
     if verdict.check["result"] == "MISMATCH":
         raise Rejected("CANDIDATE_MISMATCH: The Candidate commit does not match the stage record. "
                        "Nothing was pushed. " + verdict.check["reason"])
+    # Local work after the Candidate would diverge from the branch on origin. A branch that already
+    # has the Candidate cannot.
+    local = reader.reference("refs/heads/" + branch)
+    if local is None or [local] != reader.parents(commit) and not reader.ancestor(commit, local):
+        raise Rejected(f"LOCAL_BRANCH_MOVED: Your local {branch} is no longer at the base of the Candidate. "
+                       "Nothing was pushed. Undo the later commit, or ask for a mission on the new HEAD.")
 
 
 def _push_once(repo: Path, commit: str, branch: str, lock: bridge.MutationLock) -> tuple[str, str]:

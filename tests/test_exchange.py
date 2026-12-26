@@ -512,16 +512,19 @@ class Execution(StageCase):
 
     def test_a_bundle_never_carries_a_removed_credential(self):
         start = self.head
-        for clean_up in ("content", "message"):
-            if clean_up == "content":
-                self.commit({"old.txt": b"a\0b\n" + SECRET.encode() + b"\n"})
+        slack = "xoxb-" + "123456789012-" + "a1B2" * 6
+        token = ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0In0", "aB3_" * 8))
+        for secret in (SECRET, slack, token, None):  # Git must read the pattern like Python does.
+            clean_up = "content" if secret else "message"
+            if secret:
+                self.commit({"old.txt": b"a\0b\n" + secret.encode() + b"\n"})
                 last = self.commit({"old.txt": None}, "removed again")
             else:
                 last = self.commit({}, f"use {SECRET}")
-            self.commit({"a.txt": clean_up.encode()})
+            self.commit({"a.txt": str(self.head).encode()})
             # Git writes the subject of the excluded commit into the bundle, so that one stays refused.
-            after = self.commit({"keep.txt": clean_up.encode()})
-            self.commit({"keep.txt": b"more " + clean_up.encode()})
+            after = self.commit({"keep.txt": str(self.head).encode()})
+            self.commit({"keep.txt": b"more"})
             for since, expected in ((None, "FAILED"), (start, "FAILED"), (after, "OK"),
                                     (last, "OK" if clean_up == "content" else "FAILED")):
                 _, results = self.run_exchange([{"id": "a", "op": "git.bundle", "args": {"since": since} if since else {}}])
