@@ -28,13 +28,18 @@ PACKAGE = {"name": "LLM-Bridge-v0.5.0-Windows.zip", "sha256": "c" * 64}
 
 def suite(passed=5, failed=0, skipped=1, *, missing=0, invalid=0, problems=(), accepted=None, **changes):
     counts = {"passed": passed, "failed": failed, "skipped": skipped, "missing": missing, "invalid": invalid}
+    skips = sum(item["result"] == "unexpected skip" for item in problems)
     if accepted is None:
         accepted = not (failed or missing or invalid or problems) and passed > 0
     return {"schema": "suite-result/1", "total": sum(counts.values()), **counts,
-            "unexpected_skips": 0, "problems": list(problems), "accepted": accepted, **changes}
+            "unexpected_skips": skips, "problems": list(problems), "accepted": accepted, **changes}
 
 
-def job(name, result="success", *, run=RUN, tests=None, built=PACKAGE, raw_suite=None, measured=HEAD, **steps):
+ENVIRONMENT = {"os": "Linux-6", "python": "3.12.1", "git": "git version 2.50", "uv": "uv 0.11"}
+
+
+def job(name, result="success", *, run=RUN, tests=None, built=PACKAGE, raw_suite=None, measured=HEAD,
+        environment_values=ENVIRONMENT, **steps):
     """The needs entry of one platform job. ``steps`` overrides single outcomes."""
     outcomes = {}
     stopped = False
@@ -44,7 +49,7 @@ def job(name, result="success", *, run=RUN, tests=None, built=PACKAGE, raw_suite
         outcomes[step] = outcome
     outputs = {step: {} for step in outcomes}
     outputs["identity"] = {"checkout_sha": measured}
-    outputs["environment"] = {"os": "Linux-6", "python": "3.12.1", "git": "git version 2.50", "uv": "uv 0.11"}
+    outputs["environment"] = dict(environment_values)
     if outcomes["package"] == "success":
         outputs["package"] = built
     if outcomes["suite"] in ("success", "failure"):
@@ -77,6 +82,20 @@ class Runner(unittest.TestCase):
                 (["passed", "skipped: a"], "invalid"), (["skipped: "], "invalid"), (["skipped"], "invalid"),
                 ("passed", "invalid"), (None, "invalid"), ([None], "invalid")):
             self.assertEqual(run_suite.classify(outcomes), expected, outcomes)
+        allowed = "skipped: " + next(iter(run_suite.allowed_skips()))
+        for outcomes in ([allowed, "skipped: hidden"], ["skipped: hidden", allowed], [allowed, allowed, "skipped: hidden"]):
+            self.assertEqual(run_suite.classify(outcomes), "skipped: hidden")
+        self.assertEqual(run_suite.classify([allowed, allowed]), allowed)
+
+    def test_a_second_skip_of_one_test_is_not_hidden(self):
+        reason = next(iter(run_suite.allowed_skips() - {"requires a Tk display"}))
+        source = ("class T(unittest.TestCase):\n    def test_ok(self): pass\n    def test_a(self):\n"
+                  "        for reason in ({!r}, {!r}):\n            with self.subTest(reason): self.skipTest(reason)\n")
+        code, found = self.run_real(source.format(reason, "a mandatory check could not run"))
+        self.assertEqual((code, found["accepted"], found["unexpected_skips"], found["problems"][0]["test"]),
+                         (1, False, 1, "test_small.T.test_a"))
+        code, found = self.run_real(source.format(reason, reason))
+        self.assertEqual((code, found["accepted"], found["skipped"]), (0, True, 1))
 
     def test_a_batch_needs_a_normal_exit_and_a_known_record(self):
         good = json.dumps([{"a": ["passed"], "b": ["failed"]}, {"a": 1.0, "b": 2}])
@@ -210,6 +229,10 @@ class Outcome(unittest.TestCase):
             job("ubuntu", tests={**good, "total": 99}), job("ubuntu", tests={**good, "passed": -1}),
             job("ubuntu", tests={**good, "passed": True}), job("ubuntu", tests={**good, "schema": "x"}),
             job("ubuntu", tests=suite(4, 1, accepted=True)), job("ubuntu", tests=FAILED),
+            job("ubuntu", tests={**good, "unexpected_skips": 1}), job("ubuntu", tests={**good, "unexpected_skips": None}),
+            job("ubuntu", tests={**good, "unexpected_skips": "0"}),
+            job("ubuntu", tests={key: value for key, value in good.items() if key != "unexpected_skips"}),
+            job("ubuntu", environment_values={}), job("ubuntu", environment_values={"os": "Linux", "python": "3"}),
             job("ubuntu", built={"name": "x", "sha256": "c" * 64}), job("ubuntu", built={}),
             job("ubuntu", built={**PACKAGE, "sha256": "short"}),
             job("ubuntu", measured=""), job("ubuntu", stage="skipped"), job("ubuntu", ntfs="success"),
@@ -231,7 +254,10 @@ class Outcome(unittest.TestCase):
 
     def test_a_decisive_failure_survives_other_damage(self):
         for broken in (job("ubuntu", "failure", suite="failure", raw_suite="{"),
-                       job("ubuntu", "failure", suite="failure", tests={**FAILED, "total": 1})):
+                       job("ubuntu", "failure", suite="failure", tests={**FAILED, "total": 1}),
+                       job("ubuntu", "failure", suite="failure", tests={**FAILED, "unexpected_skips": 9}),
+                       job("ubuntu", "failure", suite="failure", tests={**FAILED, "problems": []}),
+                       job("ubuntu", "failure", suite="failure", tests=suite(accepted=False))):
             document = combine(broken, job("windows"))
             self.assert_result(document, "complete", "TEST_FAILED")
             self.assertIsNone(document["platforms"]["ubuntu"]["tests"])
@@ -301,6 +327,41 @@ class Outcome(unittest.TestCase):
             bad["platforms"]["ubuntu"]["failures"][0]["message"] = message
             with self.assertRaises(ci_result.EvidenceError):
                 ci_result.validate(bad)
+
+
+    def test_a_consumer_accepts_no_pass_without_its_evidence(self):
+        ci_result.validate(passing())
+        secret = "ghp_" + "a1B2" * 9
+        for key, values in (
+                ("evidence", ("invalid", "missing", "", None, True)),
+                ("evidence_errors", (None, "x", ["something is wrong"], [5])),
+                ("environment", (None, {}, [], "Linux", {**ENVIRONMENT, "git": ""}, {**ENVIRONMENT, "extra": "x"},
+                                 {**ENVIRONMENT, "git": 5}, {**ENVIRONMENT, "git": "a\nb"}, {**ENVIRONMENT, "git": secret},
+                                 {name: value for name, value in ENVIRONMENT.items() if name != "uv"})),
+                ("package", (None, {**PACKAGE, "name": "other.zip"}, {**PACKAGE, "more": 1}, {"sha256": "c" * 64})),
+                ("job_result", ("failure", "cancelled", None)), ("checkout_sha", (None, OTHER)), ("tests", (None, {}))):
+            for value in values:
+                document = passing()
+                document["platforms"]["windows"][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ci_result.EvidenceError):
+                    ci_result.validate(document)
+            document = passing()
+            del document["platforms"]["windows"][key]
+            with self.subTest(missing=key), self.assertRaises(ci_result.EvidenceError):
+                ci_result.validate(document)
+
+    def test_every_result_of_the_producer_is_valid(self):
+        """The strict Consumer must still read every honest failure."""
+        broken = [job("ubuntu", "failure", suite="failure", tests=FAILED), job("ubuntu", "failure", uv="failure"),
+                  job("ubuntu", "cancelled"), job("ubuntu", raw_suite=""), job("ubuntu", environment_values={}), None,
+                  job("ubuntu", "failure", package="failure"), job("ubuntu", "failure", suite="failure", raw_suite="{")]
+        for number, item in enumerate(broken):
+            with self.subTest(number):
+                ci_result.validate(json.loads(ci_result.encode(combine(item, job("windows")))))
+        document = combine(broken[0], job("windows"))
+        document["platforms"]["windows"]["evidence"] = "missing"
+        with self.assertRaisesRegex(ci_result.EvidenceError, "no complete evidence"):
+            ci_result.validate(document)
 
 
 class Finalization(unittest.TestCase):
@@ -546,13 +607,23 @@ class Workflows(unittest.TestCase):
         self.assertIn("if: ${{ always() }}\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n", last)
         self.assertNotRegex(last, r"actions/checkout|setup-")
         steps = last.split("\n      - name: ")[1:]
-        self.assertEqual(len(steps), 3)
-        self.assertIn("ci_result.py aggregate", steps[0])
-        self.assertIn("actions/upload-artifact@", steps[1])
-        self.assertIn("if-no-files-found: error", steps[1])
-        self.assertIn("ci_result.py gate", steps[2])
-        self.assertIn("if: ${{ always() }}", steps[2])
-        self.assertIn("steps.upload.outcome", steps[2])
+        self.assertEqual(len(steps), 4)
+        self.assertIn("contents/ci_result.py?ref=$GITHUB_SHA", steps[0])
+        self.assertIn("ci_result.py aggregate", steps[1])
+        self.assertIn("actions/upload-artifact@", steps[2])
+        self.assertIn("if-no-files-found: error", steps[2])
+        self.assertIn("ci_result.py gate", steps[3])
+        self.assertIn("if: ${{ always() }}", steps[3])
+        self.assertIn("steps.upload.outcome", steps[3])
+
+    def test_tested_code_never_runs_beside_a_token(self):
+        """A pull request controls every file that Verify runs, also ci_result.py."""
+        steps = [step for workflow in (self.verify, self.platform) for step in workflow.split("\n      - name: ")[1:]]
+        with_token = [step for step in steps if re.search(r"GH_TOKEN|github\.token|secrets\.", step)]
+        self.assertEqual(len(with_token), 1)
+        self.assertNotRegex(with_token[0], r"\bpython|\buv\b|\./")
+        for workflow in (self.verify, self.platform):
+            self.assertNotRegex(workflow.split("steps:")[0], r"GH_TOKEN|github\.token|secrets\.")
 
     def test_every_action_is_pinned_and_verification_cannot_write(self):
         text = self.verify + self.platform + self.release

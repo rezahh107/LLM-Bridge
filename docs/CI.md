@@ -17,7 +17,7 @@ Each step is separate evidence. A later one never follows from an earlier one.
 4. **Gate.** The last step makes the run red unless the result is complete, passed and stored. It never changes the result.
 5. **Readback and decision.** A Consumer downloads the artifact and decides. HOLD is a decision of a Consumer, not an outcome.
 
-The last job needs one file, so it reads `ci_result.py` of the tested commit through the GitHub API instead of a checkout.
+The last job needs one file, so it reads `ci_result.py` of the tested commit through the GitHub API instead of a checkout. Only that step has a token, and it runs no project code. A pull request can change `ci_result.py` too, so the steps that run it have none.
 
 ## ci-result/2
 
@@ -57,7 +57,7 @@ An unknown value is `null`, never 0. The file is smaller than 50 KB. It has name
 | Contradictory evidence without its own failed step | `incomplete` | `null` |
 
 - `INFRA_FAILED` needs a failed setup step before any project code ran. A cancelled job or missing evidence is not an infrastructure failure.
-- `PASS` needs at least one executed test, no failed test, consistent counts and the same package bytes on both platforms. A finished test phase without an executed test is `TEST_FAILED`.
+- `PASS` needs at least one executed test, no failed test, no unexpected skip, consistent counts, a known environment and the same package bytes on both platforms. A Consumer checks this again and does not trust the outcome alone. A finished test phase without an executed test is `TEST_FAILED`.
 - Evidence of another run, attempt, event or commit is invalid. So **Re-run all jobs** gives a new complete result, but **Re-run failed jobs** gives an incomplete one.
 
 ## Choosing a reference

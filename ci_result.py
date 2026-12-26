@@ -26,6 +26,7 @@ import zipfile
 
 REFERENCE, SUPPLEMENTAL = "ci-result/2", "pr-compatibility/1"
 FILE_NAME = "ci-result.json"
+ENVIRONMENT = ("os", "python", "git", "uv")
 MAX_RESULT = 50 * 1024
 MAX_ARTIFACT = 1024 * 1024
 PLATFORMS = ("ubuntu", "windows")
@@ -46,6 +47,7 @@ STEPS = {
     "suite": ("test", None),
 }
 SHA1, SHA256 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
+PACKAGE_NAME = re.compile(r"LLM-Bridge-v[0-9.]+-Windows\.zip")
 SAFE_TEXT = re.compile(r"[\w .,:;()/+@#=\[\]'\"!?-]{1,300}")
 SECRETS = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|AKIA[0-9A-Z]{16}|-----BEGIN|xox[abpr]-[\w-]{8,}"
@@ -140,6 +142,8 @@ def platform_evidence(name: str, need: object, run: dict[str, object]) -> dict[s
             errors.append("The job reports success without: " + ", ".join(absent) + ".")
         if measured is None:
             errors.append("The tested commit is unknown.")
+        if (record["environment"] or {}).keys() != set(ENVIRONMENT):
+            errors.append("The environment of the job is unknown.")
         if record["tests"] is None or record["package"] is None:
             errors.append("The job reports success without its results.")
     elif result == "failure" and not project:
@@ -175,7 +179,7 @@ def _failure(code: str, phase: str, message: str) -> dict[str, str]:
 
 
 def _environment(values: dict[str, object]) -> dict[str, str] | None:
-    known = {key: redact(values[key], 120) for key in ("os", "python", "git", "uv") if values.get(key)}
+    known = {key: redact(values[key], 120) for key in ENVIRONMENT if values.get(key)}
     return known or None
 
 
@@ -183,7 +187,7 @@ def _package(values, built: bool, errors: list[str]) -> dict[str, str] | None:
     if not built:
         return None
     name, sha256 = values.get("name"), values.get("sha256")
-    if (not isinstance(name, str) or not re.fullmatch(r"LLM-Bridge-v[0-9.]+-Windows\.zip", name)
+    if (not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name)
             or not isinstance(sha256, str) or not SHA256.fullmatch(sha256)):
         errors.append("The identity of the built package is invalid.")
         return None
@@ -199,11 +203,16 @@ def _suite(raw: object, outcome: str | None, errors: list[str]):
         suite = json.loads(raw)
         counts = {key: suite[key] for key in ("total", "passed", "failed", "skipped", "missing", "invalid")}
         problems = [(item["test"], item["result"]) for item in suite["problems"]]
-        if suite["schema"] != "suite-result/1" or not all(map(_count, counts.values())):
+        unexpected = suite["unexpected_skips"]
+        if suite["schema"] != "suite-result/1" or not all(map(_count, (*counts.values(), unexpected))):
             raise ValueError
+        # Every count and every named problem must tell the same story.
+        faults = counts["failed"] + counts["missing"] + counts["invalid"] + unexpected
+        executed = counts["passed"] + counts["failed"]
         if (counts["total"] != sum(counts[key] for key in counts if key != "total")
                 or type(suite["accepted"]) is not bool or suite["accepted"] != (outcome == "success")
-                or suite["accepted"] and (problems or counts["failed"] or counts["missing"] or counts["invalid"])):
+                or (suite["accepted"] and faults) or (not suite["accepted"] and not faults and executed)
+                or unexpected > counts["skipped"] or len(problems) > faults or bool(problems) != bool(faults)):
             raise ValueError
     except (KeyError, TypeError, ValueError):
         errors.append("The test results are missing, malformed or contradictory.")
@@ -216,10 +225,8 @@ def _suite(raw: object, outcome: str | None, errors: list[str]):
         result = result if result in codes else "failed"
         name = test if isinstance(test, str) and re.fullmatch(r"[\w.]{1,200}", test) else "A test"
         failures.append(_failure(codes[result], "test", f"{name} ({result})"))
-    if counts["passed"] + counts["failed"] == 0:
+    if executed == 0:
         failures.append(_failure("NO_TEST_EXECUTED", "test", "The test phase finished without executing any test."))
-    if outcome == "failure" and not failures:
-        failures.append(_failure("STEP_FAILED", "test", "The step suite failed."))
     if counts["missing"] or counts["invalid"]:
         return None, failures  # The four public numbers cannot express an unknown result.
     return {key: counts[key] for key in ("total", "passed", "failed", "skipped")}, failures
@@ -349,7 +356,7 @@ def validate(document: object) -> dict[str, object]:
         if document["platforms"].keys() != set(PLATFORMS):
             raise EvidenceError("The result does not have exactly both platforms.")
         for name, item in document["platforms"].items():
-            _validate_platform(name, item, outcome, document["head_sha"])
+            _validate_platform(name, item, state, outcome, document["head_sha"])
         phases = {entry["phase"] for item in document["platforms"].values() for entry in item["failures"]}
         if (outcome == "TEST_FAILED" and not phases & {"build", "test"}
                 or outcome == "INFRA_FAILED" and phases != {"setup"} or outcome == "PASS" and phases):
@@ -363,7 +370,12 @@ def validate(document: object) -> dict[str, object]:
     return document
 
 
-def _validate_platform(name, item, outcome, head) -> None:
+def _plain(value: object, limit: int) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= limit and value.isprintable()
+            and not SECRETS.search(value))
+
+
+def _validate_platform(name, item, state, outcome, head) -> None:
     if item["job_result"] not in (*JOB_RESULTS, None) or item["checkout_sha"] not in (head, None):
         raise EvidenceError(f"The {name} job has an unknown result or tested another commit.")
     for entry in item["failures"]:
@@ -377,11 +389,22 @@ def _validate_platform(name, item, outcome, head) -> None:
     if tests is not None and (not all(_count(tests[key]) for key in ("total", "passed", "failed", "skipped"))
                               or tests["total"] != tests["passed"] + tests["failed"] + tests["skipped"]):
         raise EvidenceError(f"The test counts of {name} are inconsistent.")
-    if package is not None and not SHA256.fullmatch(package["sha256"]):
-        raise EvidenceError(f"The package of {name} has no exact hash.")
+    if package is not None and (package.keys() != {"name", "sha256"} or not PACKAGE_NAME.fullmatch(package["name"])
+                                or not SHA256.fullmatch(package["sha256"])):
+        raise EvidenceError(f"The package of {name} has no exact identity.")
+    environment, errors = item["environment"], item["evidence_errors"]
+    if environment is not None and (not environment.keys() <= set(ENVIRONMENT)
+                                    or not all(_plain(value, 120) for value in environment.values())):
+        raise EvidenceError(f"The environment of {name} is malformed.")
+    if (item["evidence"] not in ("valid", "missing", "invalid") or not isinstance(errors, list)
+            or not all(_plain(text, 300) for text in errors)):
+        raise EvidenceError(f"The evidence state of {name} is malformed.")
+    if state == "complete" and (item["evidence"] != "valid" or item["job_result"] not in ("success", "failure")):
+        raise EvidenceError(f"The {name} job has no complete evidence.")
     if outcome == "PASS" and (
             item["job_result"] != "success" or item["checkout_sha"] != head or tests is None or package is None
-            or tests["failed"] or not tests["passed"] or item["failures"] or item["evidence_errors"]):
+            or tests["failed"] or not tests["passed"] or item["failures"] or errors
+            or environment is None or environment.keys() != set(ENVIRONMENT)):
         raise EvidenceError(f"The {name} details contradict PASS.")
 
 
@@ -432,12 +455,14 @@ def gh_api(path: str, *, raw: bool = False):
         raise EvidenceError("The GitHub CLI could not be used.") from error
 
 
-def _pages(api, path: str, key: str) -> list[dict[str, object]]:
+def pages(api, path: str, key: str | None = None) -> list[dict[str, object]]:
+    """Read a complete list. ``key`` names it inside the answer, unless the answer is the list."""
     found = []
     for page in range(1, 11):
         answer = api(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-        found += answer[key]
-        if len(answer[key]) < 100:
+        entries = answer if key is None else answer[key]
+        found += entries
+        if len(entries) < 100:
             return found
     raise EvidenceError("GitHub lists more entries than expected.")
 
@@ -446,7 +471,7 @@ def fetch_result(repository: str, run: dict[str, object], *, api=gh_api) -> dict
     """Download and validate the result of exactly this run and attempt."""
     head, attempt = run["head_sha"], run["run_attempt"]
     name = f"ci-result_{head[:7]}_a{attempt}"
-    listed = [item for item in _pages(api, f"repos/{repository}/actions/runs/{run['id']}/artifacts", "artifacts")
+    listed = [item for item in pages(api, f"repos/{repository}/actions/runs/{run['id']}/artifacts", "artifacts")
               if item["name"] == name and not item["expired"]]
     if len(listed) != 1:
         raise EvidenceError(f"The run has no single artifact {name}.")
@@ -471,7 +496,7 @@ def select(repository: str, commit: str, branch: str, *, api=gh_api) -> Decision
     if not SHA1.fullmatch(commit) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
         raise EvidenceError("An exact repository and commit are required.")
     try:
-        listed = _pages(api, f"repos/{repository}/actions/workflows/{WORKFLOW}/runs?head_sha={commit}", "workflow_runs")
+        listed = pages(api, f"repos/{repository}/actions/workflows/{WORKFLOW}/runs?head_sha={commit}", "workflow_runs")
         runs = [run for run in listed
                 if run["event"] in REFERENCE_EVENTS and run["head_sha"] == commit and run["head_branch"] == branch
                 and run["repository"]["full_name"].lower() == repository.lower()

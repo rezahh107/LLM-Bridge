@@ -30,18 +30,21 @@ jobs:
     timeout-minutes: 5
     steps:
       # One standard-library file is enough, so there is no checkout and no setup.
+      # The code of the tested commit never runs in a step that has a token.
+      - name: Read the result tool of the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh api -H 'Accept: application/vnd.github.raw+json'
+          "repos/$GITHUB_REPOSITORY/contents/ci_result.py?ref=$GITHUB_SHA" > ci_result.py
       - name: Classify both platforms and write the CI result
         id: result
         env:
-          GH_TOKEN: ${{ github.token }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/ci_result.py?ref=$GITHUB_SHA" > ci_result.py
-          python3 ci_result.py aggregate --output ci-result.json
+        run: python3 ci_result.py aggregate --output ci-result.json
       - name: Store the CI result
         id: upload
         if: ${{ !cancelled() && steps.result.outcome == 'success' }}

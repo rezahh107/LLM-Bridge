@@ -141,7 +141,9 @@ def classify(outcomes: list[str]) -> str:
     if outcomes == ["passed"]:
         return "passed"
     if all(outcome.startswith("skipped: ") and outcome != "skipped: " for outcome in outcomes):
-        return outcomes[0]
+        # One test can skip several subtests. An unexpected reason must not hide behind an allowed one.
+        unexpected = [outcome for outcome in outcomes if outcome.removeprefix("skipped: ") not in allowed_skips()]
+        return (unexpected or outcomes)[0]
     return "invalid"
 
 
