@@ -23,6 +23,12 @@ Command line: `bridge.py stage-capture <repo> <folder>`, `bridge.py stage-missio
 | ZIP name | `<Stage-ID>_<M1>-r<1>_<7 digits of the base>.zip`; a browser suffix such as ` (1)` is accepted |
 | APPLY-KEY | The ZIP name without `.zip`, then `_`, the first 12 digits of the ZIP's SHA-256, then `_APPROVED` or `_NOREVIEW` |
 
+### What the APPLY-KEY proves
+
+The key is a human workflow step. It binds a decision to the exact bytes of one ZIP, so that nobody applies the wrong or a changed mission by mistake.
+
+It is **not** a signature and does not authenticate anybody. The hash is public arithmetic: whoever has the ZIP can compute the key and write `_APPROVED` after it. Bridge cannot know who did that. So `APPROVED` means "the key says that it was reviewed", also in `review` in a Snapshot. Take a key only from the reviewer directly, through a channel that you trust, and never from the message or author of the ZIP.
+
 The ZIP has `manifest.json` and `files/<path>` for each added or modified file, and nothing else.
 
 ```json
@@ -58,7 +64,10 @@ A refusal is one line with a code. It leaves every file, the index and the stage
 | `STALE_MISSION` | A newer mission is confirmed or was already applied. `M2-r1` follows `M1-r9`. |
 | `ADDED_FILE_ALREADY_EXISTS`, `FILE_NOT_TRACKED`, `UNCHANGED_FILE_MARKED_M` | A status does not fit the base. A change of only CRLF and LF is no change. |
 | `IGNORED_FILE` | Git's ignore rules exclude a new file, including nested rules and rules of the same mission. Tracked files are not affected. |
-| `CI_FILES_NEED_APPROVAL` | A `NOREVIEW` key cannot change files that control CI. |
+| `CI_FILES_NEED_APPROVAL` | A `NOREVIEW` key cannot change CI configuration. See below. |
+| `CREDENTIAL_FOUND` | The manifest looks like it contains a credential. Its text would reach the commit and every later Snapshot. |
+
+CI configuration means every file in `.github/workflows/`, `.github/actions/`, `ci/`, `.circleci/`, `.buildkite/` and `.woodpecker/`, and `.gitlab-ci.yml`, `azure-pipelines.yml`, `bitbucket-pipelines.yml`, `Jenkinsfile`, `.travis.yml`, `appveyor.yml`, `.appveyor.yml`, `.drone.yml` and `.woodpecker.yml`. The guard does **not** cover project files that CI runs, such as tests, build scripts or `pyproject.toml`. Any of them can change what a green result means, and Bridge cannot know them for each repository. So a green CI result does not replace a review.
 
 The checkout must be clean. HEAD does not have to be the last confirmed HEAD: after a `MISMATCH`, a reviewer can accept the new HEAD by naming it as the next base.
 
@@ -109,17 +118,19 @@ The Expected Tree is computed with a temporary index. The index of the checkout 
 
 ## Candidate commit
 
-`git.candidate` in the [general exchange](EXCHANGE.md) builds the commit of a Stage Mission without the checkout. The same checks apply. The commit uses the Owner's Git name and email address, and `refs/bridge/stage/<Stage-ID>` keeps it. `git.push` pushes it to `stage/<Stage-ID>` without force. Only when `origin` reports that commit does Bridge update the same stage record. After a timeout it reads `origin` once and never pushes again by itself.
+`git.candidate` in the [general exchange](EXCHANGE.md) builds the commit of a Stage Mission without the checkout. The same checks apply. The commit uses the Owner's Git name and email address, and `refs/bridge/stage/<Stage-ID>` keeps it. The stage record names this commit. Before it contacts `origin`, `git.push` checks the commit against the record. If they do not agree, for example after an interruption, it reports `CANDIDATE_NOT_RECORDED` or `CANDIDATE_MISMATCH` and pushes nothing. Build the Candidate again then.
+
+`git.push` pushes it to `stage/<Stage-ID>` without force. Only when `origin` reports that commit does Bridge update the same stage record. After a timeout it reads `origin` once and never pushes again by itself.
 
 ## Reading older Snapshots
 
 The reader accepts three more layouts: files at the root instead of `files/`, one folder around everything, and an unpacked folder. It refuses a mixture, and it never takes a `snapshot.json` that belongs to the captured repository for its own.
 
-A classic Snapshot of another branch has the extra field `unpushed: true` if the commit was not found in the local reference of `origin`.
+A classic Snapshot of another branch has the extra field `unpushed: true` if HEAD is not what this computer last saw on that branch of `origin`. Bridge only compares its local remote-tracking reference `refs/remotes/origin/<branch>` and does not ask `origin`. So the field can be there although `origin` has the commit, and it can be absent although the branch was changed or deleted on `origin` since the last push or fetch. A Stage Snapshot does not have the field: its Capture reads the branch from `origin`.
 
 ## Limits
 
 - Stages need a repository with SHA-1 commit identifiers and a remote named `origin` with the branch `main`.
-- Bridge recognizes common credential forms in tracked files and warns about them. It cannot find every secret. Review a Snapshot before you share it.
+- Bridge recognizes common credential forms in every part of a Snapshot and in the files of a mission, and warns about them. An exchange refuses to send such a Snapshot. Bridge cannot find every secret. Review a Snapshot before you share it.
 - Line-ending rules must be in `.gitattributes`. If only `core.autocrlf` converts a file, Bridge reports it as an uncommitted change, as in earlier versions.
 - The record is local. A new clone starts without it.

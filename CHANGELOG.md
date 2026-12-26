@@ -10,7 +10,8 @@ Changes are recorded by release version. Only confirmed project changes belong h
 - Add **Run Exchange**: a bounded list of named operations in a ZIP or pasted JSON. Steps can use earlier results, a failure stops only dependent steps, and every step with an effect needs the Owner's permission.
 - Build a Candidate commit of a stage mission without the checkout, push it without force and confirm it by reading `origin`. Create a Draft pull request with the GitHub CLI and read it back. Bridge never merges, tags or releases.
 - Add **Check Snapshot**, which reads Snapshot ZIPs and unpacked folders.
-- Mark a classic Snapshot as `unpushed` if its commit was not found on `origin`.
+- Mark a classic Snapshot as `unpushed` if this computer knows of no push of its commit. Bridge does not ask `origin` for it.
+- Look for credentials in every uncompressed part of a Snapshot and in the whole history of a Git bundle. Refuse a stage mission whose manifest looks like it contains one.
 - Replace the CI matrix with one reusable platform workflow and one result per run, `ci-result/2`. The Release workflow now requires the newest complete result of the exact commit and the same package bytes that CI tested.
 - The test runner now rejects unknown, missing and contradictory results and every test process that did not end normally.
 
