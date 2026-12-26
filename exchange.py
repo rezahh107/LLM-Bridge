@@ -233,7 +233,8 @@ class Session:
 def _describe(session, args):
     return {"bridge_version": bridge.VERSION, "schema": SCHEMA,
             "operations": {name: {"required": sorted(item.required), "optional": sorted(item.optional),
-                                  "needs_permission": bool(item.effect), "effect": item.effect, "purpose": item.purpose}
+                                  "needs_permission": bool(item.effect), "effect": item.effect,
+                                  "purpose": item.purpose}
                            for name, item in OPERATIONS.items()},
             "limits": {"steps": MAX_STEPS, "references": '{"$ref": "step.output.name"}'},
             "github_cli": github_cli.tool_status(session.github_run)}
@@ -319,7 +320,10 @@ def _bundle(session, args):
         path = Path(temporary).resolve() / f"{repo.name}_{meta['head'][:7]}.bundle"
         session.runtime.execute(("bundle", "create", "--quiet", str(path), "HEAD", *(["^" + since] if since else [])),
                                 cwd=repo, profile="stage-bundle")
-        return {"head": meta["head"], "since": since, **session.add(path.name, path.read_bytes())}
+        data = path.read_bytes()
+        if f"{meta['head']} HEAD" not in data.split(b"\n\n", 1)[0].decode("utf-8", "replace").split("\n"):
+            raise Rejected("HEAD moved while the bundle was written, so its history was not checked. Try again.")
+        return {"head": meta["head"], "since": since, **session.add(path.name, data)}
 
 
 def _payload_file(session, name: object) -> tuple[str, bytes]:
@@ -442,7 +446,9 @@ OPERATIONS = {
 def approval_text(step: Step) -> str:
     """Everything that the Owner allows with this step. Nothing is shortened or left out silently."""
     def visible(text: str) -> str:
-        return "".join(char if char == "\n" or char in "\t\u200c\u200d" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+        # Joiners are ordinary in Persian text. Other invisible characters could disguise it.
+        return "".join(char if char in "\n\t\u200c\u200d" or char.isprintable() else f"\\u{ord(char):04x}"
+                       for char in text)
 
     operation = OPERATIONS[step.op]
     lines = [f"Step {step.name}: {step.op}", operation.purpose, "", "What it changes:", operation.effect]

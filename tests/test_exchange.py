@@ -556,6 +556,19 @@ class Execution(StageCase):
         git(self.repo, "replace", bad, main)
         refused()  # Behind a replacement.
 
+    def test_a_commit_after_the_check_does_not_enter_a_bundle(self):
+        execute = self.runtime.execute
+
+        def interrupted(args, **options):
+            if args[0] == "bundle":
+                self.commit({"key.txt": SECRET.encode()})
+            return execute(args, **options)
+
+        with patch.object(self.runtime, "execute", interrupted):
+            _, results = self.run_exchange([{"id": "a", "op": "git.bundle"}])
+        self.assertRegex(str(results["a"]["error"]), "HEAD moved")
+        self.assertFalse([name for name in self.answer if name.startswith("payload/")])
+
     def test_two_captures_of_one_commit_are_both_in_the_answer(self):
         times = iter(("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"))
         real = stage_lifecycle.describe_head

@@ -273,7 +273,8 @@ class GitHub:
 
 def _pull(found) -> dict[str, object]:
     return {"number": found["number"], "url": found["html_url"], "draft": found["draft"], "title": found["title"],
-            "state": found["state"], "head": found["head"]["ref"], "head_sha": found["head"]["sha"], "base": found["base"]["ref"]}
+            "state": found["state"], "head": found["head"]["ref"], "head_sha": found["head"]["sha"],
+            "base": found["base"]["ref"]}
 
 
 def branch_name(value: object) -> str:
