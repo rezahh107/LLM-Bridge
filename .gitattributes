@@ -1,4 +1,12 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 
+# Never convert these, even if a file happens to look like text
+*.zip binary
+*.bundle binary
+*.nupkg binary
+*.exe binary
+*.png binary
+*.ico binary
+
 SOURCE.txt export-subst

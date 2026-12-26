@@ -1,11 +1,11 @@
-# LLM Bridge v0.4.5
+# LLM Bridge v0.5.0
 
 LLM Bridge transfers a clean Git checkout to a specialist without GitHub access. The specialist returns a Protocol 3 mission ZIP. Bridge applies its verified file changes locally, or prepares them in a separate Candidate folder. You review and commit those changes in GitHub Desktop.
 
 ## Windows setup
 
-1. Use the supplied `LLM-Bridge-v<version>-Windows.zip` or download that asset from [GitHub Releases](https://github.com/rezahh107/LLM-Bridge/releases) once published. In Explorer, right-click the operational ZIP and choose **Extract All**. The accompanying `SHA256SUMS.txt` checks the ZIP's SHA-256.
-2. Keep the extracted copy in a separate folder, for example `Documents\Bridge-v0.4.5`. Keep your development checkout elsewhere, for example `Documents\GitHub\LLM-Bridge`. Leave the stable folder in place while developing the next version in the checkout.
+1. Use the supplied `LLM-Bridge-v<version>-Windows.zip`, or download the same asset if it is listed in [GitHub Releases](https://github.com/rezahh107/LLM-Bridge/releases). In Explorer, right-click the operational ZIP and choose **Extract All**. The accompanying `SHA256SUMS.txt` checks the ZIP's SHA-256.
+2. Keep the extracted copy in a separate folder, for example `Documents\Bridge-v0.5.0`. Keep your development checkout elsewhere, for example `Documents\GitHub\LLM-Bridge`. Leave the stable folder in place while developing the next version in the checkout.
 3. Install [GitHub Desktop](https://desktop.github.com/) if needed. It contains the Git that Bridge can use. Bridge needs Git 2.40.0 or newer. If uv is already installed, continue to step 4. Otherwise, open the [official uv downloads](https://github.com/astral-sh/uv/releases/latest) and download `uv-x86_64-pc-windows-msvc.zip` for standard 64-bit Windows or `uv-aarch64-pc-windows-msvc.zip` for Windows on ARM. Extract it and copy `uv.exe` next to `Launch.cmd`. You can leave the other uv files in the download folder.
 4. Double-click **Launch.cmd** in the extracted folder. The first launch may download Python 3.12 and create `.venv` in the stable folder. Keep the launcher and Python files together. Open `SOURCE.txt` in the operational ZIP to see its source commit.
 
@@ -15,6 +15,16 @@ LLM Bridge transfers a clean Git checkout to a specialist without GitHub access.
 2. In Bridge, choose **Select repository**, optionally **Sync repository**, then **Capture for specialist**. Save the ZIP outside the repository. Review the tracked files before sharing. Send the one ZIP with the change you want and any relevant decisions or acceptance criteria. The ZIP contains the snapshot with tracked project guidance, the standalone tool and its [specialist instructions](SPECIALIST.md).
 3. Select **Apply mission** and choose the returned ZIP. On `main` or `master`, Bridge leaves your checkout unchanged and prepares a [Mission Candidate](#candidates). On any other branch, it changes your checkout directly. Leave editors and other Git operations paused while Bridge works. When Bridge reports success, review the actual changes in GitHub Desktop. **Copy commit message** copies the suggested text for GitHub Desktop. **Copy result** copies the operation, base identity, changed paths and warnings for your specialist.
 4. Commit the reviewed result in GitHub Desktop and push when appropriate. For the next round, capture a fresh snapshot after the commit. Share relevant test results and decisions with the specialist.
+
+## Stage branches
+
+On a branch `stage/<Stage-ID>`, such as `stage/ABC-STG-001`, the same two buttons use a stricter form of Protocol 3. **Capture for specialist** needs the pushed branch and writes `<Stage-ID>_SNAP_<commit>.zip` to a folder. **Apply mission** asks for the APPLY-KEY that belongs to exactly this ZIP. The next Snapshot says whether your commit is exactly the reviewed mission, an unchanged merge of `main`, a restored earlier state, or something else. Bridge refuses outdated missions and missions for another stage.
+
+**Check Snapshot** reads a Snapshot ZIP, or `snapshot.json` in an unpacked folder, without changing anything. The [stage documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/STAGES.md) has the format, all messages and the command line.
+
+## Run an exchange
+
+**Run Exchange** takes a pasted JSON request or an Exchange ZIP with a short list of named operations, for example reading the Git status, capturing or observing CI. Bridge asks before every step that commits, pushes or creates a Draft pull request, and saves the answer as a new ZIP. Steps for GitHub need the [GitHub CLI](https://cli.github.com) and one `gh auth login`. See the [exchange documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/EXCHANGE.md).
 
 ## Candidates
 
@@ -50,6 +60,7 @@ The same operations exist on the command line: `bridge.py patch-candidate <repo>
 - **Rejected** means validation stopped before changing repository files. A wrong origin, changed branch, newer commit or different file bytes require the correct checkout or a fresh snapshot and mission. A dirty checkout requires preserving your changes before retrying.
 - **Applied** means Bridge checked the actual bytes, deletions and new files. Bridge checks how Git will record the affected content and reports permitted line-ending normalization. When continuation is **Ready**, review the result in GitHub Desktop and run the project's own checks before committing or executing specialist code.
 - **Rolled back** means Bridge verified original tracked bytes and a clean Git state after a failed apply.
+- **Recovery required** means the same as Partial for a stage mission. Follow the steps in the message.
 - **Partial** means restoration could not be verified. Leave the checkout and its private backup in place. Copy the report to your specialist before committing or retrying. Bridge blocks capture and apply while recovery is unverified.
 - **Could not confirm the result** means Bridge could not establish the outcome. Keep the checkout and send **Copy result** before retrying. Diagnostic details include the operation and relevant error codes and locations in Bridge.
 - **Cleanup pending** means the result was verified and the active recovery slot still needs cleanup. Close other tools using the repository, then retry Capture in Bridge before committing. Once Capture reports uncommitted changes, review and commit the applied changes and capture again. For a Mission Candidate, choose **Recover Candidates** instead. It finishes the cleanup and then shows the suggested commit message.
@@ -61,13 +72,17 @@ Send an ignore-rule change in its own mission before sending additions that need
 
 Bridge supports ordinary local checkouts on filesystems that support hard links, including NTFS. It rejects symlinks, junctions, submodules, special index flags and Windows path aliases. Each exchange package is limited to 256 MiB uncompressed, 50,000 data entries and 16 MiB of metadata. Bridge runs one changing operation per repository at a time and rechecks Git and filesystem state during apply. For this it keeps the small file `llm-bridge.lock` in the Git directory. Other programs do not know this lock, so keep external writers paused. Sudden termination, power loss and a process actively racing filesystem operations fall outside verified rollback.
 
+## Go back to v0.4.5
+
+v0.4.5 opens and applies the classic packages of v0.5.0. It does not know Stage packages, the APPLY-KEY or exchanges. Finish an applied stage mission first: commit it, or discard it in GitHub Desktop. Leave `llm-bridge/` in the Git directory in place. It holds the stage records, and v0.4.5 ignores it. If you delete it, Bridge forgets which missions were applied. `refs/bridge/stage/…` keeps Candidate commits. You can delete these references after you pushed the commits.
+
 ## Go back to v0.4.4
 
 v0.4.4 does not know Candidates or the lock. Do not run both versions on one repository at the same time.
 
-1. Close Bridge. In v0.4.5, choose **Recover Candidates** for each repository until nothing is unfinished.
+1. Close Bridge. In the newer version, choose **Recover Candidates** for each repository until nothing is unfinished.
 2. Commit the work in each Candidate that you want to keep. Commits of a Mission Candidate are in your repository. Commits of a Patch Candidate exist only in its own folder until you push or fetch them.
-3. Capture again before you exchange with v0.4.4. It cannot open a v0.4.5 Snapshot or Mission of a repository without a usable network `origin`, and it does not apply a mission for `main` or `master`.
+3. Capture again before you exchange with v0.4.4. It cannot open a newer Snapshot or Mission of a repository without a usable network `origin`, and it does not apply a mission for `main` or `master`.
 
 Leaving everything in place is safe, because v0.4.4 ignores it. To clean up:
 
@@ -88,6 +103,6 @@ Run the same real-Git test suite locally and in CI.
 uv run --locked python tests/run_suite.py
 ```
 
-This runs every test in parallel and fails on any skip that does not belong to the other operating system.
+This runs every test in parallel and fails on any skip that does not belong to the other operating system, on any unknown or missing result, and on a test process that did not end normally.
 
-Each CI job builds and verifies the operational ZIP against its commit, then completes two rounds using the independently extracted Handoff tool and actual Git commits. The Windows job exercises Sync (including worker-start failure, dirty rejection and fast-forward), Capture, Apply and Clipboard in the unpacked Tk interface with controlled file selection, checks the launcher with uv-managed Python, uses GitHub Desktop's Git binary with standalone Git absent from PATH, runs the native NTFS and Job Object checks, and operates the window of a disposable GitHub Desktop: it receives a Patch Candidate from Bridge, checks the shown folder, branch and changes, and commits there. Both jobs run the two Candidate lifecycles from the operational ZIP, including process deaths. To check your own installed GitHub Desktop, run `python tests/qualify_github_desktop.py owner <extracted folder>`. Explorer interaction and real collaboration remain Owner acceptance activities.
+Each push to `main` or a stage branch gives one CI result for both platforms, described in the [CI documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/CI.md). Each platform job builds and verifies the operational ZIP against its commit, then completes two rounds using the independently extracted Handoff tool and actual Git commits. The Windows job exercises Sync (including worker-start failure, dirty rejection and fast-forward), Capture, Apply and Clipboard in the unpacked Tk interface with controlled file selection, checks the launcher with uv-managed Python, uses GitHub Desktop's Git binary with standalone Git absent from PATH, runs the native NTFS and Job Object checks, and operates the window of a disposable GitHub Desktop: it receives a Patch Candidate from Bridge, checks the shown folder, branch and changes, and commits there. Both jobs run the Stage lifecycle and the two Candidate lifecycles from the operational ZIP, including process deaths. To check your own installed GitHub Desktop, run `python tests/qualify_github_desktop.py owner <extracted folder>`. Explorer interaction and real collaboration remain Owner acceptance activities.

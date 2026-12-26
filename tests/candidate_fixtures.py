@@ -20,13 +20,18 @@ _ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_
             GIT_COMMITTER_NAME="Owner", GIT_COMMITTER_EMAIL="owner@example.invalid")
 
 
+# Git starts maintenance after a commit and may finish it later. Its lock would then appear in, or
+# vanish from, a comparison of complete directories.
+QUIET = ("-c", "maintenance.auto=false", "-c", "gc.auto=0")
+
+
 class Crash(BaseException):
     """A simulated process death; production code must not handle it."""
 
 
 def git(repo, *args, check=True, input=None):
     """The independent oracle: plain Git without any Bridge code."""
-    result = subprocess.run([GIT, "-C", str(repo), "-c", "core.autocrlf=false", *args],
+    result = subprocess.run([GIT, "-C", str(repo), "-c", "core.autocrlf=false", *QUIET, *args],
                             env=_ENV, capture_output=True, input=input)
     if check and result.returncode:
         raise AssertionError((args, result.stderr))

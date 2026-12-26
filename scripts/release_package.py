@@ -20,6 +20,7 @@ RUNTIME_MODULES = (
     "app.py", "bridge.py", "git_runtime.py", "filesystem.py", "journal_store.py",
     "candidate_registry.py", "linux_runtime.py", "windows_runtime.py", "git_metadata.py",
     "source_snapshot.py", "verification.py", "mission_candidate.py", "patch_candidate.py",
+    "stage_package.py", "stage_lifecycle.py", "exchange.py", "github_cli.py", "ci_result.py",
 )
 CONTENTS = ("Launch.cmd", *RUNTIME_MODULES, "pyproject.toml", "uv.lock",
             ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
