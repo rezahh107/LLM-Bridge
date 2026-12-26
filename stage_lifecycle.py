@@ -223,7 +223,7 @@ def require_recovered(repo: Path, notify) -> None:
 
 
 def require_stage_head(state: dict[str, object], mission: package.StageMission, head: str) -> None:
-    if not head.startswith(mission.base_head):
+    if head != mission.base_head:
         raise Rejected(f"HEAD_MISMATCH: The mission needs {mission.base_head[:7]}, but HEAD is {head[:7]}.")
     # Deliberately no comparison with last_confirmed_head: after a MISMATCH the
     # reviewer may accept the new HEAD as the base of the next mission.

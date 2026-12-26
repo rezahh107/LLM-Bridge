@@ -1,6 +1,7 @@
 """The Stage lifecycle against real Git repositories. Expectations are written by hand."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import json
@@ -309,8 +310,9 @@ class Preconditions(StageCase):
         for field, value in (("stage_id", "ABC-STG-003"), ("mission", "M2"), ("rev", 2),
                              ("base_head", "0" * 40)):
             self.rejected("MANIFEST_MISMATCH", self.make(ALPHA, manifest={field: value}))
-        for value in (None, "main", "A" * 40, 7):
-            self.rejected("base_head", self.make(ALPHA, manifest={"base_head": value}))
+        # The seven digits of the ZIP name are only a label. The manifest must name the whole commit.
+        for value in (None, "main", "A" * 40, 7, self.head[:7], self.head[:39], self.head + "0"):
+            self.rejected("BAD_MANIFEST: base_head", self.make(ALPHA, manifest={"base_head": value}))
         self.rejected("BAD_ZIP_NAME", self.make(ALPHA, filename="mission.zip"))
 
     def test_a_copied_key_and_a_browser_name_are_accepted(self):
@@ -345,6 +347,15 @@ class Preconditions(StageCase):
         self.rejected("uncommitted", mission)
         self.commit({}, "moved")
         self.rejected("HEAD_MISMATCH", mission)
+
+    def test_the_head_must_equal_the_whole_base(self):
+        path, key = self.make(ALPHA)
+        mission = stage_package.read_mission(path.name, path.read_bytes(), key)
+        state = {"last_confirmed_mission": None, "pending": None}
+        stage_lifecycle.require_stage_head(state, mission, self.head)
+        for base in (self.head[:7], self.head[:39], self.head[:7] + "0" * 33):
+            with self.assertRaisesRegex(bridge.Rejected, "HEAD_MISMATCH"):
+                stage_lifecycle.require_stage_head(state, replace(mission, base_head=base), self.head)
 
     def test_missions_only_move_forward(self):
         def confirm(name, text):
