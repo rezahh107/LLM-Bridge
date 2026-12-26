@@ -653,6 +653,18 @@ class Workflows(unittest.TestCase):
         for workflow in (self.verify, self.platform):
             self.assertEqual(re.findall(r"permissions:\n((?:  .*\n)+)", workflow), ["  contents: read\n"])
 
+    def test_a_release_removes_the_checkout_includes_exactly_as_verify_does(self):
+        """On Windows, checkout leaves includeIf entries behind, and the controlled Git refuses them."""
+        name = "Remove checkout-only temporary credential includes before isolated Git\n"
+        steps = [re.split(r"\n      - (?:name: )?", workflow)[1:] for workflow in (self.platform, self.release)]
+        platform, release = ([step for step in found if step.startswith(name)] for found in steps)
+        self.assertEqual(len(platform), 1)
+        self.assertEqual(release, platform)
+        position = steps[1].index(release[0])
+        self.assertTrue(steps[1][position - 1].startswith("uses: actions/checkout@"))
+        self.assertEqual(sum("actions/checkout@" in step for step in steps[1]), 1)
+        self.assertNotRegex("".join(steps[1][:position]), r"\bpython|\buv\b")
+
     def test_a_release_uses_the_consumer_before_it_publishes(self):
         order = [self.release.index(text) for text in (
             "ci_result.py select", "release_package.py build", "ci_result.py compare", "qualify_delivery.py",

@@ -71,7 +71,7 @@ class ApplyKey:
 @dataclass(frozen=True)
 class StageMission:
     name: MissionName
-    base_head: str  # 40 digits, or the 7 digits that the file name also has.
+    base_head: str  # Always all 40 digits.
     changes: tuple[tuple[str, str], ...]  # (status, path) in path order.
     payload: dict[str, bytes]
     manifest: dict[str, object]
@@ -246,8 +246,8 @@ def read_mission(filename: str, raw: bytes, key_text: str) -> StageMission:
     manifest = read_document(entries.pop("manifest.json"), "manifest.json")
     require_clean_manifest(manifest)
     base_head = manifest.get("base_head")
-    if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{7}", base_head):
-        raise Rejected("BAD_MANIFEST: base_head is not a commit identifier.")
+    if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}", base_head):
+        raise Rejected("BAD_MANIFEST: base_head is not a full commit identifier of 40 digits.")
     found = (manifest.get("stage_id"), manifest.get("mission"), revision(manifest.get("rev")), base_head[:7])
     if found != (name.stage_id, name.mission, name.rev, name.base):
         raise Rejected("MANIFEST_MISMATCH: stage_id, mission, rev or base_head differs from the ZIP name.")
