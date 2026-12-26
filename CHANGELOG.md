@@ -2,7 +2,19 @@
 
 Changes are recorded by release version. Only confirmed project changes belong here; unpublished work is not a release.
 
-## [0.4.5] — prepared for release
+## [0.5.0] — unreleased
+
+- Add **stage branches** with Protocol 3 Extended: Stage Missions with a reproducible ZIP and an APPLY-KEY, canonical Stage Snapshots, a durable record per stage and an identity check of every HEAD. Classic packages are unchanged.
+- Refuse a stage mission before any change if its name, key, bytes, manifest, branch, base, order, paths or ignore rules do not fit. A key without a review cannot change CI files.
+- Report `RECOVERY_REQUIRED` with exact steps if a failed stage mission could not be rolled back. **Recover Candidates** now also closes an interrupted Direct Apply after it has proven that every file is at HEAD again.
+- Add **Run Exchange**: a bounded list of named operations in a ZIP or pasted JSON. Steps can use earlier results, a failure stops only dependent steps, and every step with an effect needs the Owner's permission.
+- Build a Candidate commit of a stage mission without the checkout, push it without force and confirm it by reading `origin`. Create a Draft pull request with the GitHub CLI and read it back. Bridge never merges, tags or releases.
+- Add **Check Snapshot**, which reads Snapshot ZIPs and unpacked folders.
+- Mark a classic Snapshot as `unpushed` if its commit was not found on `origin`.
+- Replace the CI matrix with one reusable platform workflow and one result per run, `ci-result/2`. The Release workflow now requires the newest complete result of the exact commit and the same package bytes that CI tested.
+- The test runner now rejects unknown, missing and contradictory results and every test process that did not end normally.
+
+## [0.4.5] — merged on 2026-12-26, no GitHub Release
 
 - Apply missions on `main` and `master` without changing the checkout: Bridge prepares a **Mission Candidate**, a linked worktree on its own branch. The file transaction refuses a protected branch at the point of change. Other branches keep direct Apply.
 - Add **Prepare Patch Candidate**: an independent repository with the finished changes on the exact baseline commit, handed to GitHub Desktop for review and commit. A network `origin` is optional.
@@ -20,7 +32,7 @@ Changes are recorded by release version. Only confirmed project changes belong h
 - Candidates need NTFS on Windows, or ext4, XFS or Btrfs on Linux.
 - CI now fails on unexpected skipped tests and operates the window of the real GitHub Desktop.
 
-## [0.4.4] — prepared for release
+## [0.4.4] — 2026-12-20
 
 - Add optional **Sync repository**: fetch the active branch's configured upstream and advance a clean, behind-only checkout by fast-forward, without opening GitHub Desktop.
 - Preserve local commits, uncommitted changes and ignored files; report ahead/diverged branches, missing upstream, fetch failures and unconfirmed results. No push, reset, rebase or automatic conflict resolution.

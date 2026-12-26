@@ -1,6 +1,6 @@
 [project]
 name = "llm-bridge"
-version = "0.4.5"
+version = "0.5.0"
 description = "Local Git working-tree exchange for specialists without GitHub access"
 requires-python = ">=3.12,<3.13"
 dependencies = []

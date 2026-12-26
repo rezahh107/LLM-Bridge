@@ -1,5 +1,7 @@
 # Offline specialist workflow
 
+This guide is for the classic packages. Work on a branch `stage/<Stage-ID>` uses the stricter [stage packages](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/STAGES.md) instead.
+
 You need Python 3.12 and Git in your sandbox. Extract the Owner's specialist ZIP into a fresh folder. It contains `snapshot.zip`, this guide, the stable `bridge.py` and its controlled Git adapter `git_runtime.py`. Keep the snapshot and generated missions inside the authorized exchange.
 
 1. Unpack into a fresh directory. This checks paths, metadata and the complete byte inventory. Keep the generated `work.bridge-base` receipt beside Work. Mission generation requires a completed unpack of the same snapshot. Use a new directory after an interrupted unpack.
