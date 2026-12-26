@@ -231,6 +231,8 @@ class Outcome(unittest.TestCase):
             job("ubuntu", tests=suite(4, 1, accepted=True)), job("ubuntu", tests=FAILED),
             job("ubuntu", tests={**good, "unexpected_skips": 1}), job("ubuntu", tests={**good, "unexpected_skips": None}),
             job("ubuntu", tests={**good, "unexpected_skips": "0"}),
+            job("ubuntu", tests=suite(problems=[{"test": "test_x.Case.test_y", "result": "unexpected skip"}],
+                                      accepted=True)),
             job("ubuntu", tests={key: value for key, value in good.items() if key != "unexpected_skips"}),
             job("ubuntu", environment_values={}), job("ubuntu", environment_values={"os": "Linux", "python": "3"}),
             job("ubuntu", built={"name": "x", "sha256": "c" * 64}), job("ubuntu", built={}),

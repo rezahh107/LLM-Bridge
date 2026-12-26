@@ -747,8 +747,9 @@ class DirectCandidate(StageCase):
             self.push_candidate()
         git(self.repo, "update-ref", f"refs/bridge/stage/{STAGE}", candidate.commit)
         path = self.repo / ".git/llm-bridge" / f"{STAGE}.json"
-        path.write_text(json.dumps({**before, "pending": {**before["pending"], "expected_tree": "0" * 40}}))
-        with counted, self.assertRaises(bridge.Rejected):
+        other_tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        path.write_text(json.dumps({**before, "pending": {**before["pending"], "expected_tree": other_tree}}))
+        with counted, self.assertRaisesRegex(bridge.Rejected, "CANDIDATE_MISMATCH"):
             self.push_candidate()
         self.assertEqual((sent, self.remote()), ([], self.head))
 
