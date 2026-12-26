@@ -26,8 +26,14 @@ _REVISION = re.compile(r"r?([0-9]+)")
 STAGE_BRANCH_PREFIX = "stage/"
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 BINARY_PROBE = 8000  # Git looks for a NUL in the same number of leading bytes.
-CI_DIRECTORIES = (".github/workflows/", ".github/actions/", "ci/", ".circleci/")
-CI_FILES = {".gitlab-ci.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "jenkinsfile"}
+# Files that configure CI. Scripts and tests that CI runs are project files and cannot be listed here.
+CI_DIRECTORIES = (".github/workflows/", ".github/actions/", "ci/", ".circleci/", ".buildkite/", ".woodpecker/")
+CI_FILES = {".gitlab-ci.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "jenkinsfile", ".travis.yml",
+            "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml"}
+# Written so that Python and Git's extended regular expressions read it alike.
+CREDENTIAL_PATTERN = ("gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60}|AKIA[0-9A-Z]{16}"
+                      "|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----")
+CREDENTIAL = re.compile(CREDENTIAL_PATTERN.encode("ascii"))
 
 
 @dataclass(frozen=True)
@@ -187,6 +193,21 @@ def read_entries(raw: bytes) -> dict[str, bytes]:
         raise Rejected(f"Cannot read the ZIP. {bridge.diagnostic(error)}") from error
 
 
+def credential_parts(entries: dict[str, bytes]) -> list[str]:
+    """Name every part that looks like it has a credential. The parts must be uncompressed."""
+    return sorted(name for name, data in entries.items() if CREDENTIAL.search(data))
+
+
+def require_clean_manifest(manifest: dict[str, object]) -> None:
+    """The manifest reaches the commit message, the stage record and every later Snapshot."""
+    try:
+        data = bridge.encode(manifest)  # Decoded text, so an escape sequence hides nothing.
+    except UnicodeEncodeError:
+        raise Rejected("BAD_MANIFEST: manifest.json has text that is not valid Unicode.") from None
+    if CREDENTIAL.search(data):
+        raise Rejected("CREDENTIAL_FOUND: manifest.json looks like it contains a credential.")
+
+
 def read_document(data: bytes, name: str) -> dict[str, object]:
     try:
         if len(data) > bridge.MAX_METADATA:
@@ -218,6 +239,7 @@ def read_mission(filename: str, raw: bytes, key_text: str) -> StageMission:
     if "manifest.json" not in entries:
         raise Rejected("BAD_MANIFEST: The ZIP has no manifest.json.")
     manifest = read_document(entries.pop("manifest.json"), "manifest.json")
+    require_clean_manifest(manifest)
     base_head = manifest.get("base_head")
     if not isinstance(base_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{7}", base_head):
         raise Rejected("BAD_MANIFEST: base_head is not a commit identifier.")
@@ -230,7 +252,7 @@ def read_mission(filename: str, raw: bytes, key_text: str) -> StageMission:
         difference = ", ".join(sorted(entries.keys() ^ wanted)[:5])
         raise Rejected(f"ZIP_CONTENT_DIFFERS_FROM_MANIFEST: {difference}")
     if key.review == "NOREVIEW" and (guarded := [path for _, path in changes if is_ci_path(path)]):
-        raise Rejected(f"CI_FILES_NEED_APPROVAL: {guarded[0]!r} controls CI. A NOREVIEW key cannot apply it.")
+        raise Rejected(f"CI_FILES_NEED_APPROVAL: {guarded[0]!r} configures CI. A NOREVIEW key cannot apply it.")
     return StageMission(name, base_head, changes, {item[6:]: data for item, data in entries.items()},
                         manifest, key.review, sha256)
 
@@ -288,6 +310,7 @@ def build_mission(stage_id: str, mission: str, rev: object, base_head: str, base
                 "base_head": base_head, "changes": changes}
     if commit.strip():
         manifest["commit"] = commit
+    require_clean_manifest(manifest)
     entries["manifest.json"] = bridge.encode(manifest)
     return f"{stage_id}_{mission}-r{number}_{base_head[:7]}.zip", write_zip(entries)
 
@@ -386,8 +409,9 @@ def read_snapshot(source) -> SnapshotContent:
     return SnapshotContent(document, files, manifest)
 
 
-def write_snapshot(output: Path, document: dict[str, object], files: dict[str, bytes],
-                   manifest: dict[str, object] | None) -> None:
+def snapshot_entries(document: dict[str, object], files: dict[str, bytes],
+                     manifest: dict[str, object] | None) -> dict[str, bytes]:
+    """Every part of a canonical Snapshot, exactly as it leaves this computer."""
     entries = {"files/" + path: data for path, data in files.items()}
     entries["snapshot.json"] = bridge.encode(document)
     if manifest is not None:
@@ -395,6 +419,10 @@ def write_snapshot(output: Path, document: dict[str, object], files: dict[str, b
     if (len(entries) > bridge.MAX_FILES + 2 or len(entries["snapshot.json"]) > bridge.MAX_METADATA
             or sum(map(len, entries.values())) > bridge.LIMIT):
         raise Rejected("Output exceeds the Protocol 3 package limits used by Bridge.")
+    return entries
+
+
+def write_snapshot(output: Path, entries: dict[str, bytes]) -> None:
     with bridge.new_archive(output, zipfile.ZIP_DEFLATED) as archive:
         for name in sorted(entries, key=lambda name: (name != "snapshot.json", name)):
             record = zipfile.ZipInfo(name, ZIP_TIME)

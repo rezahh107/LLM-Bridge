@@ -827,7 +827,9 @@ def require_consumable(repo, storage=None):
 
 
 def pushed_to_origin(repo, meta, *, runtime):
-    """Whether the last push or fetch left exactly this HEAD on the branch of origin. No network."""
+    """Whether the last push or fetch left exactly this HEAD on the branch of origin.
+
+    This reads only the local remote-tracking reference. It is no live check of origin."""
     listed = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/",
                  runtime=runtime).decode("utf-8").splitlines()
     return f"refs/remotes/origin/{meta['branch']} {meta['head']}" in listed
@@ -857,7 +859,8 @@ def snapshot(repo, output, *, notify=None, describe=None, runtime=None, storage=
         marker = {} if pushed_to_origin(repo, meta, runtime=runtime) else {"unpushed": True}
         write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta, **marker), files)
         if marker and notify is not None:  # The command line prints exactly one JSON line.
-            report_notice(notify, "This commit was not found on origin, so the Snapshot is marked as unpushed.")
+            report_notice(notify, "No push of this commit is known on this computer, so the Snapshot is marked as "
+                          "unpushed. Bridge did not ask origin.")
         return meta
 
 
@@ -1806,6 +1809,9 @@ def main():
         elif command == "exchange":
             answer = candidate_module("exchange").run(
                 Path(options["source"]), options["repo"], options["output"], allowed=frozenset(options["allow"]))
+            if answer.path is None:
+                print(f"{answer.status}, but not saved.\n{answer.text}")
+                return 6
             print(f"{answer.status}: {answer.path}")
             return 0 if answer.status == "OK" else 6
         elif command == "stage-mission":

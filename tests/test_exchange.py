@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qsl
 
 import bridge
 from candidate_fixtures import git, tree
@@ -24,9 +29,9 @@ from test_ci_result import GitHub as CiHistory
 SECRET = "ghp_" + "a1B2" * 9
 
 
-def pull(number=5, head="stage/" + STAGE, *, draft=True, title="Title", sha="a" * 40):
-    return {"number": number, "html_url": f"https://github.com/o/r/pull/{number}", "draft": draft, "title": title,
-            "head": {"sha": sha, "ref": head}, "base": {"ref": "main"}}
+def pull(number=5, head="stage/" + STAGE, *, draft=True, title="Title", sha="a" * 40, base="main", state="open"):
+    return {"state": state, "number": number, "html_url": f"https://github.com/o/r/pull/{number}", "draft": draft, "title": title,
+            "head": {"sha": sha, "ref": head}, "base": {"ref": base}}
 
 
 class FakeGitHub:
@@ -44,10 +49,11 @@ class FakeGitHub:
             request = json.loads(body)
             self.writes.append(request)
             outcome = self.answers.get("write", [None]).pop(0) if self.answers.get("write") else None
-            arrived = outcome is None or outcome == "lost"
-            if arrived:
-                self.pulls.append(pull(5 + len(self.pulls), request["head"], draft=request["draft"], title=request["title"]))
-            if outcome == "lost":
+            if outcome in (None, "lost", "closed"):
+                self.pulls.append(pull(5 + len(self.pulls), request["head"], draft=request["draft"],
+                                       title=request["title"], base=request["base"],
+                                       state="closed" if outcome == "closed" else "open"))
+            if outcome in ("lost", "closed"):
                 raise NoAnswer("GITHUB_TIMEOUT")
             if outcome is not None:
                 raise outcome
@@ -61,8 +67,12 @@ class FakeGitHub:
                 return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
         if path == "rate_limit":
             return b"{}"
-        if path.startswith("repos/o/r/pulls?state=open"):
-            return json.dumps(self.pulls).encode()
+        if path.startswith("repos/o/r/pulls?"):
+            query = dict(parse_qsl(path.split("?")[1]))
+            found = [item for item in self.pulls if query["state"] in ("all", item["state"])
+                     and query["head"] == "o:" + item["head"]["ref"] and query.get("base", item["base"]["ref"]) == item["base"]["ref"]]
+            start = (int(query["page"]) - 1) * int(query["per_page"])
+            return json.dumps(found[start:start + int(query["per_page"])]).encode()
         if match := re.fullmatch(r"repos/o/r/pulls/(\d+)", path):
             found = [item for item in self.pulls if item["number"] == int(match[1])]
             return json.dumps(found[0]).encode()
@@ -102,7 +112,8 @@ class Adapter(unittest.TestCase):
         found = self.create(fake)
         self.assertEqual((found.status, found.number, len(fake.writes)), ("CREATED", 5, 1))
         fake = FakeGitHub(write=[NoAnswer("GITHUB_TIMEOUT")])
-        self.assertEqual((self.create(fake).status, len(fake.writes)), ("NOT_CREATED", 1))
+        found = self.create(fake)  # The request may still arrive, so an empty list proves nothing.
+        self.assertEqual((found.status, found.proven, len(fake.writes)), ("UNKNOWN", False, 1))
 
         class Silent(FakeGitHub):
             def __call__(self, arguments, body=None):
@@ -114,9 +125,53 @@ class Adapter(unittest.TestCase):
         found = self.create(fake)
         self.assertEqual((found.status, found.proven, len(fake.writes)), ("UNKNOWN", False, 1))
 
+    def test_a_pull_request_to_another_base_is_another_one(self):
+        fake = FakeGitHub()
+        fake.pulls = [pull(1, base="develop"), pull(2, state="closed")]
+        found = self.create(fake)
+        self.assertEqual((found.status, found.number, found.base, len(fake.writes)), ("CREATED", 7, "main", 1))
+        again = self.create(fake, base="develop")
+        self.assertEqual((again.status, again.number, len(fake.writes)), ("EXISTING", 1, 1))
+
+    def test_a_pull_request_that_was_closed_before_the_readback_is_found(self):
+        refusal = GitHubError("GITHUB_REFUSED: Draft pull requests are not supported (HTTP 422)", 422)
+        for script, title in ((["closed"], "Title"), ([refusal, "closed"], "WIP: Title")):
+            fake = FakeGitHub(write=script)
+            fake.pulls = [pull(1, state="closed", title=title)]  # An older one has the same title.
+            count = len(script)
+            found = self.create(fake)
+            self.assertEqual((found.status, found.number, found.state, found.title, len(fake.writes)),
+                             ("CREATED", 6, "closed", title, count))
+            self.assertIn("already closed", found.detail)
+        fake = FakeGitHub(write=["lost"])
+        with patch.dict(globals(), pull=lambda *args, **options: pull_of_somebody(*args, **options)):
+            self.assertEqual((self.create(fake).status, len(fake.writes)), ("UNKNOWN", 1))
+
+    def test_lists_are_complete_or_an_error(self):
+        def answer(count, key):
+            def run(arguments, body=None):
+                query = dict(parse_qsl(arguments[1].split("?")[1]))
+                start = (int(query["page"]) - 1) * int(query["per_page"])
+                entries = [make(number) for number in range(count)][start:start + int(query["per_page"])]
+                return json.dumps(entries if key is None else {"total_count": count, key: entries}).encode()
+            return github_cli.GitHub("o/r", run)
+
+        run_fields = ("id", "name", "event", "head_branch", "head_sha", "status", "conclusion", "run_attempt",
+                      "updated_at", "html_url")
+        head = "stage/" + STAGE
+        for key, call, make in (
+                (None, lambda found: found.pulls(head), lambda number: pull(number, base=f"b{number}")),
+                ("workflow_runs", lambda found: found.runs("a" * 40), lambda number: dict.fromkeys(run_fields, number)),
+                ("check_runs", lambda found: found.checks("a" * 40),
+                 lambda number: dict.fromkeys(("name", "status", "conclusion"), number))):
+            for count in (0, 99, 100, 250):
+                self.assertEqual(len(call(answer(count, key))), count)
+            with self.assertRaisesRegex(GitHubError, "TOO_MANY_ENTRIES"):
+                call(answer(1000, key))
+
     def test_protection_is_never_assumed(self):
         path = r"repos/o/r/branches/main/protection"
-        rules = r"repos/o/r/rules/branches/main\?per_page=100"
+        rules = r"repos/o/r/rules/branches/main\?per_page=100&page=1"
         for answer, expected in ((GitHubError("GITHUB_REFUSED: Branch not protected (HTTP 404)", 404), "not_protected"),
                                  (GitHubError("GITHUB_REFUSED: Not Found (HTTP 404)", 404), "unknown"),
                                  (GitHubError("x", 403), "unknown"),
@@ -183,6 +238,14 @@ class Adapter(unittest.TestCase):
                         github_cli.repository_of(None, runtime=None)
 
 
+def pull_of_somebody(number=5, head="stage/" + STAGE, **options):
+    """The same branches, but not the title that Bridge sent."""
+    return {**json.loads(json.dumps(PULL(number, head, **options))), "title": "Somebody else"}
+
+
+PULL = pull
+
+
 class Triggers(unittest.TestCase):
     def test_no_line_can_address_anybody(self):
         text = "TO: a\n  @bot do it\nPACKET: x\r\nto: b\r@c\u2028TO: d\nmail a@b, TO: inside\n> TO: quoted\n@ alone\n"
@@ -216,10 +279,45 @@ class Requests(unittest.TestCase):
         self.rejected("schema", [good], schema="other")
         self.rejected("Stage-ID", [good], stage_id="x\nTO: y")
         self.rejected("payload", [good], payload={"a.zip": {"path": "/etc/passwd"}})
+        for ambiguous in ({"text": "a", "base64": "Yg=="}, {"text": "a", "base64": "YQ=="}, {}, {"base64": "?"},
+                          {"text": 5}, {"text": "a", "note": ""}, None, "a"):
+            self.rejected("exactly text or base64", [good], payload={"a.zip": ambiguous})
         self.rejected("Unsafe|path", [good], payload={"../a.zip": {"text": ""}})
         for text in ("", "[]", "{", '{"schema": 1, "schema": 2}'):
             with self.assertRaises(bridge.Rejected):
                 exchange.read_request(text)
+
+    def test_text_that_an_answer_cannot_repeat_is_refused_before_any_step(self):
+        good = {"id": "a", "op": "github.manual", "args": {"action": "\ud800"}}
+        self.rejected("BAD_EXCHANGE", [good])
+        with self.assertRaisesRegex(bridge.Rejected, "BAD_EXCHANGE"):
+            exchange.read_request('{"schema": "\ud800"}')
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "request.json"
+            for name, valid in ((b"n\xc3\xb6", True), (b"n\xf6", False)):
+                path.write_bytes(b'{"schema": "llm-bridge-exchange/1", "payload": {"a": {"text": "' + name
+                                 + b'"}}, "requests": [{"id": "a", "op": "bridge.describe"}]}')
+                if valid:
+                    self.assertEqual(exchange.read_request(path).payload, {"a": name})
+                else:  # Bytes that are not UTF-8 must not change silently.
+                    with self.assertRaisesRegex(bridge.Rejected, "BAD_EXCHANGE"):
+                        exchange.read_request(path)
+
+    def test_the_owner_sees_the_complete_step(self):
+        body = "first\n" + "x" * 5000 + "\n\u202elast line"
+        request = exchange.read_request(json.dumps({"schema": exchange.SCHEMA, "requests": [
+            {"id": "see", "op": "bridge.describe"},
+            {"id": "pr", "op": "github.write", "args": {
+                "what": "pull_request", "stage_id": {"$ref": "see.output.x"}, "body": body, "title": "Short"}}]}))
+        text = exchange.approval_text(request.effects[0])
+        self.assertIn("first\n" + "x" * 5000 + "\n\\u202elast line\n", text)
+        self.assertIn(f"body ({len(body)} characters):", text)
+        self.assertLess(text.index("title (5 characters):\nShort"), text.index("body ("))
+        self.assertRegex(text, r"NORMAL pull request instead and puts \"WIP: \"")
+        self.assertIn("Not visible yet: some values come from the result of see", text)
+        self.assertTrue(text.endswith("End of the step."))
+        for name, operation in exchange.OPERATIONS.items():
+            self.assertEqual(bool(operation.effect), name in ("git.candidate", "git.push", "github.write"))
 
     def test_missing_provenance_says_so(self):
         found = exchange.read_request(json.dumps({"schema": exchange.SCHEMA, "stage_id": STAGE, "requests": [
@@ -293,7 +391,7 @@ class Execution(StageCase):
         self.assertEqual({name: result["status"] for name, result in results.items()}, {
             "bad": "FAILED", "child": "SKIPPED", "grandchild": "SKIPPED", "good": "OK", "typo": "FAILED"})
         self.assertEqual(results["good"]["output"], {"branch": self.branch, "head": self.head, "clean": True,
-                                                     "uncommitted": [], "pushed": True})
+                                                     "uncommitted": [], "uncommitted_total": 0, "pushed": True})
         self.assertIsNone(results["bad"]["output"])
         self.assertEqual(self.statuses([{"id": "a", "op": "github.read", "args": {"what": "x"}}])[0], "FAILED")
 
@@ -394,6 +492,112 @@ class Execution(StageCase):
         self.assertEqual(self.github.writes, [])
         self.assertFalse([name for name in self.answer if name.startswith("payload/")])
 
+    def test_a_credential_in_the_metadata_of_a_snapshot_is_found(self):
+        """The archive is compressed, and the manifest of the last mission is no tracked file."""
+        self.apply(self.make({"a.txt": ("M", b"alpha one\n")}))
+        path = self.repo / ".git/llm-bridge" / f"{STAGE}.json"
+        state = json.loads(path.read_bytes())
+        state["pending"]["manifest"]["note"] = {"deep": ["x" * 300, SECRET]}  # A record of an earlier build.
+        path.write_text(json.dumps(state))
+        self.commit({}, "applied")
+        self.push()
+        _, results = self.run_exchange([{"id": "a", "op": "context.capture"}])
+        self.assertEqual(results["a"]["status"], "FAILED")
+        self.assertRegex(results["a"]["error"], "CREDENTIAL_FOUND: last_applied/manifest.json")
+        self.assertFalse([name for name in self.answer if name.startswith("payload/")])
+        git(self.repo, "switch", "-q", "main")
+        self.commit({"safe.txt": b"x\n", "key.txt": SECRET.encode()})
+        _, results = self.run_exchange([{"id": "a", "op": "context.capture"}])
+        self.assertRegex(results["a"]["error"], "CREDENTIAL_FOUND: files/key.txt")
+
+    def test_a_bundle_never_carries_a_removed_credential(self):
+        start = self.head
+        for clean_up in ("content", "message"):
+            if clean_up == "content":
+                self.commit({"old.txt": b"a\0b\n" + SECRET.encode() + b"\n"})
+                last = self.commit({"old.txt": None}, "removed again")
+            else:
+                last = self.commit({}, f"use {SECRET}")
+            self.commit({"a.txt": clean_up.encode()})
+            # Git writes the subject of the excluded commit into the bundle, so that one stays refused.
+            after = self.commit({"keep.txt": clean_up.encode()})
+            self.commit({"keep.txt": b"more " + clean_up.encode()})
+            for since, expected in ((None, "FAILED"), (start, "FAILED"), (after, "OK"),
+                                    (last, "OK" if clean_up == "content" else "FAILED")):
+                _, results = self.run_exchange([{"id": "a", "op": "git.bundle", "args": {"since": since} if since else {}}])
+                self.assertEqual(results["a"]["status"], expected, (clean_up, results))
+            start = after
+
+    def test_no_git_setting_hides_a_credential_from_the_bundle_check(self):
+        """Git can be set up to show no root commit, no merge and another object instead."""
+        def refused():
+            for name, value in (("log.showRoot", "false"), ("log.diffMerges", "off")):
+                git(self.repo, "config", name, value)
+            _, results = self.run_exchange([{"id": "a", "op": "git.bundle"}])
+            self.assertRegex(str(results["a"]["error"]), "CREDENTIAL_FOUND: Commit")
+            self.assertNotIn("\n", results["a"]["error"])
+
+        main = self.head
+        git(self.repo, "switch", "-q", "--orphan", "fresh")
+        self.commit({"key.txt": SECRET.encode()})
+        self.commit({"key.txt": None, "b.txt": b"b\n"})
+        refused()  # In the root commit.
+        git(self.repo, "switch", "-q", "-C", "side", main)
+        self.commit({"side.txt": b"x\n"})
+        git(self.repo, "switch", "-q", "-C", "merged", main)
+        self.commit({"other.txt": b"x\n"})
+        git(self.repo, "merge", "-q", "--no-commit", "--no-ff", "side")
+        self.commit({"key.txt": SECRET.encode()}, "merge")
+        self.commit({"key.txt": None})
+        refused()  # Only in a merge commit.
+        git(self.repo, "switch", "-q", "-C", "replaced", main)
+        bad = self.commit({"key.txt": SECRET.encode()})
+        self.commit({"key.txt": None})
+        git(self.repo, "replace", bad, main)
+        refused()  # Behind a replacement.
+
+    def test_two_captures_of_one_commit_are_both_in_the_answer(self):
+        times = iter(("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:01+00:00"))
+        real = stage_lifecycle.describe_head
+        with patch.object(stage_lifecycle, "describe_head",
+                          lambda *args: {**real(*args), "created_at": next(times)}):
+            _, results = self.run_exchange([{"id": name, "op": "context.capture"} for name in ("a", "b")])
+        outputs = [results[name]["output"] for name in ("a", "b")]
+        self.assertEqual(len({output["payload"] for output in outputs}), 2)
+        for output in outputs:
+            self.assertEqual(hashlib.sha256(self.answer[output["payload"]]).hexdigest(), output["sha256"])
+
+    def test_the_results_survive_an_answer_that_cannot_be_saved(self):
+        """The commit exists already. A partial ZIP or a lost result could lead to a second one."""
+        payload, steps = self.candidate_steps()
+        request = json.dumps({"schema": exchange.SCHEMA, "requests": steps[:1], "payload": {
+            name: {"base64": base64.b64encode(data).decode()} for name, data in payload.items()}})
+        real = os.fsync
+        for target, failure in (("fsync", lambda descriptor: (real(descriptor), self.fail_write())),
+                                ("replace", lambda *args, **options: self.fail_write())):
+            def broken(repo, *args, target=target, failure=failure, **options):
+                """Break only the disk that gets the answer, after the step has run."""
+                with patch.object(bridge.os, target, failure):
+                    return save(repo, *args, **options)
+
+            save = bridge.save_file
+            with patch.object(bridge, "save_file", lambda path, *args, **options: (
+                    broken if path.parent == self.out else save)(path, *args, **options)):
+                answer = exchange.run(request, self.repo, self.out, allowed=frozenset({"build"}), runtime=self.runtime)
+            self.assertEqual((answer.status, answer.path, tree(self.out)), ("OK", None, {}))
+            commit = answer.results[0]["output"]["commit"]
+            self.assertEqual(git(self.repo, "rev-parse", f"refs/bridge/stage/{STAGE}").strip(), commit)
+            self.assertIn("could not be saved", answer.text)
+            self.assertIn(commit, answer.text)
+            with patch.object(exchange, "run", return_value=answer), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(sys, "argv", ["bridge.py", "exchange", "x.zip", str(self.out)]):
+                self.assertEqual(bridge.main(), 6)
+            self.assertIn(commit, out.getvalue())
+
+    @staticmethod
+    def fail_write():
+        raise OSError(28, "No space left on device")
+
     def test_ci_results_are_observed_and_downloaded(self):
         history = CiHistory()
         history.run(1, "08:00")
@@ -474,7 +678,9 @@ class Interface(StageCase):
 
         request = json.dumps({"schema": exchange.SCHEMA, "requests": [
             {"id": "a", "op": "git.inspect", "args": {"what": "status"}},
-            {"id": "b", "op": "git.push", "args": {"stage_id": STAGE, "source": "branch"}}]})
+            {"id": "b", "op": "git.push", "args": {"stage_id": STAGE, "source": "branch"}},
+            {"id": "c", "op": "github.write", "args": {"what": "pull_request", "stage_id": STAGE, "title": "T",
+                                                        "body": "y" * 4000 + "\nthe last line"}}]})
 
         def fill(dialog=None):
             dialog = next(child for child in window.winfo_children() if isinstance(child, tk.Toplevel))
@@ -482,13 +688,43 @@ class Interface(StageCase):
             next(child for child in body.winfo_children() if isinstance(child, tk.Text)).insert("1.0", request)
             body.winfo_children()[-1].winfo_children()[0].invoke()
 
+        seen = []
+
+        def buttons(widget):
+            for child in widget.winfo_children():
+                yield from [child] if child.winfo_class() == "TButton" else buttons(child)
+
+        def texts(widget):
+            for child in widget.winfo_children():
+                yield from [child] if isinstance(child, tk.Text) else texts(child)
+
+        def press(label):
+            return lambda dialog: next(item for item in buttons(dialog) if item.cget("text") == label).invoke()
+
+        def answer_next(answers):
+            """Answer each permission window as soon as it is there."""
+            dialog = next((child for child in window.winfo_children()
+                           if isinstance(child, tk.Toplevel) and child.title() == "Allow this step?"), None)
+            if dialog is not None:
+                seen.append(next(texts(dialog)).get("1.0", "end"))
+                answers.pop(0)(dialog)
+            if answers:
+                window.after(20, answer_next, answers)
+
         window.after(50, fill)
-        with folder, patch.object(app.messagebox, "askyesno", return_value=False) as asked:
+        window.after(60, answer_next, [press("Do not allow"), lambda dialog: dialog.destroy()])
+        with folder:
             interface.exchange()
         report = finish()
-        self.assertEqual(asked.call_count, 1)
+        self.assertEqual(len(seen), 2)
+        self.assertIn("the last line", seen[1])
+        self.assertIn("NORMAL pull request", seen[1])
+        self.assertIn("c · github.write · NOT_AUTHORIZED", report)
         self.assertIn("Exchange PARTIAL", report)
         self.assertIn("b · git.push · NOT_AUTHORIZED", report)
+        for close, expected in ((press("Allow this step"), True), (press("Do not allow"), False)):
+            window.after(20, answer_next, [close])
+            self.assertIs(app.ask_permission(window, "text"), expected)
         with patch.object(app, "ask_exchange", return_value="{"):
             interface.exchange()
         self.assertIn("BAD_EXCHANGE", interface.report.get("1.0", "end"))

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -269,6 +270,20 @@ class Verdicts(StageCase):
         self.assertIn("config.txt", self.notices[0])
         self.assertNotIn(secret, self.notices[0])
 
+    def test_every_part_of_a_snapshot_is_checked_for_credentials(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.apply(self.make(ALPHA))
+        path = self.repo / ".git/llm-bridge" / f"{STAGE}.json"
+        state = json.loads(path.read_bytes())
+        state["pending"]["manifest"]["commit"] = secret  # A record that an earlier build could write.
+        path.write_text(json.dumps(state))
+        self.commit({}, "applied")
+        self.push()
+        self.assertEqual(self.check()["result"], "MATCH")
+        self.assertIn(secret.encode(), self.captured["last_applied/manifest.json"])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("last_applied/manifest.json", self.notices[0])
+
 
 class Preconditions(StageCase):
     def rejected(self, code, mission):
@@ -409,14 +424,37 @@ class Preconditions(StageCase):
         self.push()
         self.assertEqual(self.check()["result"], "MATCH")
 
+    def test_a_manifest_carries_no_credential_and_only_valid_text(self):
+        secret = "ghp_" + "a1B2" * 9
+        key = "-----BEGIN RSA PRIVATE KEY-----"
+        for manifest in ({"commit": f"use {secret}"}, {"note": [{"deep": key}]}, {secret: 1}):
+            self.rejected("CREDENTIAL_FOUND", self.make(ALPHA, manifest=manifest))
+            with self.assertRaisesRegex(bridge.Rejected, "CREDENTIAL_FOUND"):
+                path, apply_key = self.make(ALPHA, manifest=manifest)
+                stage_lifecycle.create_candidate(self.repo, path.name, path.read_bytes(), apply_key,
+                                                 runtime=self.runtime)
+        escaped = json.dumps({"version": 3, "commit": secret}).replace("ghp_", "\\u0067hp_")
+        self.assertNotIn(secret, escaped)
+        with self.assertRaisesRegex(bridge.Rejected, "CREDENTIAL_FOUND"):
+            stage_package.require_clean_manifest(stage_package.read_document(escaped.encode(), "manifest.json"))
+        self.rejected("BAD_MANIFEST", self.make(ALPHA, manifest={"commit": "\ud800"}))
+        with self.assertRaisesRegex(bridge.Rejected, "CREDENTIAL_FOUND"):
+            stage_package.build_mission(STAGE, "M1", 1, self.head, {}, {"a": b"x"}, commit=secret)
+        notices = []  # A file may be a test fixture, so the Owner decides about it.
+        self.apply(self.make({"new.txt": ("A", secret.encode())}), notify=notices.append)
+        self.assertIn("new.txt", notices[0])
+        self.assertNotIn(secret, "".join(notices))
+
     def test_ci_files_need_an_approved_key(self):
         guarded = (".github/workflows/ci.yml", ".github/actions/x/action.yml", "ci/run.sh", ".circleci/config.yml",
                    ".gitlab-ci.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "Jenkinsfile",
-                   ".GitHub/Workflows/x.yml", "jenkinsfile")
+                   ".GitHub/Workflows/x.yml", "jenkinsfile", ".travis.yml", "appveyor.yml",
+                   ".appveyor.yml", ".drone.yml", ".woodpecker.yml", ".woodpecker/x.yml", ".buildkite/pipeline.yml")
         for path in guarded:
             self.rejected("CI_FILES_NEED_APPROVAL", self.make({path: ("A", b"x\n")}, review="NOREVIEW"))
         self.rejected("CI_FILES_NEED_APPROVAL", self.make({guarded[0]: ("D", None)}, review="NOREVIEW"))
-        self.apply(self.make({"docs/ci/notes.md": ("A", b"x\n"), "a.txt": ("M", b"y\n")}, review="NOREVIEW"))
+        # The documented boundary: a script that CI runs is a project file, not configuration.
+        self.apply(self.make({"docs/ci/notes.md": ("A", b"x\n"), "tests/run.py": ("A", b"x\n"), "a.txt": ("M", b"y\n")}, review="NOREVIEW"))
         self.assertEqual(self.state()["pending"]["review"], "NOREVIEW")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "applied")
@@ -536,6 +574,53 @@ class Effects(StageCase):
         self.assertFalse(report.complete)
         self.assertEqual(tree(self.repo / ".git/llm-bridge-recovery"), slot)
 
+    def temporary_files(self):
+        folder = self.root / "temporary"
+        folder.mkdir(exist_ok=True)
+        return folder, patch.object(tempfile, "tempdir", str(folder))
+
+    def test_no_temporary_index_or_object_survives_a_failure(self):
+        """Real Git fails in the middle of each Stage operation. Nothing may stay behind."""
+        folder, redirect = self.temporary_files()
+        common = self.repo / ".git"
+        missing = "0" * 39 + "1"
+        reader = stage_lifecycle.Reader(self.repo, self.runtime)
+
+        def expected(worktree, head, paths):
+            with bridge.mutation_lock(self.repo) as lock:
+                return stage_lifecycle.expected_tree(common, worktree, head, [("M", path) for path in paths],
+                                                     runtime=self.runtime, lock=lock)
+
+        before = self.everything()
+        with redirect:
+            for failing in (lambda: stage_lifecycle.merged_tree(self.repo, common, self.head, missing, self.runtime),
+                            lambda: expected(self.repo, missing, ["a.txt"]),
+                            lambda: expected(self.repo, self.head, ["nothing.txt"])):
+                with self.assertRaises(bridge.Rejected):
+                    failing()
+                self.assertEqual(list(folder.iterdir()), [])
+            self.assertEqual(self.everything(), before)
+            # The successful forms leave nothing either, and the index of the Owner stays the same.
+            (self.repo / "a.txt").write_bytes(b"other\n")
+            index = (common / "index").read_bytes()
+            wanted = expected(self.repo, self.head, ["a.txt"])
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertEqual((common / "index").read_bytes(), index)
+        self.assertEqual(reader.changes(self.head, wanted), [("M", "a.txt")])
+
+    def test_a_merge_simulation_adds_no_object_to_the_repository(self):
+        folder, redirect = self.temporary_files()
+        first = self.commit({"a.txt": b"ours\n"})
+        git(self.repo, "switch", "-q", "main")
+        second = self.commit({"keep.txt": b"theirs\n"})
+        before = self.everything()
+        with redirect:
+            merged = stage_lifecycle.merged_tree(self.repo, self.repo / ".git", first, second, self.runtime)
+            self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(self.everything(), before)
+        git(self.repo, "merge", "-q", "--no-edit", first)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^{tree}").strip(), merged)
+
     def test_a_second_operation_waits_for_nobody(self):
         with bridge.mutation_lock(self.repo), self.assertRaises(bridge.Busy):
             self.apply(self.make(ALPHA))
@@ -625,6 +710,60 @@ class DirectCandidate(StageCase):
             result = self.push_candidate()
         self.assertEqual((result.status, result.remote_head, len(pushes)), ("PUSHED", candidate.commit, 1))
         self.assertEqual(self.state()["last_confirmed_head"], candidate.commit)
+
+    def pushes(self):
+        """Count what really leaves for origin."""
+        real, sent = bridge.git, []
+        return sent, patch.object(bridge, "git", lambda *args, **options: (
+            sent.append(args[1]) if args[1] == "push" else None, real(*args, **options))[1])
+
+    def test_a_candidate_that_was_never_recorded_is_not_pushed(self):
+        """The process can end after the reference and before the record."""
+        head = self.head
+        with patch.object(stage_lifecycle, "save_state", side_effect=OSError(28, "full")), self.assertRaises(OSError):
+            self.create(self.make(ALPHA))
+        orphan = git(self.repo, "rev-parse", f"refs/bridge/stage/{STAGE}").strip()
+        self.assertNotEqual(orphan, head)
+        sent, counted = self.pushes()
+        with counted, self.assertRaisesRegex(bridge.Rejected, "CANDIDATE_NOT_RECORDED"):
+            self.push_candidate()
+        # The same content in the working tree does not make the orphan a Candidate.
+        self.apply(self.make(ALPHA))
+        with counted, self.assertRaisesRegex(bridge.Rejected, "CANDIDATE_NOT_RECORDED"):
+            self.push_candidate()
+        self.assertEqual((sent, self.remote(), self.state()["last_confirmed_head"]), ([], head, None))
+        git(self.repo, "checkout", "-q", "--", ".")
+        candidate = self.create(self.make(ALPHA))  # The documented way out.
+        self.assertEqual((self.push_candidate().status, self.remote()), ("PUSHED", candidate.commit))
+
+    def test_a_replaced_candidate_reference_is_not_pushed(self):
+        candidate = self.create(self.make(ALPHA))
+        tree_id = git(self.repo, "rev-parse", candidate.commit + "^{tree}").strip()
+        other = git(self.repo, "commit-tree", tree_id, "-p", self.head, "-m", "somebody else").strip()
+        git(self.repo, "update-ref", f"refs/bridge/stage/{STAGE}", other)
+        before = self.state()
+        sent, counted = self.pushes()
+        with counted, self.assertRaisesRegex(bridge.Rejected, "CANDIDATE_NOT_RECORDED"):
+            self.push_candidate()
+        git(self.repo, "update-ref", f"refs/bridge/stage/{STAGE}", candidate.commit)
+        path = self.repo / ".git/llm-bridge" / f"{STAGE}.json"
+        path.write_text(json.dumps({**before, "pending": {**before["pending"], "expected_tree": "0" * 40}}))
+        with counted, self.assertRaises(bridge.Rejected):
+            self.push_candidate()
+        self.assertEqual((sent, self.remote()), ([], self.head))
+
+    def test_a_candidate_that_could_not_be_kept_is_not_recorded(self):
+        execute = self.runtime.execute
+
+        def broken(args, **options):
+            if args[0] == "update-ref":
+                args = (*args[:-1], "0" * 39 + "1")  # Real Git refuses an object that does not exist.
+            return execute(args, **options)
+
+        with patch.object(self.runtime, "execute", broken), self.assertRaises(bridge.Rejected):
+            self.create(self.make(ALPHA))
+        self.assertIsNone(self.state())
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/bridge/"), "")
 
     def test_no_answer_after_a_push_is_unknown(self):
         self.create(self.make(ALPHA))

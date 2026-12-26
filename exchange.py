@@ -71,10 +71,11 @@ class Request:
 
 def read_request(source) -> Request:
     """Read an Exchange.zip from a path or from bytes, or a pasted JSON text or .json file."""
+    pasted = source.encode("utf-8", "surrogatepass") if isinstance(source, str) else None
     if isinstance(source, Path) and source.suffix.lower() == ".json":
-        source = bridge.package_bytes(source).decode("utf-8", "replace")
-    if isinstance(source, str):
-        document = _json(source.encode("utf-8"), "The pasted text")
+        pasted = bridge.package_bytes(source)
+    if pasted is not None:
+        document = _json(pasted, "The request")
         requests, payload = document.get("requests"), _pasted_payload(document.get("payload", {}))
     else:
         entries = package.read_entries(source if isinstance(source, bytes) else bridge.package_bytes(source))
@@ -100,12 +101,14 @@ def read_request(source) -> Request:
 
 
 def _json(raw: bytes, name: str, *, kind=dict):
+    """Refuse here what the answer could not repeat, because effects may run before it is written."""
     try:
         if len(raw) > MAX_REQUEST:
             raise ValueError
         document = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=bridge.json_object)
         if not isinstance(document, kind):
             raise ValueError
+        json.dumps(document, ensure_ascii=False).encode("utf-8")
         return document
     except Rejected:
         raise
@@ -114,9 +117,12 @@ def _json(raw: bytes, name: str, *, kind=dict):
 
 
 def _pasted_payload(value: object) -> dict[str, bytes]:
+    def decode(item) -> bytes:
+        (form, text), = item.items()  # Two forms could disagree, so there is exactly one.
+        return {"text": lambda: text.encode("utf-8"), "base64": lambda: base64.b64decode(text, validate=True)}[form]()
+
     try:
-        return {name: item["text"].encode("utf-8") if item.keys() == {"text"}
-                else base64.b64decode(item["base64"], validate=True) for name, item in value.items()}
+        return {name: decode(item) for name, item in value.items()}
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise Rejected("BAD_EXCHANGE: Every payload entry needs exactly text or base64.") from error
 
@@ -210,9 +216,14 @@ class Session:
         return github_cli.GitHub(name, self.github_run)
 
     def add(self, name: str, data: bytes) -> dict[str, object]:
-        """Add one file to the answer. It must fit, and it must not carry a credential."""
-        if stage_lifecycle.CREDENTIAL.search(data):
-            raise Rejected(f"CREDENTIAL_FOUND: {name} looks like it contains a credential, so it is not sent.")
+        """Add one file to the answer. It must fit, and no part of it may carry a credential."""
+        parts = package.read_entries(data) if name.endswith(".zip") else {name: data}
+        if flagged := package.credential_parts(parts):
+            raise Rejected(f"CREDENTIAL_FOUND: {flagged[0]} looks like it contains a credential, so it is not sent.")
+        original, number = name, 1
+        while self.payload.get(name, data) != data:  # Two captures of one commit differ in their time.
+            number += 1
+            name = f"{number}_{original}"
         if sum(map(len, self.payload.values())) + len(data) > bridge.LIMIT // 2:
             raise Rejected("TOO_LARGE: The answer would exceed 128 MiB.")
         self.payload[name] = data
@@ -222,7 +233,7 @@ class Session:
 def _describe(session, args):
     return {"bridge_version": bridge.VERSION, "schema": SCHEMA,
             "operations": {name: {"required": sorted(item.required), "optional": sorted(item.optional),
-                                  "needs_permission": item.effect, "purpose": item.purpose}
+                                  "needs_permission": bool(item.effect), "effect": item.effect, "purpose": item.purpose}
                            for name, item in OPERATIONS.items()},
             "limits": {"steps": MAX_STEPS, "references": '{"$ref": "step.output.name"}'},
             "github_cli": github_cli.tool_status(session.github_run)}
@@ -239,17 +250,13 @@ def _capture(session, args):
             path = found.path
             result = {"head": found.meta["head"], "branch": found.meta["branch"], "stage_id": stage,
                       "identity_check": found.meta["identity_check"], "last_applied": found.meta["last_applied"]}
-            files = package.read_snapshot(path).files
         else:
             path = Path(temporary) / f"snapshot_{meta['head'][:7]}.zip"
             bridge.snapshot(repo, path, runtime=session.runtime, storage=session.storage,
                             notify=session.notices.append)
-            document, files = bridge.load_snapshot(path)
+            document, _ = bridge.load_snapshot(path)
             result = {"head": document["head"], "branch": document["branch"],
                       "unpushed": document.get("unpushed", False)}
-        for name, data in files.items():  # The archive is compressed, so look at the files themselves.
-            if stage_lifecycle.CREDENTIAL.search(data):
-                raise Rejected(f"CREDENTIAL_FOUND: {name!r} looks like it contains a credential, so it is not sent.")
         return {**result, **session.add(path.name, path.read_bytes())}
 
 
@@ -268,7 +275,7 @@ def _inspect(session, args):
         dirty = bridge.git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none",
                            runtime=session.runtime)
         return {"branch": meta["branch"], "head": meta["head"], "clean": not dirty,
-                "uncommitted": [entry for entry in bridge.nul(dirty)][:200],
+                "uncommitted": bridge.nul(dirty)[:200], "uncommitted_total": len(bridge.nul(dirty)),
                 "pushed": bridge.pushed_to_origin(repo, meta, runtime=session.runtime)}
     if what == "log":
         count = args.get("count", 20)
@@ -295,11 +302,19 @@ def _inspect(session, args):
 
 def _bundle(session, args):
     repo = bridge.directory(session.repository())
-    meta, index, paths = bridge.git_state(repo, clean=True, runtime=session.runtime)
+    meta, *_ = bridge.git_state(repo, clean=True, runtime=session.runtime)
     since = _commit(args["since"]) if args.get("since") is not None else None
-    for name, data in bridge.read_tree(repo, paths).items():
-        if stage_lifecycle.CREDENTIAL.search(data):
-            raise Rejected(f"CREDENTIAL_FOUND: {name!r} looks like it contains a credential, so it is not sent.")
+    # A bundle has every version of a file, and the commit messages. A removed credential is still in it.
+    commits = f"{since}..{meta['head']}" if since else meta["head"]
+    for search in ("-G", "--grep="):
+        found = session.runtime.execute(
+            ("log", "--max-count=1", "--format=%h", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--text",
+             "--root", "--diff-merges=separate", "--no-patch", "--extended-regexp",
+             search + package.CREDENTIAL_PATTERN, commits),
+            cwd=repo, profile="stage-bundle").stdout.decode("ascii").strip()
+        if found:
+            raise Rejected(f"CREDENTIAL_FOUND: Commit {found} looks like it contains a credential, so its history "
+                           "is not sent.")
     with tempfile.TemporaryDirectory(prefix="llm-bridge-exchange-") as temporary:
         path = Path(temporary).resolve() / f"{repo.name}_{meta['head'][:7]}.bundle"
         session.runtime.execute(("bundle", "create", "--quiet", str(path), "HEAD", *(["^" + since] if since else [])),
@@ -391,7 +406,7 @@ class Operation:
     purpose: str
     required: frozenset[str] = frozenset()
     optional: frozenset[str] = frozenset()
-    effect: bool = False
+    effect: str = ""  # What changes outside Bridge. Such a step needs the Owner's permission.
 
 
 OPERATIONS = {
@@ -402,18 +417,44 @@ OPERATIONS = {
     "git.bundle": Operation(_bundle, "Export the committed history of HEAD as a Git bundle.",
                             optional=frozenset({"since"})),
     "git.candidate": Operation(_candidate, "Build one commit of a keyed Stage Mission without touching the checkout.",
-                               frozenset({"mission", "key"}), effect=True),
+                               frozenset({"mission", "key"}), effect=(
+                                   "Creates one commit in your repository and keeps it under refs/bridge/stage/. "
+                                   "Your files, index and branches stay unchanged.")),
     "git.push": Operation(_push, "Push the Candidate or the stage branch to stage/<Stage-ID>, never by force.",
-                          frozenset({"stage_id"}), frozenset({"source"}), effect=True),
+                          frozenset({"stage_id"}), frozenset({"source"}), effect=(
+                              "Publishes a commit on origin as stage/<Stage-ID>. Without a source, this is the "
+                              "Candidate commit that Bridge built.")),
     "github.read": Operation(_read, "Read a repository, branch, commit, pull request or protection.",
                              frozenset({"what"}), frozenset({"name"})),
     "github.download": Operation(_download, "Download and validate the CI result of one run.", frozenset({"run_id"})),
     "github.write": Operation(_write, "Create a Draft pull request for a stage branch.",
-                              frozenset({"what", "stage_id", "title"}), frozenset({"body", "base"}), effect=True),
+                              frozenset({"what", "stage_id", "title"}), frozenset({"body", "base"}), effect=(
+                                  "Creates a Draft pull request on GitHub. Without a base, it goes to main. "
+                                  "If GitHub answers that this repository cannot have Draft pull requests, Bridge "
+                                  "creates a NORMAL pull request instead and puts \"WIP: \" before the title. "
+                                  "Lines of the body that would address somebody are quoted.")),
     "github.observe": Operation(_observe, "Read the newest CI result, runs or checks of a commit.",
                                 frozenset({"commit"}), frozenset({"what", "branch"})),
     "github.manual": Operation(_manual, "Name a step that only the Owner takes.", frozenset({"action"})),
 }
+
+
+def approval_text(step: Step) -> str:
+    """Everything that the Owner allows with this step. Nothing is shortened or left out silently."""
+    def visible(text: str) -> str:
+        return "".join(char if char == "\n" or char in "\t\u200c\u200d" or char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+
+    operation = OPERATIONS[step.op]
+    lines = [f"Step {step.name}: {step.op}", operation.purpose, "", "What it changes:", operation.effect]
+    if sources := sorted(set(_references(step.args))):
+        lines += ["", "Not visible yet: some values come from the result of " + ", ".join(sources)
+                  + " while the exchange runs."]
+    # Short values first, so that a long text cannot push them out of sight.
+    values = {key: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+              for key, value in step.args.items()}
+    for key, text in sorted(values.items(), key=lambda item: len(item[1])):
+        lines += ["", f"{key} ({len(text)} characters):", visible(text)]
+    return "\n".join(lines) + "\n\nEnd of the step."
 
 
 # ------------------------------------------------------------------ execution and answer
@@ -423,7 +464,7 @@ OPERATIONS = {
 class Answer:
     status: str
     results: list[dict[str, object]]
-    path: Path | None
+    path: Path | None  # None if the answer was not saved; then ``text`` has every result.
     text: str
 
 
@@ -440,7 +481,7 @@ def overall(results: list[dict[str, object]]) -> str:
 def _clean(value: object) -> object:
     """No result repeats a credential that a message or a commit might contain."""
     if isinstance(value, dict):
-        return {key: _clean(item) for key, item in value.items()}
+        return {_clean(key): _clean(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_clean(item) for item in value]
     return SECRETS.sub("[REDACTED]", value) if isinstance(value, str) else value
@@ -510,14 +551,24 @@ def run(source, repo=None, output=None, *, allowed=frozenset(), runtime: GitRunt
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "payload": {name: {"size": len(data), "sha256": bridge.digest(data)}
                     for name, data in sorted(session.payload.items())}}
+    manifest = _clean(manifest)
     text = start_here(manifest, results, [_clean(notice) for notice in session.notices])
-    path = None
-    if folder is not None:
-        path = folder / f"Exchange_{manifest['exchange_id']}.zip"
+    if folder is None:
+        return Answer(manifest["status"], results, None, text)
+    path = folder / f"Exchange_{manifest['exchange_id']}.zip"
+    try:
         raw = package.write_zip({
             "manifest.json": bridge.encode(manifest), "requests.json": bridge.encode(_clean(request.source)),
             "results.json": bridge.encode(results), "START-HERE.md": text.encode("utf-8"),
             **{"payload/" + name: data for name, data in session.payload.items()}})
-        with path.open("xb") as stream:
-            stream.write(raw)
+        # The name is new. The complete file appears under it in one step, or not at all.
+        bridge.save_file(path, raw, None, root=folder, replace=True,
+                         before_publish=lambda: None, on_publish=lambda mode: None)
+    except (OSError, ValueError) as error:
+        # The steps already ran. Losing their results could make somebody repeat an effect.
+        text = quote_triggers(
+            f"The answer ZIP could not be saved. {bridge.diagnostic(error)}\nThe steps below did run. Do not repeat a "
+            f"step with an effect before you checked it. Files for payload/ are lost.\n\n{text}\n"
+            f"{json.dumps(results, indent=2)}\n")
+        return Answer(manifest["status"], results, None, text)
     return Answer(manifest["status"], results, path, text)

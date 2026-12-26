@@ -397,7 +397,11 @@ _CANDIDATE_FORMS = {
         ("commit-tree", _OID, "-p", _OID, "-F", "-"),
         ("update-ref", "--no-deref", _STAGE_REF, _OID),
     ),
+    # A bundle of history, and the search for credentials in exactly that history.
     "stage-bundle": (
+        *(("log", "--max-count=1", "--format=%h", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--text",
+           "--root", "--diff-merges=separate", "--no-patch", "--extended-regexp", search, commits)
+          for search in ("-G[^\0\n]+", "--grep=[^\0\n]+") for commits in (_OID, rf"{_OID}\.\.{_OID}")),
         ("bundle", "create", "--quiet", _ABSOLUTE, "HEAD"),
         ("bundle", "create", "--quiet", _ABSOLUTE, "HEAD", rf"\^{_OID}"),
     ),
@@ -502,8 +506,11 @@ PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
         metadata_effects=("objects", "refs/bridge/stage/<stage-id>"),
         base_overrides=(_FS, _EDITOR, _SEQ_EDITOR, *_NO_MAINTENANCE), process_tree_containment=True),
     "stage-bundle": OperationProfile(
-        "stage-bundle", frozenset({"bundle"}), timeout_seconds=300,
-        metadata_effects=("explicit bundle file only",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+        "stage-bundle", frozenset({"bundle", "log"}), timeout_seconds=300,
+        metadata_effects=("explicit bundle file only",), base_overrides=(
+            _FS, _EDITOR, _SEQ_EDITOR,
+            # A bundle has the original objects, so the search must not see their replacements.
+            ConfigOverride("core.useReplaceRefs", "false", "Bridge stage-bundle profile"))),
 })
 PATCH_BRANCH_PREFIX = "bridge/patch-candidate/"
 MISSION_BRANCH_PREFIX = "bridge/mission-candidate/"

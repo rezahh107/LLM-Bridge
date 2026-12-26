@@ -15,7 +15,7 @@ import subprocess
 from urllib.parse import quote
 
 from bridge import Rejected, configured_origins
-from ci_result import EvidenceError, fetch_result, redact, select
+from ci_result import EvidenceError, fetch_result, pages, redact, select
 from git_runtime import GitRuntime
 
 TIMEOUT = 60
@@ -100,6 +100,8 @@ class PullRequest:
     url: str | None = None
     draft: bool | None = None
     title: str | None = None
+    state: str | None = None
+    head: str | None = None
     head_sha: str | None = None
     base: str | None = None
 
@@ -122,6 +124,13 @@ class GitHub:
             return json.loads(answer)
         except ValueError:
             raise NoAnswer("GITHUB_UNREACHABLE: The answer is not JSON.") from None
+
+    def _all(self, path: str, key: str | None = None) -> list[dict[str, object]]:
+        """A complete list. A list that GitHub does not end is an error, never a silent part."""
+        try:
+            return pages(self.get, path, key)
+        except EvidenceError as error:
+            raise GitHubError(f"TOO_MANY_ENTRIES: {error}") from error
 
     def _evidence(self, path: str, *, raw=False):
         """The same requests in the form that ci_result.py expects."""
@@ -159,7 +168,7 @@ class GitHub:
         else:
             state, detail = "protected", sorted(key for key, value in classic.items() if value and key != "url")
         try:
-            rules = sorted({rule["type"] for rule in self.get(f"/rules/branches/{path}?per_page=100")})
+            rules = sorted({rule["type"] for rule in self._all(f"/rules/branches/{path}")})
         except GitHubError:
             rules = None
         return {"branch": name, "classic": state, "classic_settings": detail, "rulesets": rules}
@@ -169,18 +178,22 @@ class GitHub:
             raise GitHubError("BAD_REQUEST: A pull request needs its number.")
         return _pull(self.get(f"/pulls/{number}"))
 
-    def open_pulls(self, head: str):
+    def pulls(self, head: str, *, base: str | None = None, state: str = "open"):
+        """Pull requests of one branch of this repository. GitHub allows one open one for each base."""
         owner = self.repository.split("/")[0]
-        query = quote(f"{owner}:{branch_name(head)}", safe="")
-        return [_pull(item) for item in self.get(f"/pulls?state=open&per_page=100&head={query}")]
+        query = "&head=" + quote(f"{owner}:{branch_name(head)}", safe="")
+        if base is not None:
+            query += "&base=" + quote(branch_name(base), safe="")
+        found = [_pull(item) for item in self._all(f"/pulls?state={state}{query}")]
+        return [item for item in found if item["head"] == head and base in (None, item["base"])]
 
     def runs(self, sha: str):
-        found = self.get(f"/actions/runs?per_page=100&head_sha={commit_id(sha)}")["workflow_runs"]
+        found = self._all(f"/actions/runs?head_sha={commit_id(sha)}", "workflow_runs")
         return [{key: run[key] for key in ("id", "name", "event", "head_branch", "head_sha", "status", "conclusion",
                                            "run_attempt", "updated_at", "html_url")} for run in found]
 
     def checks(self, sha: str):
-        found = self.get(f"/commits/{commit_id(sha)}/check-runs?per_page=100")["check_runs"]
+        found = self._all(f"/commits/{commit_id(sha)}/check-runs", "check_runs")
         return [{key: check[key] for key in ("name", "status", "conclusion")} for check in found]
 
     def reference_result(self, sha: str, branch: str):
@@ -203,30 +216,36 @@ class GitHub:
         branch_name(head), branch_name(base)
         if head == base or not title.strip() or "\n" in title or "\r" in title:
             raise GitHubError("BAD_REQUEST: A pull request needs two branches and a title of one line.")
-        if found := self.open_pulls(head):
-            return PullRequest("EXISTING", "This branch already has an open pull request.", **found[0])
-        note = ""
-        request = {"title": title, "head": head, "base": base, "body": body, "draft": True}
+        known = self.pulls(head, base=base, state="all")
+        if found := [item for item in known if item["state"] == "open"]:
+            return PullRequest("EXISTING", f"This branch already has an open pull request to {base}.", **found[0])
+        before = {item["number"] for item in known}
+        note, request = "", {"title": title, "head": head, "base": base, "body": body, "draft": True}
         try:
-            answer = self._post(request)
-        except NoAnswer as error:
-            return self._after_silence(head, str(error))
-        except GitHubError as error:
-            if not _DRAFT_REFUSED.search(str(error)):
-                return PullRequest("NOT_CREATED", str(error))
-            # Only this exact refusal allows a normal pull request, and the title says so.
-            note = " This plan does not support Draft pull requests, so it is a normal one marked WIP."
-            title = title if title.startswith("WIP") else "WIP: " + title
             try:
-                answer = self._post({**request, "title": title, "draft": False})
-            except NoAnswer as second:
-                return self._after_silence(head, str(second))
-            except GitHubError as second:
-                return PullRequest("NOT_CREATED", str(second))
+                answer = self._post(request)
+            except NoAnswer:
+                raise
+            except GitHubError as error:
+                if not _DRAFT_REFUSED.search(str(error)):
+                    raise
+                # Only this exact refusal allows a normal pull request, and the title says so.
+                note = " This plan does not support Draft pull requests, so it is a normal one marked WIP."
+                request.update(title=title if title.startswith("WIP") else "WIP: " + title, draft=False)
+                answer = self._post(request)
+        except NoAnswer as error:
+            return self._after_silence(request, before, str(error))
+        except GitHubError as error:
+            return PullRequest("NOT_CREATED", str(error))
         try:
-            return PullRequest("CREATED", "GitHub reports the new pull request." + note, **self.pull(answer["number"]))
+            found = self.pull(answer["number"])
         except (GitHubError, KeyError, TypeError):
-            return self._after_silence(head, "The new pull request could not be read back.")
+            return self._after_silence(request, before, "The new pull request could not be read back.")
+        if (found["head"], found["base"]) != (head, base):
+            return PullRequest("UNKNOWN", "GitHub reports a pull request of other branches. Look at GitHub.", **found)
+        if request["draft"] and not found["draft"]:
+            note = " GitHub made it a normal pull request, although a Draft was requested."
+        return PullRequest("CREATED", "GitHub reports the new pull request." + note, **found)
 
     def _post(self, request: dict[str, object]):
         answer = self._run(["api", "--method", "POST", f"repos/{self.repository}/pulls", "--input", "-"],
@@ -236,20 +255,25 @@ class GitHub:
         except ValueError:
             raise NoAnswer("GITHUB_UNREACHABLE: The answer is not JSON.") from None
 
-    def _after_silence(self, head: str, problem: str) -> PullRequest:
-        """Look at GitHub before anybody decides about a retry."""
+    def _after_silence(self, request: dict[str, object], before: set[int], problem: str) -> PullRequest:
+        """Look at GitHub before anybody decides about a retry, also for one that was closed meanwhile."""
         try:
-            found = self.open_pulls(head)
+            found = [item for item in self.pulls(request["head"], base=request["base"], state="all")
+                     if item["number"] not in before]
         except GitHubError as error:
             return PullRequest("UNKNOWN", f"{problem} The readback failed too: {error} Look at GitHub before a retry.")
-        if found:
-            return PullRequest("CREATED", f"{problem} The readback found the pull request.", **found[0])
-        return PullRequest("NOT_CREATED", f"{problem} The readback found no pull request.")
+        for item in found:
+            if item["title"] == request["title"]:
+                closed = "" if item["state"] == "open" else " It is already closed."
+                return PullRequest("CREATED", f"{problem} The readback found the pull request.{closed}", **item)
+        # A request without an answer may still arrive, so an empty list proves nothing.
+        return PullRequest("UNKNOWN", f"{problem} The readback found no such pull request yet. "
+                           "Look at GitHub before a retry.")
 
 
 def _pull(found) -> dict[str, object]:
     return {"number": found["number"], "url": found["html_url"], "draft": found["draft"], "title": found["title"],
-            "head_sha": found["head"]["sha"], "base": found["base"]["ref"]}
+            "state": found["state"], "head": found["head"]["ref"], "head_sha": found["head"]["sha"], "base": found["base"]["ref"]}
 
 
 def branch_name(value: object) -> str:

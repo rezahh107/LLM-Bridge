@@ -26,9 +26,6 @@ import stage_package as package
 STATE_FOLDER = "llm-bridge"
 RESULTS = ("BASELINE", "MATCH", "SYNC_OK", "RESTORED", "MISMATCH")
 STALE_MAIN = " origin/main could not be refreshed, so the local reference may be stale."
-CREDENTIAL = re.compile(
-    rb"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60}|AKIA[0-9A-Z]{16}"
-    rb"|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")
 RECOVERY_STEPS = (
     "Close editors and other Git tools. Save a copy of any edit of your own. "
     "In GitHub Desktop, discard all changes of this repository. "
@@ -154,7 +151,10 @@ def merged_tree(repo: Path, common: Path, first: str, second: str, runtime: GitR
                 repository_environment=RepositoryEnvironment(None, Path(objects).resolve(), common / "objects"))
         except GitRuntimeError as error:
             raise Rejected(bridge._runtime_git_failure("merge-tree", error)) from error
-    return result.stdout.decode("utf-8").split("\n", 1)[0] if result.record.exit_code == 0 else None
+    # Git also answers 1 when it cannot read a commit, but only a real conflict prints a tree.
+    if not (found := result.stdout.decode("utf-8", "replace").split("\n", 1)[0]):
+        raise Rejected("Git could not compare the merge, because it cannot read one of its commits.")
+    return found if result.record.exit_code == 0 else None
 
 
 # ------------------------------------------------------------------ network reads
@@ -294,6 +294,9 @@ def require_applicable(repo: Path, mission: package.StageMission, *, runtime: Gi
     if excluded := ignored_additions(repo, mission, base, runtime):
         raise Rejected(f"IGNORED_FILE: The repository's ignore rules exclude {sorted(excluded)[0]!r}. "
                        "Send a rule change in its own mission first.")
+    if flagged := package.credential_parts(mission.payload):
+        bridge.report_notice(notify, "Review before you commit or push; these files of the mission look like they "
+                             "contain a credential: " + ", ".join(flagged[:10]))
     return Checkout(repo, common, checked, base, state)
 
 
@@ -330,9 +333,12 @@ def require_exact_tree(reader: Reader, head: str, tree: str, mission: package.St
         raise Rejected("Git would record other changes than the mission names. Check .gitattributes.")
 
 
-def pending_record(mission: package.StageMission, head: str, tree: str) -> dict[str, object]:
-    return {"mission": mission.name.mission, "rev": mission.name.rev, "base_head": head, "expected_tree": tree,
-            "mission_zip_sha256": mission.zip_sha256, "review": mission.review, "manifest": mission.manifest}
+def pending_record(mission: package.StageMission, head: str, tree: str,
+                   candidate: str | None = None) -> dict[str, object]:
+    """``candidate`` is the one commit that Bridge itself built for this mission."""
+    return {"candidate": candidate, "mission": mission.name.mission, "rev": mission.name.rev, "base_head": head,
+            "expected_tree": tree, "mission_zip_sha256": mission.zip_sha256, "review": mission.review,
+            "manifest": mission.manifest}
 
 
 @contextmanager
@@ -533,13 +539,13 @@ def capture(repo, folder, *, notify=None, describe=None, runtime: GitRuntime | N
                            reader.reference("refs/remotes/origin/main"), note)
         document = describe_head(reader, meta, files, verdict)
         text = {path: data for path, data in files.items() if not package.is_binary(data)}
-        flagged = [path for path, data in text.items() if CREDENTIAL.search(data)]
-        if flagged:
-            bridge.report_notice(notify, "Review before sharing; these tracked files look like they contain a "
-                                 "credential: " + ", ".join(sorted(flagged)[:10]))
+        entries = package.snapshot_entries(
+            document, text, verdict.applied["manifest"] if verdict.applied is not None else None)
+        if flagged := package.credential_parts(entries):
+            bridge.report_notice(notify, "Review before sharing; these parts of the Snapshot look like they contain "
+                                 "a credential: " + ", ".join(flagged[:10]))
         save_state(common, state)
-        package.write_snapshot(output, document, text,
-                               verdict.applied["manifest"] if verdict.applied is not None else None)
+        package.write_snapshot(output, entries)
         return CaptureResult(output, document)
 
 
@@ -633,10 +639,12 @@ def create_candidate(repo, filename: str, raw: bytes, key: str, *, notify=None,
 
         commit = run("commit-tree", tree, "-p", checkout.head, "-F", "-", overrides=identity,
                      input_data=mission.commit_message.encode("utf-8"))
-        run("update-ref", "--no-deref", candidate_reference(mission.name.stage_id), commit)
         if (reader.parents(commit), reader.tree(commit)) != ([checkout.head], tree):
-            raise Rejected("The new commit differs from the mission. It was not published.")
-        checkout.state["pending"] = pending_record(mission, checkout.head, tree)
+            raise Rejected("The new commit differs from the mission. It was not kept.")
+        # The reference only keeps the commit alive. The record makes it a Candidate: push refuses
+        # any other commit, so an interruption between these two steps publishes nothing.
+        run("update-ref", "--no-deref", candidate_reference(mission.name.stage_id), commit)
+        checkout.state["pending"] = pending_record(mission, checkout.head, tree, commit)
         save_state(checkout.common, checkout.state)
         return CandidateCommit(mission.name.stage_id, commit, tree, checkout.head, mission.changes)
 
@@ -655,7 +663,10 @@ def push(repo, stage_id: str, *, source: str = "candidate", notify=None, runtime
         commit = reader.reference(reference) if reference else None
         if commit is None:
             raise Rejected(f"NOTHING_TO_PUSH: There is no {source} commit for {stage_id}.")
-        before = remote_heads(repo, branch, "main")
+        state = load_state(common, stage_id)
+        if source == "candidate":
+            confirm_candidate(reader, common, state, branch, commit)
+        before = remote_heads(repo, branch)
         if before is None:
             raise Rejected("NO_REMOTE_READBACK: Bridge cannot read origin, so it did not push.")
         status, detail = "ALREADY_PRESENT", "origin already has this commit."
@@ -673,14 +684,20 @@ def push(repo, stage_id: str, *, source: str = "candidate", notify=None, runtime
             else:
                 status, detail = "UNKNOWN", "origin reports another commit. Inspect the branch before any retry."
         if status in {"PUSHED", "ALREADY_PRESENT"} and source == "candidate":
-            state = load_state(common, stage_id)
-            fresh = "main" not in before or refresh_main(repo, lock)
-            verdict = evaluate(reader, common, state, branch, commit,
-                               reader.reference("refs/remotes/origin/main"), "" if fresh else STALE_MAIN)
-            if verdict.check["result"] == "MISMATCH":
-                raise Rejected("The pushed commit does not match the mission record. " + verdict.check["reason"])
             save_state(common, state)
         return PushResult(status, commit, remote, detail)
+
+
+def confirm_candidate(reader: Reader, common: Path, state: dict[str, object], branch: str, commit: str) -> None:
+    """Prove the Candidate before it leaves this computer. The caller saves ``state`` after the push."""
+    pending = state["pending"]
+    if state["last_confirmed_head"] != commit and (pending is None or pending.get("candidate") != commit):
+        raise Rejected("CANDIDATE_NOT_RECORDED: The stage record does not know this Candidate commit. "
+                       "Nothing was pushed. Build the Candidate again.")
+    verdict = evaluate(reader, common, state, branch, commit, reader.reference("refs/remotes/origin/main"))
+    if verdict.check["result"] == "MISMATCH":
+        raise Rejected("CANDIDATE_MISMATCH: The Candidate commit does not match the stage record. "
+                       "Nothing was pushed. " + verdict.check["reason"])
 
 
 def _push_once(repo: Path, commit: str, branch: str, lock: bridge.MutationLock) -> tuple[str, str]:

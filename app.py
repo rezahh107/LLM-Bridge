@@ -165,9 +165,8 @@ class App:
             self.clear_result()
             self.show(f"Rejected: {bridge.diagnostic(error)}")
             return
-        allowed = frozenset(step.name for step in request.effects if messagebox.askyesno(
-            "Allow this step?", f"The exchange wants to run {step.op} ({module.OPERATIONS[step.op].purpose})\n\n"
-            + "\n".join(f"{key}: {value}" for key, value in step.args.items())[:1500], default="no"))
+        allowed = frozenset(step.name for step in request.effects
+                            if ask_permission(self.window, module.approval_text(step)))
         folder = filedialog.askdirectory(title="Save the answer in a folder outside the repository")
         if folder:
             self.launch(self.exchange_result, request, self.repo, Path(folder), allowed)
@@ -233,7 +232,8 @@ class App:
         except Exception as error:
             report, folder = uncertain_failure(error), None
         else:
-            report = f"Exchange {answer.status}. The answer was saved to {answer.path}\n\n{answer.text}"
+            saved = f"The answer was saved to {answer.path}" if answer.path else "The answer was NOT saved."
+            report, folder = f"Exchange {answer.status}. {saved}\n\n{answer.text}", folder if answer.path else None
         return report, "", folder
 
     @staticmethod
@@ -434,8 +434,46 @@ def snapshot_summary(content):
     if isinstance(applied, dict):
         lines.append(f"Last mission {applied.get('mission')}-r{applied.get('rev')} ({applied.get('review')})")
     if document.get("unpushed"):
-        lines.append("This commit was not found on origin when it was captured.")
+        lines.append("When it was captured, no push of this commit was known on that computer. "
+                     "Bridge did not ask origin.")
     return "\n".join(lines)
+
+
+def ask_permission(window, description):
+    """Show the complete step in a scrollable window. Only the button Allow this step allows it."""
+    dialog = tk.Toplevel(window)
+    dialog.title("Allow this step?")
+    dialog.transient(window)
+    body = ttk.Frame(dialog, padding=12)
+    body.pack(fill="both", expand=True)
+    lines = description.count("\n") + 1
+    ttk.Label(body, text=f"The exchange asks for your permission. Read all {lines} lines before you allow it."
+              ).pack(anchor="w")
+    answer = []
+    row = ttk.Frame(body)
+    row.pack(side="bottom", fill="x")  # Packed first, so a small window never hides the buttons.
+    frame = ttk.Frame(body)
+    frame.pack(fill="both", expand=True, pady=8)
+    text = tk.Text(frame, height=20, width=88, wrap="word")
+    bar = ttk.Scrollbar(frame, command=text.yview)
+    text.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    text.pack(side="left", fill="both", expand=True)
+    text.insert("1.0", description)
+    text.configure(state="disabled")
+
+    def finish(allowed):
+        answer.append(allowed)
+        dialog.destroy()
+
+    refuse = ttk.Button(row, text="Do not allow", command=lambda: finish(False))
+    refuse.pack(side="left", padx=(0, 8))
+    ttk.Button(row, text="Allow this step", command=lambda: finish(True)).pack(side="left")
+    dialog.bind("<Escape>", lambda event: finish(False))
+    refuse.focus_set()
+    dialog.grab_set()
+    window.wait_window(dialog)
+    return answer == [True]
 
 
 def ask_exchange(window):
