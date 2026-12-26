@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Exact existing release version (e.g. 0.4.5)"
+        description: "Exact existing release version (e.g. 0.5.0)"
         required: true
         type: string
 
@@ -63,38 +63,21 @@ jobs:
           $release = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect releases.' }
           if (@($release) -contains $env:RELEASE_TAG) { throw 'Release exists; never overwrite.' }
-      - name: Require successful Linux and Windows Verify for exact main commit
+      - name: Require the newest complete CI result of the exact main commit
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runs = @(gh run list --workflow verify.yml --commit $env:GITHUB_SHA --branch main --event push --status success --json databaseId --jq '.[].databaseId' --limit 5)
-          if ($LASTEXITCODE -ne 0 -or $runs.Count -eq 0 -or $runs[0] -notmatch '^\d+$') {
-            throw 'No successful main Verify run for exact commit.'
-          }
-          $runJson = gh run view $runs[0] --json headSha,event,headBranch,conclusion,jobs
-          if ($LASTEXITCODE -ne 0) { throw 'Could not verify CI jobs.' }
-          $run = ($runJson | Out-String) | ConvertFrom-Json
-          if ($run.headSha -cne $env:GITHUB_SHA -or $run.event -ne 'push' -or
-              $run.headBranch -ne 'main' -or $run.conclusion -ne 'success') {
-            throw 'CI observation does not match the authorized source.'
-          }
-          foreach ($os in @('ubuntu-latest', 'windows-latest')) {
-            $qualified = @($run.jobs | Where-Object {
-              $_.name -eq "verify ($os)" -and $_.conclusion -eq 'success' -and
-              ($_.steps | Where-Object {
-                $_.name -eq 'Qualify the exact operational ZIP and independently extracted Handoff' -and
-                $_.conclusion -eq 'success'
-              })
-            })
-            if ($qualified.Count -ne 1) { throw "Missing operational qualification for $os." }
-          }
+          uv run --locked python ci_result.py select --repository $env:GITHUB_REPOSITORY --commit $env:GITHUB_SHA --branch main --output "$env:RUNNER_TEMP/ci-selected.json"
+          if ($LASTEXITCODE -ne 0) { throw 'HOLD: the CI evidence does not allow a release.' }
       - name: Build and verify operational ZIP
         shell: pwsh
         run: |
           uv run --locked python scripts/release_package.py build $env:RELEASE_TAG $env:GITHUB_SHA dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zip = "dist/LLM-Bridge-$env:RELEASE_TAG-Windows.zip"
+          uv run --locked python ci_result.py compare "$env:RUNNER_TEMP/ci-selected.json" $zip
+          if ($LASTEXITCODE -ne 0) { throw 'This package is not the package that CI tested.' }
           uv run --locked python tests/qualify_delivery.py $zip $env:GITHUB_SHA --operational
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP/Bridge Release"

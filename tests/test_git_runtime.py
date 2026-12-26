@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from candidate_fixtures import QUIET
 from git_runtime import (
     ConfigOverride, DirectProcessSupervisor, EnvironmentPolicy, ExpectedPostcondition, GitRepositoryContext,
     GitRuntime, GitRuntimeError, PROFILES, RepositoryEnvironment, build_environment,
@@ -20,7 +21,7 @@ GIT = shutil.which("git")
 
 
 def oracle(cwd, *args):
-    cmd = [GIT or "git"]
+    cmd = [GIT or "git", *QUIET]
     if cwd is not None:
         cmd += ["-C", str(cwd)]
     cmd += list(args)
@@ -766,6 +767,98 @@ class CandidateProfileTests(unittest.TestCase):
             result = runtime.execute(args, cwd=self.repo, profile="candidate-branch", input_data=create)
             self.assertTrue(result.record.process_tree_drained)
         self.assertEqual(oracle(self.repo, "rev-parse", "refs/heads/bridge/patch-candidate/abc").strip(), head)
+
+    def test_stage_profiles_accept_only_their_documented_forms(self):
+        head = oracle(self.repo, "rev-parse", "HEAD").strip()
+        tree = oracle(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        absolute, stage = str(self.root / "new.bundle"), "refs/bridge/stage/ABC-STG-001"
+        objects = self.root / "objects"
+        objects.mkdir()
+        merge = RepositoryEnvironment(None, objects, self.repo / ".git/objects")
+        context = GitRepositoryContext(self.repo / ".git", self.repo)
+        index = RepositoryEnvironment(index_file=self.root / "index")
+        search = ("log", "--max-count=1", "--format=%h", "--no-show-signature", "--no-ext-diff", "--no-textconv",
+                  "--text", "--root", "--diff-merges=separate", "--no-patch", "--extended-regexp")
+        with GitRuntime() as runtime:
+            for profile, args, options in (
+                ("stage-read", ("rev-parse", "HEAD"), {}),
+                ("stage-read", ("rev-parse", "--verify", "--quiet", "refs/tags/x"), {}),
+                ("stage-read", ("rev-parse", "--verify", "--quiet", "--all"), {}),
+                ("stage-read", ("merge-base", "--all", head, head), {}),
+                ("stage-read", ("rev-list", "--count", "main..HEAD"), {}),
+                ("stage-read", ("diff", "--name-status", "--no-renames", "-z", "--output=x", head, head), {}),
+                ("stage-read", ("diff", "--ext-diff", head, head), {}),
+                ("stage-read", ("diff-tree", "--root", "-p", "--binary", "--textconv", "--full-index", head), {}),
+                ("stage-read", ("log", "-z", "--max-count=5", "--no-show-signature", "--format=%x00", head), {}),
+                ("stage-read", ("log", "-z", "--max-count=100", "--no-show-signature",
+                                "--format=%H%x1f%P%x1f%cI%x1f%s", head), {}),
+                ("stage-read", ("update-ref", stage, head), {}),
+                ("stage-merge", ("merge-tree", "--write-tree", head, head), {}),
+                ("stage-merge", ("merge-tree", "--write-tree", "main", head), {"repository_environment": merge}),
+                ("stage-merge", ("merge-tree", "--write-tree", "--stdin"), {"repository_environment": merge}),
+                ("stage-merge", ("merge-tree", "--write-tree", head, head), {
+                    "repository_environment": RepositoryEnvironment(None, objects)}),
+                ("stage-tree", ("read-tree", head), {}),
+                ("stage-tree", ("read-tree", head), {"repository_context": context}),
+                ("stage-tree", ("read-tree", head), {"repository_context": context,
+                 "repository_environment": RepositoryEnvironment(index_file=self.repo / ".git/index")}),
+                ("stage-tree", ("read-tree", "-u", "--reset", head), {
+                    "repository_context": context, "repository_environment": index}),
+                ("stage-tree", ("add", "-A"), {"repository_context": context, "repository_environment": index}),
+                ("stage-commit", ("commit-tree", tree, "-p", "HEAD", "-F", "-"), {"input_data": b"x"}),
+                ("stage-commit", ("commit-tree", tree, "-F", "-"), {"input_data": b"x"}),
+                ("stage-commit", ("commit-tree", "-S", tree, "-p", head, "-F", "-"), {"input_data": b"x"}),
+                ("stage-commit", ("update-ref", "--no-deref", "refs/heads/main", head), {}),
+                ("stage-commit", ("update-ref", "--no-deref", "refs/heads/stage/ABC-STG-001", head), {}),
+                ("stage-commit", ("update-ref", "--no-deref", stage + "/../../heads/x", head), {}),
+                ("stage-commit", ("update-ref", "--no-deref", "-d", stage), {}),
+                ("stage-commit", ("update-ref", stage, head), {}),
+                ("stage-bundle", ("bundle", "create", "--quiet", "relative.bundle", "HEAD"), {}),
+                ("stage-bundle", ("bundle", "create", "--quiet", absolute, "--all"), {}),
+                ("stage-bundle", ("bundle", "create", "--quiet", absolute, "HEAD", "^main"), {}),
+                ("stage-bundle", ("bundle", "unbundle", absolute), {}),
+                ("stage-bundle", (*search, "--output=x", head), {}),
+                ("stage-bundle", (*search, "-Gx", "--all"), {}),
+                ("stage-bundle", (*search[:-2], "--extended-regexp", "-Gx", head), {}),
+            ):
+                with self.subTest(profile=profile, args=args):
+                    self.rejected(runtime, profile, *args, **options)
+            self.assertFalse((self.root / "new.bundle").exists())
+            self.assertEqual(list(objects.iterdir()), [])
+
+            def run(profile, *args, **options):
+                return runtime.execute(args, cwd=self.repo, profile=profile, **options).stdout.decode().strip()
+
+            owner = (self.repo / ".git/index").read_bytes()
+            routed = {"repository_context": context, "repository_environment": index}
+            run("stage-tree", "read-tree", head, **routed)
+            self.assertEqual(run("stage-tree", "write-tree", **routed), tree)
+            self.assertEqual((self.repo / ".git/index").read_bytes(), owner)
+            self.assertEqual(run("stage-merge", "merge-tree", "--write-tree", head, head,
+                                 repository_environment=merge), tree)
+            commit = run("stage-commit", "commit-tree", tree, "-p", head, "-F", "-", input_data=b"one\n",
+                         overrides=(ConfigOverride("user.name", "Owner", "test"),
+                                    ConfigOverride("user.email", "owner@example.invalid", "test")))
+            run("stage-commit", "update-ref", "--no-deref", stage, commit)
+            self.assertEqual(oracle(self.repo, "rev-parse", stage, stage + "^").split(), [commit, head])
+            self.assertEqual(run("stage-read", "rev-parse", "--verify", "--quiet", stage), commit)
+            for pattern, found in (("-Gfix[t]ure", True), ("--grep=fix(ture)", True), ("-Gnothing", False)):
+                self.assertEqual(bool(run("stage-bundle", *search, pattern, head)), found, pattern)
+            run("stage-bundle", "bundle", "create", "--quiet", absolute, "HEAD")
+        self.assertIn(head, oracle(self.repo, "bundle", "list-heads", absolute))
+
+    def test_a_failed_stage_command_changes_no_reference(self):
+        head = oracle(self.repo, "rev-parse", "HEAD").strip()
+        missing, stage = "0" * 39 + "1", "refs/bridge/stage/ABC-STG-001"
+        absolute = str(self.root / "new.bundle")
+        with GitRuntime() as runtime:
+            for profile, args, options in (
+                    ("stage-commit", ("commit-tree", missing, "-p", head, "-F", "-"), {"input_data": b"x"}),
+                    ("stage-commit", ("update-ref", "--no-deref", stage, missing), {}),
+                    ("stage-bundle", ("bundle", "create", "--quiet", absolute, "HEAD", "^" + head), {})):
+                with self.subTest(args=args):
+                    self.rejected(runtime, profile, *args, **options)
+        self.assertEqual(list(self.root.glob("new.bundle*")), [])
 
     def test_init_needs_an_empty_directory(self):
         args = ("init", "--quiet", "--template=", "--object-format=sha1",

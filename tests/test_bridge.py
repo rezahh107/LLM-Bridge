@@ -18,6 +18,7 @@ import warnings
 import zipfile
 
 import bridge
+from candidate_fixtures import QUIET
 from journal_store import CandidateStorage
 
 
@@ -73,7 +74,7 @@ class Exchange(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-C", str(self.repo), "-c", "user.name=Bridge Test",
-             "-c", "user.email=bridge@example.invalid", *args],
+             "-c", "user.email=bridge@example.invalid", *QUIET, *args],
             text=True, encoding="utf-8",
         )
 
@@ -1122,7 +1123,8 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("dedicated", interface.report.get("1.0", "end"))
         self.assertEqual([str(b.cget("text")) for b in interface.buttons],
                          ["Select repository", "Sync repository", "Capture for specialist",
-                          "Apply mission", "Prepare Patch Candidate", "Recover Candidates"])
+                          "Apply mission", "Prepare Patch Candidate", "Recover Candidates",
+                          "Check Snapshot", "Run Exchange"])
         interface.repo = self.repo
 
         def finish():

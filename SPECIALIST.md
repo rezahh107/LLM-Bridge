@@ -1,5 +1,7 @@
 # Offline specialist workflow
 
+This guide is for the classic packages. Work on a branch `stage/<Stage-ID>` uses the stricter [stage packages](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/STAGES.md) instead.
+
 You need Python 3.12 and Git in your sandbox. Extract the Owner's specialist ZIP into a fresh folder. It contains `snapshot.zip`, this guide, the stable `bridge.py` and its controlled Git adapter `git_runtime.py`. Keep the snapshot and generated missions inside the authorized exchange.
 
 1. Unpack into a fresh directory. This checks paths, metadata and the complete byte inventory. Keep the generated `work.bridge-base` receipt beside Work. Mission generation requires a completed unpack of the same snapshot. Use a new directory after an interrupted unpack.
@@ -21,7 +23,7 @@ You need Python 3.12 and Git in your sandbox. Extract the Owner's specialist ZIP
 
 ## Protocol 3
 
-A Snapshot is a ZIP with UTF-8 `snapshot.json` and regular files at `files/<repo-relative path>`. The JSON has `version: 3`, `repo` (checkout folder name), `origin` (the network URL of the Owner's `origin` remote, or an empty string when Bridge cannot record exactly one; return it unchanged), `head` (full commit OID), `branch` and `hashes` (the complete path-to-SHA-256 mapping).
+A Snapshot is a ZIP with UTF-8 `snapshot.json` and regular files at `files/<repo-relative path>`. The JSON has `version: 3`, `repo` (checkout folder name), `origin` (the network URL of the Owner's `origin` remote, or an empty string when Bridge cannot record exactly one; return it unchanged), `head` (full commit OID), `branch` and `hashes` (the complete path-to-SHA-256 mapping). The optional field `unpushed: true` says that `head` was not the last known state of the branch on `origin`, according to the local remote-tracking reference of the Owner's computer. It is a hint and no live check: `origin` was not asked. Its absence does not prove that `origin` has the commit now.
 
 A Mission is a ZIP with UTF-8 `manifest.json` and payloads under `files/`. The JSON has the same version and identity fields, a nonempty `commit` message, `base` (equal to the entire Snapshot hash map), and a nonempty `changes` array. The engine accepts the UTF-8 BOM used by v0.4.
 

@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from uuid import uuid4
 
 
@@ -29,20 +29,24 @@ class App:
         body.pack(fill="both", expand=True)
         self.selection = tk.StringVar(value="No repository selected")
         ttk.Label(body, textvariable=self.selection, wraplength=560).pack(anchor="w", pady=(0, 12))
-        row = ttk.Frame(body)
-        row.pack(fill="x")
         self.buttons = []
-        for label, action in (
+        for actions in ((
             ("Select repository", self.select),
             ("Sync repository", self.sync),
             ("Capture for specialist", self.capture),
             ("Apply mission", self.receive),
+        ), (
             ("Prepare Patch Candidate", self.patch),
             ("Recover Candidates", self.recover),
-        ):
-            button = ttk.Button(row, text=label, command=action)
-            button.pack(side="left", padx=(0, 8))
-            self.buttons.append(button)
+            ("Check Snapshot", self.inspect),
+            ("Run Exchange", self.exchange),
+        )):
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=(0, 6))
+            for label, action in actions:
+                button = ttk.Button(row, text=label, command=action)
+                button.pack(side="left", padx=(0, 8))
+                self.buttons.append(button)
         self.report = tk.Text(body, height=12, wrap="word", state="disabled", padx=8, pady=8)
         self.report.pack(fill="both", expand=True, pady=12)
         footer = ttk.Frame(body)
@@ -102,6 +106,11 @@ class App:
             self.select()
         if self.repo is None:
             return
+        if stage_branch(self.repo):
+            folder = filedialog.askdirectory(title="Save the Stage Snapshot in a folder outside the repository")
+            if folder:
+                self.launch(self.stage_capture_result, self.repo, Path(folder))
+            return
         selected = filedialog.asksaveasfilename(
             title="Save specialist ZIP outside the repository", defaultextension=".zip",
             filetypes=[("Specialist ZIP", "*.zip")],
@@ -111,19 +120,56 @@ class App:
             self.launch(self.capture_result, self.repo, Path(selected))
 
     def receive(self):
-        self.use_mission(self.apply_result)
+        self.use_mission(self.apply_result, stage=self.stage_apply_result)
 
     def patch(self):
         self.use_mission(self.patch_result)
 
-    def use_mission(self, operation):
+    def use_mission(self, operation, stage=None):
         if self.repo is None:
             self.select()
         if self.repo is None:
             return
         selected = filedialog.askopenfilename(title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")])
+        if not selected:
+            return
+        if stage is not None and bridge.candidate_module("stage_package").parse_zip_name(Path(selected).name):
+            key = simpledialog.askstring("APPLY-KEY", "Paste the APPLY-KEY for this Stage Mission:",
+                                         parent=self.window)
+            if key:
+                self.launch(stage, self.repo, Path(selected), key)
+            return
+        self.launch(operation, self.repo, Path(selected))
+
+    def inspect(self):
+        selected = filedialog.askopenfilename(
+            title="Select a Snapshot ZIP, or snapshot.json in an unpacked folder",
+            filetypes=[("Snapshot", "*.zip snapshot.json")])
         if selected:
-            self.launch(operation, self.repo, Path(selected))
+            path = Path(selected)
+            self.launch(self.inspect_result, path.parent if path.name == "snapshot.json" else path)
+
+    def exchange(self):
+        """Take a pasted request or a ZIP, and ask about every step that has an effect."""
+        source = ask_exchange(self.window)
+        if source is None:
+            return
+        module = bridge.candidate_module("exchange")
+        try:
+            request = module.read_request(source)
+        except bridge.Rejected as error:
+            self.clear_result()
+            self.show(rejection(error))
+            return
+        except OSError as error:
+            self.clear_result()
+            self.show(f"Rejected: {bridge.diagnostic(error)}")
+            return
+        allowed = frozenset(step.name for step in request.effects
+                            if ask_permission(self.window, module.approval_text(step)))
+        folder = filedialog.askdirectory(title="Save the answer in a folder outside the repository")
+        if folder:
+            self.launch(self.exchange_result, request, self.repo, Path(folder), allowed)
 
     def recover(self):
         self.launch(self.recover_result, self.repo)
@@ -148,13 +194,56 @@ class App:
         return with_notices(report + "\n\n" + context, notices), "", folder
 
     @staticmethod
-    def apply_result(repo, path):
+    def stage_capture_result(repo, folder):
+        notices, identity = [], {}
+        try:
+            with bridge.GitRuntime() as runtime:
+                report = bridge.candidate_module("stage_lifecycle").capture(
+                    repo, folder, notify=notices.append, describe=identity.update, runtime=runtime).summary()
+        except Exception as error:
+            report, folder = f"Capture rejected for {repo.name}. {capture_failure(error)}", None
+        else:
+            report += "\n\nReview the tracked contents before sharing this ZIP."
+        context = operation_context("Stage Capture", repo, folder or repo, identity)
+        return with_notices(report + "\n\n" + context, notices), "", folder
+
+    @staticmethod
+    def stage_apply_result(repo, path, key):
+        return App.apply_result(repo, path, partial(
+            bridge.candidate_module("stage_lifecycle").apply_mission, key=key))
+
+    @staticmethod
+    def inspect_result(path):
+        try:
+            content = bridge.candidate_module("stage_package").read_snapshot(path)
+            report = snapshot_summary(content)
+        except bridge.Rejected as error:
+            report = rejection(error)
+        except Exception as error:
+            report = f"The Snapshot could not be read. {bridge.diagnostic(error)}"
+        return f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nCheck Snapshot · {path.name}", "", None
+
+    @staticmethod
+    def exchange_result(request, repo, folder, allowed):
+        try:
+            answer = bridge.candidate_module("exchange").run(request, repo, folder, allowed=allowed)
+        except bridge.Rejected as error:
+            report, folder = rejection(error), None
+        except Exception as error:
+            report, folder = uncertain_failure(error), None
+        else:
+            saved = f"The answer was saved to {answer.path}" if answer.path else "The answer was NOT saved."
+            report, folder = f"Exchange {answer.status}. {saved}\n\n{answer.text}", folder if answer.path else None
+        return report, "", folder
+
+    @staticmethod
+    def apply_result(repo, path, operation=None):
         notices, identity = [], {}
         commit, candidate = "", None
         try:
             with bridge.GitRuntime() as runtime:
-                applied = bridge.apply(repo, path, notify=notices.append,
-                                       describe=identity.update, runtime=runtime)
+                applied = (operation or bridge.apply)(repo, path, notify=notices.append,
+                                                       describe=identity.update, runtime=runtime)
         except bridge.ApplyFailed as error:
             result = str(error)
         except bridge.Rejected as error:
@@ -264,6 +353,8 @@ class App:
             pass
         else:
             self.busy = False
+            # A copied result must not address anybody in the chat where it is pasted.
+            report = bridge.candidate_module("exchange").quote_triggers(report)
             self.clip = report
             self.show(report)
             if self.commit_message:
@@ -321,6 +412,102 @@ def open_result(candidate_id, action, operation):
             result += "\n\nOpen this folder for review only. Do not commit from it."
     result += f"\n\nLLM Bridge {bridge.VERSION}{source_label()}\nOpen Candidate · {candidate_id}"
     return result, commit, None, partial(action, candidate_id)
+
+
+def stage_branch(repo):
+    """Whether the checkout is on an exact stage branch. Every operation checks it again."""
+    try:
+        head = (bridge.git_directory(repo) / "HEAD").read_text(encoding="utf-8").strip()
+    except (bridge.Rejected, ValueError, OSError):
+        return False
+    return bridge.STAGE_BRANCH.fullmatch(head.removeprefix("ref: refs/heads/")) is not None
+
+
+def snapshot_summary(content):
+    document = content.document
+    lines = [f"The Snapshot is complete: {len(content.files)} files, "
+             f"{len(document['hashes']) - len(content.files)} listed without their content.",
+             f"Repository {document['repo']}", f"Branch {document['branch']}", f"HEAD {document['head']}"]
+    check, applied = document.get("identity_check"), document.get("last_applied")
+    if isinstance(check, dict):
+        lines.append(f"Identity check {check.get('result')}: {check.get('reason')}")
+    if isinstance(applied, dict):
+        lines.append(f"Last mission {applied.get('mission')}-r{applied.get('rev')} ({applied.get('review')})")
+    if document.get("unpushed"):
+        lines.append("When it was captured, no push of this commit was known on that computer. "
+                     "Bridge did not ask origin.")
+    return "\n".join(lines)
+
+
+def ask_permission(window, description):
+    """Show the complete step in a scrollable window. Only the button Allow this step allows it."""
+    dialog = tk.Toplevel(window)
+    dialog.title("Allow this step?")
+    dialog.transient(window)
+    body = ttk.Frame(dialog, padding=12)
+    body.pack(fill="both", expand=True)
+    lines = description.count("\n") + 1
+    ttk.Label(body, text=f"The exchange asks for your permission. Read all {lines} lines before you allow it."
+              ).pack(anchor="w")
+    answer = []
+    row = ttk.Frame(body)
+    row.pack(side="bottom", fill="x")  # Packed first, so a small window never hides the buttons.
+    frame = ttk.Frame(body)
+    frame.pack(fill="both", expand=True, pady=8)
+    text = tk.Text(frame, height=20, width=88, wrap="word")
+    bar = ttk.Scrollbar(frame, command=text.yview)
+    text.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    text.pack(side="left", fill="both", expand=True)
+    text.insert("1.0", description)
+    text.configure(state="disabled")
+
+    def finish(allowed):
+        answer.append(allowed)
+        dialog.destroy()
+
+    refuse = ttk.Button(row, text="Do not allow", command=lambda: finish(False))
+    refuse.pack(side="left", padx=(0, 8))
+    ttk.Button(row, text="Allow this step", command=lambda: finish(True)).pack(side="left")
+    dialog.bind("<Escape>", lambda event: finish(False))
+    refuse.focus_set()
+    dialog.grab_set()
+    window.wait_window(dialog)
+    return answer == [True]
+
+
+def ask_exchange(window):
+    """Return pasted text, the path of a ZIP, or None."""
+    dialog = tk.Toplevel(window)
+    dialog.title("Run Exchange")
+    dialog.transient(window)
+    body = ttk.Frame(dialog, padding=12)
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text="Paste the JSON request, or choose an Exchange ZIP.").pack(anchor="w")
+    text = tk.Text(body, height=12, width=72)
+    text.pack(fill="both", expand=True, pady=8)
+    answer = []
+
+    def finish(value):
+        if value:
+            answer.append(value)
+        dialog.destroy()
+
+    def choose():
+        selected = filedialog.askopenfilename(title="Select Exchange ZIP", parent=dialog,
+                                              filetypes=[("Exchange ZIP", "*.zip")])
+        if selected:
+            finish(Path(selected))
+
+    row = ttk.Frame(body)
+    row.pack(fill="x")
+    for label, action in (("Run pasted request", lambda: finish(text.get("1.0", "end").strip())),
+                          ("Choose ZIP", choose), ("Cancel", lambda: finish(None))):
+        ttk.Button(row, text=label, command=action).pack(side="left", padx=(0, 8))
+    text.focus_set()
+    dialog.grab_set()
+    window.wait_window(dialog)
+    return answer[0] if answer else None
 
 
 def operation_context(action, repo, path, identity):
