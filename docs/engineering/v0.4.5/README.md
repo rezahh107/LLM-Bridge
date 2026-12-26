@@ -1,6 +1,6 @@
 # LLM-Bridge v0.4.5 Engineering Record
 
-**Status:** Engineering workspace established; application implementation not started by this documentation-transfer commit.  
+**Status:** Implemented. See the [implementation status](implementation/implementation-status.md) and the [qualification matrix](verification/qualification-matrix.md) for the evidence and its limits.  
 **Repository:** `rezahh107/LLM-Bridge`  
 **Approved baseline:** `78cf41866b11bb9d18804b8e66c988fcbd6241a5`  
 **Baseline root tree:** `1972065bfbc2d7508744a21e8f5d470d626d6056`  
@@ -38,8 +38,8 @@ No manual branch creation/switching; Protocol 3 unchanged; no automatic push, PR
 
 ## Evidence discipline
 
-Design acceptance is not implementation. Source inspection is not test execution. A test being present is not a passing test. Linux evidence is not Windows/NTFS qualification. GitHub Desktop bundled Git discovery is not actual Desktop application qualification. Implementation Complete, Qualification Complete, and Release Ready are separate gates. No such gate is asserted by this documentation commit.
+Design acceptance is not implementation. Source inspection is not test execution. A test being present is not a passing test. Linux evidence is not Windows/NTFS qualification. GitHub Desktop bundled Git discovery is not actual Desktop application qualification. Implementation Complete, Qualification Complete, and Release Ready are separate gates. Only the qualification matrix asserts a gate.
 
 ## Source artifact gap
 
-A standalone source artifact explicitly titled **Final Contract Clarification** was not located in the supplied project records available during this transfer. Related accepted provisions are preserved in Design Closure and subsequent Contract Errata, but this missing standalone artifact is not reconstructed or represented as recovered. See [contract source map](contracts/contract-source-map.md).
+A standalone source artifact explicitly titled **Final Contract Clarification** was not located in the supplied project records available during this transfer. Related accepted provisions are preserved in Design Closure and subsequent Contract Errata, but this missing standalone artifact is not reconstructed or represented as recovered. Its status is **NOT RECOVERED**: see its [status record](contracts/final-contract-clarifications.md) and the [contract source map](contracts/contract-source-map.md).

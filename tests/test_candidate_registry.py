@@ -13,7 +13,14 @@ from unittest.mock import patch
 
 from candidate_registry import (
     CandidateRegistry,
+    CandidateRegistryError,
     CandidateState,
+    LeaseEffect,
+    LeaseExpired,
+    LeaseReconciliation,
+    LeaseReconciliationRequired,
+    LeaseStatus,
+    ProcessCompletion,
     LOCK_CONTENT,
     InvalidTransition,
     RegistryBusy,
@@ -21,7 +28,11 @@ from candidate_registry import (
     RegistryCorrupt,
     RegistryRecoveryRequired,
 )
-from filesystem import FilesystemIdentityError, FilesystemIntegrityError, SafeDirectory
+from filesystem import (
+    FilesystemCapabilityError, FilesystemIdentityError, FilesystemIntegrityError, SafeDirectory,
+    StorageDurability,
+)
+from git_runtime import GitRuntime, GitRuntimeError
 
 
 def registering_data(candidate_path: Path, candidate_identity, parent_identity, worktree_identity):
@@ -99,6 +110,12 @@ def _attempt_registry_write_in_process(
     finally:
         if registry is not None:
             registry.close()
+
+
+def _crash_inside_git_lease(store_path: str, candidate_id: str):
+    registry = CandidateRegistry.open(store_path, candidate_id)
+    with registry.assert_git_mutation_allowed(purpose="WORKTREE_REGISTRATION"):
+        os._exit(17)  # No outcome, no unlock and no destructor run.
 
 
 def _attempt_review_required_during_git_lease(
@@ -755,6 +772,189 @@ class CandidateRegistryTests(unittest.TestCase):
             CandidateRegistry.open(self.store, "parent-swap")
         self.assertTrue((moved_parent / "candidate-worktree").is_dir())
         self.assertEqual(sentinel.read_bytes(), b"do-not-delete")
+
+
+    # ------------------------------------------------ ISS-pr10-008 lease evidence
+
+    def ready_for_git(self, candidate_id="candidate-001"):
+        registry = self.create(candidate_id)
+        registry.transition(CandidateState.CREATING, event="PREPARATION_STARTED")
+        registry.transition(CandidateState.REGISTERING, event="REGISTERING_INTENT_DURABLE",
+                            data={**self.registering(),
+                                  "candidate_branch": f"bridge/mission-candidate/{candidate_id}"})
+        return registry
+
+    @staticmethod
+    def finding(effect, processes=ProcessCompletion.PROVEN_ENDED):
+        return lambda snapshot, lease: LeaseReconciliation(effect, processes, {"checked": True})
+
+    def test_completed_lease_records_intent_and_outcome_and_permits_the_next(self):
+        registry = self.ready_for_git()
+        with registry.assert_git_mutation_allowed(purpose="FIRST", timeout_seconds=30):
+            pass
+        with registry.assert_git_mutation_allowed(purpose="SECOND", timeout_seconds=30):
+            pass
+        first, second = registry.leases()
+        self.assertEqual([first.status, second.status], [LeaseStatus.COMPLETED] * 2)
+        self.assertEqual(first.intent["owner_process"]["pid"], os.getpid())
+        self.assertEqual(first.intent["timeout_seconds"], 30.0)
+        self.assertEqual(first.intent["state_record_sequence"], 2)
+        self.assertNotEqual(first.lease_id, second.lease_id)
+        self.assertEqual(len(registry.history()), 3)
+
+    def test_lease_bounds_are_explicit_and_validated(self):
+        registry = self.ready_for_git()
+        for bound in (0, -1, float("nan"), float("inf"), 3601, True, None):
+            with self.subTest(bound=bound), self.assertRaises(CandidateRegistryError):
+                with registry.assert_git_mutation_allowed(timeout_seconds=bound):
+                    self.fail("An unbounded lease was issued.")
+        self.assertEqual(registry.leases(), ())
+
+    def test_crashed_owner_blocks_a_second_lease_until_git_state_is_reconciled(self):
+        registry = self.ready_for_git()
+        registry.close()
+        process = multiprocessing.get_context("spawn").Process(
+            target=_crash_inside_git_lease, args=(str(self.store), "candidate-001"))
+        process.start()
+        process.join(timeout=30)
+        self.assertEqual(process.exitcode, 17)
+
+        reopened = CandidateRegistry.open(self.store, "candidate-001")
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.leases()[0].status, LeaseStatus.UNRECORDED)
+        # The lock is free and the owner is gone; neither proves the effect.
+        with self.assertRaises(LeaseReconciliationRequired):
+            with reopened.assert_git_mutation_allowed():
+                self.fail("A second lease was issued from owner absence alone.")
+        with self.assertRaises(LeaseReconciliationRequired):
+            reopened.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+
+        for processes in (ProcessCompletion.ACTIVE, ProcessCompletion.UNKNOWN):
+            with self.subTest(processes=processes), self.assertRaises(LeaseReconciliationRequired):
+                reopened.reconcile_lease(self.finding(LeaseEffect.NO_EFFECT, processes))
+        self.assertIsNone(reopened.leases()[0].reconciliation)
+
+        resolved = reopened.reconcile_lease(self.finding(LeaseEffect.NO_EFFECT))
+        self.assertTrue(resolved.resolved)
+        self.assertEqual(resolved.status, LeaseStatus.UNRECORDED)  # History stays truthful.
+        with reopened.assert_git_mutation_allowed():
+            pass
+        self.assertEqual(len(reopened.leases()), 2)
+
+    def test_partial_or_ambiguous_effect_never_resolves_a_lease(self):
+        for effect in (LeaseEffect.PARTIAL, LeaseEffect.AMBIGUOUS):
+            with self.subTest(effect=effect):
+                registry = self.ready_for_git("candidate-" + effect.value.lower())
+                with self.assertRaisesRegex(ValueError, "stop"):
+                    with registry.assert_git_mutation_allowed():
+                        raise ValueError("stop")
+                self.assertEqual(registry.leases()[0].status, LeaseStatus.INTERRUPTED)
+                record = registry.reconcile_lease(self.finding(effect))
+                self.assertFalse(record.resolved)
+                # A later, more convenient finding cannot replace the durable one.
+                self.assertFalse(registry.reconcile_lease(
+                    self.finding(LeaseEffect.NO_EFFECT)).resolved)
+                with self.assertRaises(LeaseReconciliationRequired):
+                    with registry.assert_git_mutation_allowed():
+                        self.fail("An unresolved Candidate accepted another Git effect.")
+                registry.transition(CandidateState.REVIEW_REQUIRED, event="PARTIAL_EFFECT")
+
+    def test_real_git_timeout_is_recorded_without_claiming_termination_or_success(self):
+        registry = self.ready_for_git()
+        original = GitRuntime._spawn
+
+        def slow(argv, *, cwd, env, input_data, timeout):
+            if argv[-1] == "--version":
+                import dataclasses
+                spawn = original([argv[0], "--version"], cwd=cwd, env=env,
+                                 input_data=None, timeout=10)
+                return dataclasses.replace(spawn, failure_kind="timeout", exit_code=None,
+                                           root_process_reaped=False)
+            return original(argv, cwd=cwd, env=env, input_data=input_data, timeout=timeout)
+
+        with GitRuntime() as runtime, patch.object(GitRuntime, "_spawn", side_effect=slow):
+            with registry.assert_git_mutation_allowed(timeout_seconds=20) as lease:
+                with self.assertRaises(GitRuntimeError):
+                    lease.execute(runtime, ("--version",), cwd=self.base)
+                with self.assertRaises(LeaseReconciliationRequired):
+                    registry.transition(CandidateState.REGISTERED, event="WORKTREE_REGISTERED")
+        record = registry.leases()[0]
+        self.assertEqual(record.status, LeaseStatus.TIMED_OUT)
+        self.assertIs(record.outcome["operations"][0]["root_process_reaped"], False)
+        self.assertIsNone(record.outcome["operations"][0]["process_tree_drained"])
+        self.assertEqual(registry.current().state, CandidateState.REGISTERING)
+
+    def test_lease_deadline_bounds_operations_but_does_not_release_the_lock(self):
+        registry = self.ready_for_git()
+        seen = []
+
+        class Runtime:
+            def execute(self, args, *, timeout_seconds, **options):
+                seen.append(timeout_seconds)
+                from types import SimpleNamespace
+                return SimpleNamespace(record=None)
+
+        with registry.assert_git_mutation_allowed(timeout_seconds=0.2) as lease:
+            lease.execute(Runtime(), ("status",), timeout_seconds=60)
+            self.assertLessEqual(seen[0], 0.2)
+            threading.Event().wait(0.25)
+            with self.assertRaises(LeaseExpired):
+                lease.execute(Runtime(), ("status",))
+            # Expiry is not a release: another writer is still excluded.
+            contender = []
+
+            def attempt():
+                try:
+                    registry.transition(CandidateState.REVIEW_REQUIRED, event="CONTENDER")
+                except RegistryBusy:
+                    contender.append("busy")
+
+            thread = threading.Thread(target=attempt)
+            thread.start()
+            thread.join(timeout=10)
+            self.assertEqual(contender, ["busy"])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(registry.leases()[0].outcome["deadline_passed"])
+        with self.assertRaises(CandidateRegistryError):
+            lease.remaining_seconds()
+
+    def test_unpublishable_intent_prevents_the_git_effect(self):
+        registry = self.ready_for_git()
+        with patch.object(registry_module, "atomic_write_no_replace",
+                          side_effect=FilesystemIntegrityError("injected")):
+            with self.assertRaises(RegistryRecoveryRequired):
+                with registry.assert_git_mutation_allowed():
+                    self.fail("The Git effect started without durable intent.")
+
+    def test_lease_evidence_tampering_is_detected_and_preserved(self):
+        registry = self.ready_for_git()
+        with registry.assert_git_mutation_allowed():
+            pass
+        outcome = self.store / "candidate-001" / "lease-00000000-outcome.json"
+        changed = outcome.read_bytes().replace(b'"deadline_passed":false', b'"deadline_passed":true ')
+        outcome.write_bytes(changed)
+        with self.assertRaises(RegistryCorrupt):
+            registry.leases()
+        with self.assertRaises(RegistryCorrupt):
+            with registry.assert_git_mutation_allowed():
+                self.fail("A lease was issued over corrupt evidence.")
+        self.assertEqual(outcome.read_bytes(), changed)
+
+    @unittest.skipUnless(os.name == "posix", "tmpfs is a Linux-only capability check.")
+    def test_volatile_storage_is_rejected_unless_explicitly_test_only(self):
+        with SafeDirectory.open("/dev/shm") as shm:
+            self.assertEqual(shm.filesystem_name, "tmpfs")
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as volatile:
+            with self.assertRaisesRegex(FilesystemCapabilityError, "durable local storage"):
+                CandidateRegistry.create(volatile, "volatile-001")
+            self.assertEqual(os.listdir(volatile), [])
+            with CandidateRegistry.create(
+                    volatile, "volatile-001",
+                    durability=StorageDurability.VOLATILE_TEST_ONLY):
+                pass
+            # Opening does not inherit the test-only choice.
+            with self.assertRaises(FilesystemCapabilityError):
+                CandidateRegistry.open(volatile, "volatile-001")
 
 
 if __name__ == "__main__":

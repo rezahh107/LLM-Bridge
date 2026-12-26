@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,11 +44,14 @@ def start_gui(stable, repo):
     return app, window, interface
 
 
-def gui_operation(gui, path=None, *, apply=False, sync=False):
+def gui_operation(gui, path=None, *, apply=False, sync=False, button=None):
     app, window, interface = gui
-    picker = "askopenfilename" if apply else "asksaveasfilename"
+    picker = "askopenfilename" if apply or button else "asksaveasfilename"
     with patch.object(app.filedialog, picker, return_value=str(path)):
-        if sync:
+        if button:
+            wanted, = [b for b in interface.buttons if b.cget("text") == button]
+            wanted.invoke()
+        elif sync:
             button, = [b for b in interface.buttons if b.cget("text") == "Sync repository"]
             button.invoke()
         elif apply:
@@ -68,9 +72,54 @@ def gui_operation(gui, path=None, *, apply=False, sync=False):
     return report
 
 
+def candidate_rounds(lab, owner, repo, gui):
+    """From main, both product paths give a separate checkout and change nothing else."""
+    git(repo, "switch", "-q", "-c", "main")
+    git(repo, "remote", "set-url", "origin", "https://example.invalid/owner/repo.git")
+    base = {name: data for name, data in read_files(repo).items() if not name.startswith("private/")}
+    before = (read_files(repo), git(repo, "rev-parse", "HEAD"), (repo / ".git/index").read_bytes())
+    snap, work, mission = (lab / "candidate" / name for name in ("snapshot.zip", "work", "mission.zip"))
+    snap.parent.mkdir()
+    cli(owner, "snapshot", repo, snap)
+    cli(owner, "unpack", snap, work)
+    (work / "note").write_bytes(b"from a Candidate\n")
+    cli(owner, "mission", snap, work, "Candidate round", mission)
+    expected = base | {"note": b"from a Candidate\n"}
+    # An ignored private file would silently be missing from a standalone repository.
+    refusal = cli(owner, "patch-candidate", repo, mission, code=3)
+    assert "ignored local files" in refusal and "private/" in refusal
+    for command, label in (("apply", "Folder "), ("patch-candidate", "You own this repository: ")):
+        if command == "patch-candidate":
+            (repo / "private").rename(lab / "candidate/private")
+            before = (read_files(repo), *before[1:])
+        if gui and command == "apply":
+            report = gui_operation(gui, mission, apply=True)
+        elif gui:
+            # A developer's installed Desktop must not open during qualification.
+            with patch.object(gui[0].bridge.candidate_module("patch_candidate"), "find_desktop", return_value=None):
+                report = gui_operation(gui, mission, button="Prepare Patch Candidate")
+        else:
+            report = cli(owner, command, repo, mission)
+        line, = [line for line in report.splitlines() if label in line]
+        path = Path(line.split(label, 1)[1].strip())
+        assert read_files(path) == expected
+        assert (read_files(repo), git(repo, "rev-parse", "HEAD"), (repo / ".git/index").read_bytes()) == before
+        assert "Candidate round" in report
+        git(path, "add", "-A")
+        git(path, "commit", "-qm", "Candidate round")
+        assert git(path, "cat-file", "blob", "HEAD:note") == expected["note"]
+        assert git(path, "status", "--porcelain") == b""
+        assert git(repo, "rev-parse", "refs/heads/main") == before[1]
+    recovered = gui_operation(gui, button="Recover Candidates") if gui else cli(owner, "recover-candidates")
+    assert "READY_FOR_OWNER_REVIEW" in recovered or "OWNER_OWNED" in recovered, recovered
+    print(f"Candidates from main through the packaged {'GUI' if gui else 'CLI'}: "
+          "both committed; main and its checkout unchanged")
+
+
 def qualify(package, commit, *, use_gui=False):
     with tempfile.TemporaryDirectory() as temp:
         lab = Path(temp).resolve()
+        os.environ["LLM_BRIDGE_STATE_DIR"] = str(lab / "state")
         with zipfile.ZipFile(package) as archive:
             root = archive.namelist()[0].split("/")[0]
             archive.extractall(lab)
@@ -210,6 +259,7 @@ def qualify(package, commit, *, use_gui=False):
             assert files == expected
             assert "differs" in cli(owner, "apply", repo, mission, code=3)
             print(f"Round {number}: {head} -> {changed_head}; real Git and fresh capture verified")
+        candidate_rounds(lab, owner, repo, gui)
         if gui:
             gui[1].destroy()
         assert owner.read_bytes() == original_tool

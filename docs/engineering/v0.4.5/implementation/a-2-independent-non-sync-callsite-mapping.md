@@ -1,6 +1,8 @@
 # A-2 Independent Non-Sync Call-Site Mapping
 
-**Status: PARTIAL — Snapshot, Mission, and Apply source paths now receive an explicit Git Runtime. Release-package Git reads remain unmigrated. Runtime and integration tests have NOT RUN.**
+**Status: INTEGRATED. Every Non-Sync call site, NS-09 included, uses the Git Runtime. Execution evidence is in the [qualification matrix](../verification/qualification-matrix.md).**
+
+The sections below describe the original A-2 change. Where they say that something was not run or not migrated, they record the state of source snapshot `a9eee1b` and not the current state.
 
 ## Verified source snapshot
 
@@ -35,7 +37,7 @@ The optional Runtime parameter on shared helpers is deliberate. It prevents a gl
 | NS-06 | `verify_commit_effect()`: safe-clean object verification | `object-write`; exact `hash-object -w --stdin-paths` into an explicit, empty, separate temporary ODB. | INTEGRATED |
 | NS-07 | Object format detection | `read-only` `rev-parse --show-object-format`. | INTEGRATED |
 | NS-08 | Apply untracked-file detection | `read-only` `ls-files --others --exclude-standard -z`. | INTEGRATED |
-| NS-09 | `scripts/release_package.py`: `rev-parse`, `ls-tree`, and `cat-file blob` reads | Still uses its existing direct Git subprocess path. No `release-read` profile or explicit Runtime injection has been implemented. | NOT INTEGRATED |
+| NS-09 | `scripts/release_package.py`: `rev-parse`, `ls-tree`, and `cat-file blob` reads | `release-read` through `runtime_git()` with an explicit `GitRepositoryContext`. `tests/test_release.py` checks that a build uses only this profile. `tests/qualify_delivery.py` stays on direct Git on purpose, as the independent oracle. | INTEGRATED |
 
 ### Shared helper separation
 
@@ -56,7 +58,7 @@ The Runtime dependency is now included before Bridge imports it in the operation
 - `tests/qualify_delivery.py` requires the Runtime in the operational package.
 - GUI success text identifies the Runtime as part of the Handoff.
 
-This resolves the source-level import/package dependency for Bridge Snapshot/Mission/Apply. It does **not** migrate the release builder's own direct Git reads (NS-09), and package qualification has not been run.
+This resolves the source-level import/package dependency for Bridge Snapshot/Mission/Apply. The release builder's own reads (NS-09) were migrated later, as recorded in the table above.
 
 ## Tests and evidence
 
@@ -72,8 +74,8 @@ Added/updated evidence paths:
 
 1. Obtain the exact branch checkout and Python 3.12.x environment; run focused Runtime, Bridge, Release, Sync, and full-suite tests.
 2. Execute Linux and Windows/Git-for-Windows qualification; verify environment and config behavior against real platform installations.
-3. Implement and test NS-09 only if it remains in the approved A-2 acceptance scope, using a constrained `release-read` profile without weakening independent qualification or release evidence.
+3. (Done, see NS-09 above.) Implement and test NS-09 only if it remains in the approved A-2 acceptance scope, using a constrained `release-read` profile without weakening independent qualification or release evidence.
 4. Run delivery/package qualification and verify the actual Handoff and release archives.
 5. Keep Sync Fetch/Merge migration and credential acquisition deferred until the accepted Owner trust-boundary evidence exists.
 
-A-2 is therefore **PARTIAL / NOT QUALIFIED**. Source integration for Snapshot, Mission, and Apply is present; the remaining release-read route and all runtime qualification evidence are outstanding.
+At that snapshot, A-2 was therefore **PARTIAL / NOT QUALIFIED**. Source integration for Snapshot, Mission, and Apply is present; the remaining release-read route and all runtime qualification evidence are outstanding.

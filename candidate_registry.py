@@ -17,9 +17,12 @@ import os
 import re
 import sys
 import threading
-from typing import Iterator
+import time
+from typing import Callable, Iterator
 from uuid import uuid4
 
+from git_runtime import native_process_identity
+from journal_store import JournalBusy, exclusive_file_lock
 from filesystem import (
     FileIdentity,
     FilesystemConflict,
@@ -27,6 +30,7 @@ from filesystem import (
     FilesystemIdentityError,
     FilesystemIntegrityError,
     SafeDirectory,
+    StorageDurability,
     atomic_write_no_replace,
     same_filesystem_mount,
     sha256_bytes,
@@ -37,12 +41,12 @@ SCHEMA_VERSION = 1
 MAX_RECORD_BYTES = 1024 * 1024
 ZERO_SHA256 = "0" * 64
 LOCK_CONTENT = b"LLM-BRIDGE-CANDIDATE-REGISTRY-LOCK-v1\n"
-# Keep the coordination byte range outside the validated lock-file contents.
-# Windows permits locking beyond EOF without extending the file.
-WINDOWS_WRITER_LOCK_OFFSET = 0x10000
 _CANDIDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _RECORD_NAME = re.compile(r"record-(\d{20})\.json\Z")
+_LEASE_NAME = re.compile(r"lease-(\d{8})-(intent|outcome|reconciliation)\.json\Z")
+DEFAULT_LEASE_SECONDS = 300.0
+MAX_LEASE_SECONDS = 3600.0
 
 
 class CandidateRegistryError(RuntimeError):
@@ -65,8 +69,59 @@ class RegistryRecoveryRequired(CandidateRegistryError):
     """Incomplete or ambiguous artifacts exist; automatic recovery is prohibited."""
 
 
+class CandidateRemoved(RegistryRecoveryRequired):
+    """The Candidate folder is absent below its unchanged parent, for example after
+    ``git worktree remove``. The recorded state stays valid evidence."""
+
+    def __init__(self, message: str, snapshot: "CandidateSnapshot"):
+        super().__init__(message)
+        self.snapshot = snapshot
+
+
 class RegistryBusy(CandidateRegistryError):
     """Another registry writer currently holds the cooperative writer lock."""
+
+
+class LeaseReconciliationRequired(RegistryRecoveryRequired):
+    """An earlier Git-mutation lease has no proven effect; inspect Git before retrying."""
+
+
+class LeaseExpired(CandidateRegistryError):
+    """The lease deadline passed. This says nothing about process termination."""
+
+
+class LeaseStatus(str, Enum):
+    """What the lease holder observed; none of these implies another."""
+
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    TIMED_OUT = "TIMED_OUT"
+    INTERRUPTED = "INTERRUPTED"
+    UNRECORDED = "UNRECORDED"  # Only derived: the holder never published an outcome.
+
+
+class LeaseEffect(str, Enum):
+    """Reconciled repository state after an uncertain lease."""
+
+    NO_EFFECT = "NO_EFFECT"
+    COMPLETE = "COMPLETE"
+    PARTIAL = "PARTIAL"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+class ProcessCompletion(str, Enum):
+    PROVEN_ENDED = "PROVEN_ENDED"
+    ACTIVE = "ACTIVE"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class LeaseReconciliation:
+    """An inspector's read-only finding about the actual repository and processes."""
+
+    effect: LeaseEffect
+    processes: ProcessCompletion
+    evidence: dict[str, object]
 
 
 class CandidateState(str, Enum):
@@ -112,6 +167,12 @@ _TRANSITIONS = {
 }
 
 
+# States that assert a successful Git effect. REVIEW_REQUIRED stays reachable.
+_PROVEN_EFFECT_STATES = frozenset({
+    CandidateState.REGISTERED, CandidateState.APPLYING, CandidateState.READY_FOR_OWNER_REVIEW,
+})
+
+
 @dataclass(frozen=True)
 class CandidateSnapshot:
     candidate_id: str
@@ -132,6 +193,88 @@ class CandidateSnapshot:
             CandidateState.REGISTERED,
             CandidateState.APPLYING,
         } and self.cleanup_prohibited
+
+
+@dataclass(frozen=True)
+class LeaseRecord:
+    """Durable evidence for one Git-mutation lease."""
+
+    lease_sequence: int
+    lease_id: str
+    intent: dict[str, object]
+    intent_sha256: str
+    outcome: dict[str, object] | None
+    reconciliation: dict[str, object] | None
+
+    @property
+    def status(self) -> LeaseStatus:
+        return LeaseStatus(self.outcome["status"]) if self.outcome else LeaseStatus.UNRECORDED
+
+    @property
+    def resolved(self) -> bool:
+        """Only a proven complete or absent effect lets later work proceed."""
+        if self.status is LeaseStatus.COMPLETED:
+            return True
+        return self.reconciliation is not None and self.reconciliation["effect"] in {
+            LeaseEffect.NO_EFFECT.value, LeaseEffect.COMPLETE.value}
+
+
+class GitMutationLease:
+    """The live capability to run bounded Git operations for one Candidate state."""
+
+    def __init__(self, snapshot: CandidateSnapshot, lease_id: str, timeout_seconds: float):
+        self.snapshot = snapshot
+        self.lease_id = lease_id
+        self.timeout_seconds = timeout_seconds
+        self.operations: list[dict[str, object]] = []
+        self._deadline = time.monotonic() + timeout_seconds
+        self._live = True
+
+    candidate_id = property(lambda self: self.snapshot.candidate_id)
+    state = property(lambda self: self.snapshot.state)
+    sequence = property(lambda self: self.snapshot.sequence)
+    data = property(lambda self: self.snapshot.data)
+    cleanup_prohibited = property(lambda self: self.snapshot.cleanup_prohibited)
+    git_mutation_permitted = property(lambda self: self.snapshot.git_mutation_permitted)
+
+    @property
+    def deadline_passed(self) -> bool:
+        return time.monotonic() >= self._deadline
+
+    def remaining_seconds(self) -> float:
+        if not self._live:
+            raise CandidateRegistryError("The Git-mutation lease has ended.")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise LeaseExpired(
+                "The Git-mutation lease deadline passed; no further Git operation may start.")
+        # A coarse clock and rounding must not add even a fraction to the bound.
+        return min(remaining, self.timeout_seconds)
+
+    def execute(self, runtime, args, *, timeout_seconds: float | None = None, **options):
+        """Run one Git operation with a deadline that never exceeds the lease."""
+        remaining = self.remaining_seconds()
+        bound = remaining if timeout_seconds is None else min(remaining, timeout_seconds)
+        try:
+            result = runtime.execute(args, timeout_seconds=bound, **options)
+        except BaseException as error:
+            self._note(args, getattr(error, "record", None), type(error).__name__)
+            raise
+        self._note(args, result.record, None)
+        return result
+
+    def unproven_operations(self) -> list[dict[str, object]]:
+        return [item for item in self.operations if item["failure_kind"]]
+
+    def _note(self, args, record, error_type: str | None) -> None:
+        self.operations.append({
+            "command": args[0] if args else "",
+            "operation_id": getattr(record, "operation_id", None),
+            "exit_code": getattr(record, "exit_code", None),
+            "failure_kind": getattr(record, "failure_kind", None) or error_type,
+            "root_process_reaped": getattr(record, "root_process_reaped", None),
+            "process_tree_drained": getattr(record, "process_tree_drained", None),
+        })
 
 
 _REGISTERING_FIELDS = {
@@ -190,7 +333,7 @@ def _file_identity_matches(value: object, actual: FileIdentity) -> bool:
         })
     except (TypeError, FilesystemError, KeyError) as error:
         raise RegistryCorrupt("Malformed identity evidence in journal.") from error
-    return expected.same_object(actual)
+    return expected.same_durable_object(actual)
 
 
 def _validate_candidate_id(candidate_id: str) -> str:
@@ -339,11 +482,13 @@ class CandidateRegistry:
         candidate_id: str,
         *,
         request: dict[str, object] | None = None,
+        durability: StorageDurability = StorageDurability.DURABLE,
         fault_hook=None,
     ) -> "CandidateRegistry":
         candidate_id = _validate_candidate_id(candidate_id)
         store = SafeDirectory.open(store_path)
         try:
+            store.require_storage(durability)
             directory = store.create_directory_exclusive(candidate_id)
         except FilesystemConflict as error:
             store.close()
@@ -396,10 +541,13 @@ class CandidateRegistry:
         cls,
         store_path: str | os.PathLike[str],
         candidate_id: str,
+        *,
+        durability: StorageDurability = StorageDurability.DURABLE,
     ) -> "CandidateRegistry":
         candidate_id = _validate_candidate_id(candidate_id)
         store = SafeDirectory.open(store_path)
         try:
+            store.require_storage(durability)
             directory = store.open_directory(candidate_id)
         except BaseException:
             store.close()
@@ -463,7 +611,7 @@ class CandidateRegistry:
                     })
                 except (TypeError, KeyError, FilesystemError) as error:
                     raise RegistryCorrupt("Initial writer-lock identity evidence is malformed.") from error
-                if not durable_lock_identity.same_object(live_lock_identity):
+                if not durable_lock_identity.same_durable_object(live_lock_identity):
                     raise RegistryCorrupt("Initial writer-lock identity does not match the live lock file.")
                 if (first.get("schema_version") != SCHEMA_VERSION
                         or first.get("state") != CandidateState.REQUESTED.value):
@@ -472,7 +620,7 @@ class CandidateRegistry:
                 if not isinstance(generation_id, str) or not generation_id:
                     raise RegistryCorrupt("Initial Candidate generation identity is invalid.")
                 registry.generation_id = generation_id
-                registry.lock_identity = durable_lock_identity
+                registry.lock_identity = live_lock_identity
                 records = registry._read_records()
                 registry._verify_live_candidate_path(records[-1])
             return registry
@@ -492,57 +640,20 @@ class CandidateRegistry:
     def _writer_guard(self) -> Iterator[None]:
         self._ensure_open()
         lock = self.directory.open_file("writer.lock", read_write=True)
-        acquired = False
         try:
             if not lock.identity.same_object(self.lock_identity):
                 raise RegistryCorrupt("Writer lock file identity changed.")
             if lock.read_all(max_bytes=256) != LOCK_CONTENT:
                 raise RegistryCorrupt("Writer lock file content is invalid.")
-            if os.name == "nt":
-                import ctypes
-                from ctypes import wintypes
-                class _Overlapped(ctypes.Structure):
-                    _fields_ = [
-                        ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
-                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
-                        ("hEvent", wintypes.HANDLE),
-                    ]
-                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-                kernel.LockFileEx.argtypes = [
-                    wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-                    wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-                ]
-                kernel.LockFileEx.restype = wintypes.BOOL
-                overlapped = _Overlapped()
-                overlapped.Offset = WINDOWS_WRITER_LOCK_OFFSET & 0xFFFFFFFF
-                overlapped.OffsetHigh = WINDOWS_WRITER_LOCK_OFFSET >> 32
-                if not kernel.LockFileEx(
-                    wintypes.HANDLE(lock._handle), 0x3, 0, 1, 0, ctypes.byref(overlapped)
-                ):
-                    code = ctypes.get_last_error()
-                    if code in (33, 36):  # lock violation / sharing buffer exceeded
-                        raise RegistryBusy("Another Candidate registry writer holds the lock.")
-                    raise OSError(code, "LockFileEx failed.")
-                acquired = True
-                try:
-                    yield
-                finally:
-                    if acquired:
-                        kernel.UnlockFileEx(
-                            wintypes.HANDLE(lock._handle), 0, 1, 0, ctypes.byref(overlapped)
-                        )
-            else:
-                import fcntl
-                try:
-                    fcntl.flock(lock._handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise RegistryBusy("Another Candidate registry writer holds the lock.") from error
-                acquired = True
-                try:
-                    yield
-                finally:
-                    if acquired:
-                        fcntl.flock(lock._handle, fcntl.LOCK_UN)
+            try:
+                acquired = exclusive_file_lock(lock)
+                acquired.__enter__()
+            except JournalBusy as error:
+                raise RegistryBusy("Another Candidate registry writer holds the lock.") from error
+            try:
+                yield
+            finally:
+                acquired.__exit__(None, None, None)
         finally:
             lock.close()
 
@@ -641,6 +752,8 @@ class CandidateRegistry:
                     raise RegistryRecoveryRequired(
                         "Candidate parent directory identity changed; preserve the Candidate and review."
                     )
+                if candidate_name.casefold() not in {name.casefold() for name in parent.list_names()}:
+                    raise CandidateRemoved("The Candidate folder was removed or moved.", snapshot)
                 with parent.open_directory(candidate_name) as candidate:
                     if not _identity_dict_matches(candidate_evidence, candidate.identity):
                         raise RegistryRecoveryRequired(
@@ -676,6 +789,8 @@ class CandidateRegistry:
             if name == "writer.lock":
                 continue
             match = _RECORD_NAME.fullmatch(name)
+            if _LEASE_NAME.fullmatch(name):
+                continue  # Validated separately by _read_leases().
             if match:
                 record_names.append((int(match.group(1)), name))
             else:
@@ -841,6 +956,15 @@ class CandidateRegistry:
                 raise InvalidTransition(
                     f"Transition {latest.state.value} -> {target.value} is not permitted."
                 )
+            if target in _PROVEN_EFFECT_STATES:
+                lease = getattr(self._lease_local, "lease", None)
+                if lease is None:
+                    self._require_resolved_leases()
+                elif lease.unproven_operations():
+                    # A swallowed failure or timeout must not become a success.
+                    raise LeaseReconciliationRequired(
+                        "A Git operation in this lease has no proven successful effect; "
+                        "its actual repository state must be reconciled first.")
             if target is CandidateState.OWNER_OWNED and event != "OWNER_OPENED_CANDIDATE":
                 raise InvalidTransition(
                     "Mission OWNER_OWNED must be recorded by the explicit Open Candidate action."
@@ -878,17 +1002,110 @@ class CandidateRegistry:
                 )
             return verified[-1]
 
+    # ------------------------------------------------------------ Git-mutation leases
+
+    def _publish_lease_evidence(self, lease_sequence: int, kind: str,
+                                body: dict[str, object]) -> str:
+        name = f"lease-{lease_sequence:08d}-{kind}.json"
+
+        def build(identity: FileIdentity) -> bytes:
+            evidence = {
+                "schema_version": SCHEMA_VERSION, "kind": kind,
+                "candidate_id": self.candidate_id, "generation_id": self.generation_id,
+                "lease_sequence": lease_sequence,
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                "file_identity": _stable_identity(identity), **body,
+            }
+            digest = sha256_bytes(_canonical_json(evidence))
+            return _canonical_json({**evidence, "record_sha256": digest})
+
+        try:
+            atomic_write_no_replace(self.directory, name, build)
+        except (FilesystemError, OSError) as error:
+            raise RegistryRecoveryRequired(
+                "Lease evidence could not be published; all artifacts are preserved.") from error
+        with self.directory.open_file(name) as file:
+            return _decode_record(file.read_all(MAX_RECORD_BYTES))["record_sha256"]
+
+    def _read_leases(self) -> list[LeaseRecord]:
+        found: dict[int, dict[str, dict[str, object]]] = {}
+        for name in self.directory.list_names():
+            match = _LEASE_NAME.fullmatch(name)
+            if not match:
+                continue
+            number, kind = int(match[1]), match[2]
+            with self.directory.open_file(name) as file:
+                record = _decode_record(file.read_all(MAX_RECORD_BYTES))
+                identity = file.identity
+            if (record.get("record_sha256") != _record_digest(record)
+                    or record.get("kind") != kind or record.get("lease_sequence") != number
+                    or record.get("schema_version") != SCHEMA_VERSION
+                    or record.get("candidate_id") != self.candidate_id
+                    or record.get("generation_id") != self.generation_id
+                    or not _identity_dict_matches(record.get("file_identity"), identity)):
+                raise RegistryCorrupt("Lease evidence failed integrity verification.")
+            found.setdefault(number, {})[kind] = record
+        if sorted(found) != list(range(len(found))):
+            raise RegistryCorrupt("The lease sequence has a gap.")
+        leases = []
+        for number in sorted(found):
+            intent = found[number].get("intent")
+            if intent is None:
+                raise RegistryCorrupt("Lease evidence has no durable intent.")
+            outcome, reconciliation = (found[number].get(k) for k in ("outcome", "reconciliation"))
+            for evidence in (outcome, reconciliation):
+                if evidence is not None and evidence.get("intent_sha256") != intent["record_sha256"]:
+                    raise RegistryCorrupt("Lease evidence belongs to another intent.")
+            try:
+                if outcome is not None:
+                    LeaseStatus(outcome["status"])
+                if reconciliation is not None:
+                    LeaseEffect(reconciliation["effect"])
+            except (KeyError, ValueError) as error:
+                raise RegistryCorrupt("Lease evidence has an unknown status.") from error
+            leases.append(LeaseRecord(number, intent["lease_id"], intent,
+                                      intent["record_sha256"], outcome, reconciliation))
+        return leases
+
+    def leases(self) -> tuple[LeaseRecord, ...]:
+        """Return the durable lease history without changing it."""
+        guard = nullcontext() if getattr(self._lease_local, "active", False) else self._writer_guard()
+        with guard:
+            return tuple(self._read_leases())
+
+    def _require_resolved_leases(self) -> list[LeaseRecord]:
+        leases = self._read_leases()
+        unresolved = [lease for lease in leases if not lease.resolved]
+        if unresolved:
+            lease = unresolved[0]
+            raise LeaseReconciliationRequired(
+                f"Git-mutation lease {lease.lease_id} ended as {lease.status.value}; its actual "
+                "repository effect must be reconciled before another lease or a success state.")
+        return leases
+
     @contextmanager
-    def assert_git_mutation_allowed(self) -> Iterator[CandidateSnapshot]:
+    def assert_git_mutation_allowed(
+        self, *, purpose: str = "GIT_MUTATION",
+        timeout_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> Iterator[GitMutationLease]:
         """Hold the cross-process writer lease for the complete sensitive Git effect.
 
-        Callers must execute the entire Git mutation inside this context. Any
-        competing transition (including REGISTERING -> REVIEW_REQUIRED) gets
-        RegistryBusy until the effect completes and the context releases the lock.
+        The entire mutation and its durable result transition belong inside this
+        context; a competing transition gets RegistryBusy until it ends. A durable
+        intent precedes the effect and a durable outcome follows it. Without a
+        COMPLETED outcome, no later lease is issued until reconcile_lease() has
+        recorded the actual repository state. A free lock or an unobservable
+        previous owner is not evidence about its effect.
         """
         self._ensure_open()
         if getattr(self._lease_local, "active", False):
             raise CandidateRegistryError("Nested Mission Git-mutation leases are not supported.")
+        if (type(timeout_seconds) not in (int, float)
+                or not 0 < timeout_seconds <= MAX_LEASE_SECONDS):
+            raise CandidateRegistryError(
+                f"A lease requires an explicit bound of at most {MAX_LEASE_SECONDS:g} seconds.")
+        if not isinstance(purpose, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", purpose):
+            raise CandidateRegistryError("Lease purposes must be uppercase identifiers.")
         with self._writer_guard():
             records = self._read_records()
             snapshot = records[-1]
@@ -897,11 +1114,76 @@ class CandidateRegistry:
                 raise InvalidTransition(
                     "Mission Git mutation is forbidden before durable REGISTERING."
                 )
+            number = len(self._require_resolved_leases())
+            lease_id = uuid4().hex
+            creation, source = native_process_identity(os.getpid())
+            intent_sha = self._publish_lease_evidence(number, "intent", {
+                "lease_id": lease_id, "purpose": purpose, "state": snapshot.state.value,
+                "state_record_sequence": snapshot.sequence,
+                "state_record_sha256": snapshot.record_sha256,
+                "timeout_seconds": float(timeout_seconds),
+                "owner_process": {"pid": os.getpid(), "platform": sys.platform,
+                                  "creation_identity": creation, "identity_source": source},
+            })
+            lease = GitMutationLease(snapshot, lease_id, timeout_seconds)
             self._lease_local.active = True
+            self._lease_local.lease = lease
+            error: BaseException | None = None
             try:
-                yield snapshot
+                yield lease
+            except BaseException as caught:
+                error = caught
+                raise
             finally:
                 self._lease_local.active = False
+                self._lease_local.lease = None
+                late = lease.deadline_passed
+                lease._live = False
+                kinds = [item["failure_kind"] for item in lease.unproven_operations()]
+                if "timeout" in kinds:
+                    status = LeaseStatus.TIMED_OUT
+                elif kinds:
+                    status = LeaseStatus.FAILED
+                elif error is not None:
+                    status = LeaseStatus.INTERRUPTED
+                else:
+                    status = LeaseStatus.COMPLETED
+                self._publish_lease_evidence(number, "outcome", {
+                    "lease_id": lease_id, "intent_sha256": intent_sha, "status": status.value,
+                    "deadline_passed": late, "operations": lease.operations,
+                    "error_type": type(error).__name__ if error is not None else None,
+                })
+
+    def reconcile_lease(
+        self, inspector: Callable[[CandidateSnapshot, LeaseRecord], LeaseReconciliation],
+    ) -> LeaseRecord | None:
+        """Durably record what an unresolved lease actually did to the repository.
+
+        The inspector must only read. A finding is recorded only when every process
+        of the lease is proven to have ended; until then the lease stays unresolved
+        and nothing is retried. PARTIAL and AMBIGUOUS findings never resolve it.
+        """
+        with self._writer_guard():
+            snapshot = self._read_records()[-1]
+            pending = [lease for lease in self._read_leases() if not lease.resolved]
+            if not pending:
+                return None
+            lease = pending[0]
+            if lease.reconciliation is not None:
+                return lease
+            finding = inspector(snapshot, lease)
+            if not isinstance(finding, LeaseReconciliation):
+                raise CandidateRegistryError("The lease inspector returned no reconciliation.")
+            if finding.processes is not ProcessCompletion.PROVEN_ENDED:
+                raise LeaseReconciliationRequired(
+                    f"Lease {lease.lease_id} processes are {finding.processes.value}; "
+                    "its repository effect is not final.")
+            self._publish_lease_evidence(lease.lease_sequence, "reconciliation", {
+                "lease_id": lease.lease_id, "intent_sha256": lease.intent_sha256,
+                "effect": LeaseEffect(finding.effect).value,
+                "processes": finding.processes.value, "evidence": finding.evidence,
+            })
+            return self._read_leases()[lease.lease_sequence]
 
     def recover(self) -> CandidateSnapshot:
         """Reconstruct the latest state without modifying or cleaning any artifact."""
@@ -951,7 +1233,7 @@ def _identity_dict_matches(value: object, actual: FileIdentity) -> bool:
         })
     except (TypeError, FilesystemError, KeyError):
         return False
-    return expected.same_object(actual)
+    return expected.same_durable_object(actual)
 
 
 def _snapshot_from_record(record: dict[str, object], identity: FileIdentity) -> CandidateSnapshot:

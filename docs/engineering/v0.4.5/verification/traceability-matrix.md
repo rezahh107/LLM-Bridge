@@ -1,50 +1,89 @@
-# v0.4.5 Runtime and Non-Sync Traceability Matrix
+# v0.4.5 Traceability Matrix
 
-This matrix records source implementation and test ownership for the A-1/A-2 work. A test reference means the test was authored or updated; it does not mean the test was executed.
+Each row links a requirement to its code and to the tests that execute it. Whether those tests passed on Ubuntu and Windows, and for which commit, is only in the [qualification matrix](qualification-matrix.md). A listed test is not a passing test.
 
-## A-1 Runtime requirements
+`T:` means `tests/test_<name>.py`, and `Q:` means `tests/qualify_<name>.py`.
 
-| Requirement | Source implementation | Test evidence authored | Execution status |
-|---|---|---|---|
-| Git minimum 2.36.0 | `git_runtime.py` version guard | `tests/test_git_runtime.py`: 2.35 rejected / 2.36 accepted | NOT RUN |
-| Controlled HOME, USERPROFILE, XDG_CONFIG_HOME, TMP and PATH | `EnvironmentPolicy`, `build_environment()`, `GitRuntime._controlled_path()` | Runtime environment allowlist and effective-value hash assertions | NOT RUN |
-| Repository-routing variable isolation | Explicit process environment; typed `RepositoryEnvironment` and `GitRepositoryContext`; rejects caller `-C`, `--git-dir`, `--work-tree` | Environment isolation and typed-context tests | NOT RUN |
-| Effective config audit / Include deny | `git config --no-includes --show-origin --show-scope --list`; `_FORBIDDEN_NON_SYNC_CONFIG` | Include target intentionally malformed; forbidden config tests | NOT RUN |
-| External filters / diff / merge / credential / SSH / remote helper restrictions | Config deny policy; Runtime-owned command overrides | Forbidden filter, driver, helper, credential, SSH and hooks config tests | NOT RUN |
-| Attribute policy | `preflight_attributes()`, `_preflight_attributes()`; accepted `text/eol/export-subst`; rejects active external/unsupported attributes and non-normalized/absolute/traversal paths | Accepted/rejected Attribute and path-normalization tests | NOT RUN |
-| Temporary init | `temporary-init` exact command and empty target; init postcondition | Empty target, template hook exclusion and invalid command tests | NOT RUN |
-| Isolated object write | `object-write` exact command and explicit empty separate ODB | Object write ODB isolation test | NOT RUN |
-| Process record | `OperationRecord`, `SpawnResult`, `GitRuntime.operation_records` | Spawn failure, non-zero, timeout, identity, postcondition and drain assertions | NOT RUN |
-| Timeout boundary | Root-process kill and bounded pipe drain; no process-tree claim | Timeout operation record tests | NOT RUN |
+## Runtime (A)
 
-## A-2 Non-Sync call sites
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| Git 2.40.0 minimum; controlled environment, configuration and attributes | `git_runtime.py` | T: git_runtime |
+| Exact command forms per profile, Candidate profiles included | `git_runtime.py` | T: git_runtime (`CandidateProfileTests`) |
+| Operation records with ordered process evidence | `git_runtime.py`, `linux_runtime.py`, `windows_runtime.py` | T: git_runtime, linux_process, windows_process |
 
-| Requirement / call site | Source implementation | Test evidence authored | Execution status |
-|---|---|---|---|
-| Snapshot identity/status | `git_state(..., runtime=...)`; CLI/GUI Runtime injection | Bridge CLI flow | NOT RUN |
-| Snapshot index byte verification | `verify_index_bytes(..., runtime=...)`; Runtime Attribute preflight | Runtime hash/Attribute tests; Bridge flow | NOT RUN |
-| Mission temporary repository | `temporary-init` profile | Runtime init test; Bridge CLI flow | NOT RUN |
-| Mission ignore checks | `ignored(..., runtime=...)` and typed Git-dir/Worktree context | Runtime context test; Bridge CLI flow | NOT RUN |
-| Apply identity/status/index/ignore/untracked checks | Explicit Runtime on shared helpers and untracked query | Bridge CLI flow and Apply tests | NOT RUN |
-| Apply planned Attributes | Expected Attribute-only temporary Worktree preflight before recovery/mutation | Planned filter rejection before repository mutation | NOT RUN |
-| Apply commit-effect verification | `object-write` into explicit temporary ODB; object format through read-only profile | Runtime object-write test; Bridge integration | NOT RUN |
-| Release-package tree/blob reads | `scripts/release_package.py` remains direct Git | Existing release/delivery qualification remains independent | NOT MIGRATED |
-| Sync preservation | Sync callers omit Runtime; legacy Git route retained | Existing `tests/test_sync.py` | NOT RUN |
+## Call sites (A-2)
 
-## A-4 packaging dependency
+| Call site | Runtime route | Checks |
+| --- | --- | --- |
+| NS-01 to NS-08: Snapshot, Mission and Apply | `read-only`, `temporary-init`, `object-write` | T: bridge; Q: operation |
+| NS-09: release package tree and blob reads | `release-read` | T: release (`test_release_package_uses_only_the_scoped_runtime_profile`); Q: delivery as the independent oracle |
+| Sync | Approved route with the repository lock and Git 2.40.0 | T: sync, coordination (`LinuxSyncTracking`, `SyncGitVersion`); Q: operation `--gui` |
 
-| Delivery path | Source change | Test/qualification reference | Execution status |
-|---|---|---|---|
-| Capture/Handoff archive | Includes `git_runtime.py` beside `bridge.py` | `tests/test_bridge.py` archive member and byte checks | NOT RUN |
-| Operational release archive | `git_runtime.py` added to `scripts/release_package.py` `CONTENTS` | `tests/test_release.py` | NOT RUN |
-| Delivery qualification manifest | Runtime required by `tests/qualify_delivery.py` | Delivery qualification script | NOT RUN |
-| GUI Capture/Apply | Explicit Runtime context; Handoff status text names Runtime | GUI Bridge tests | NOT RUN |
+## Coordination and recovery
 
-## Independent evidence boundaries
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| One changing operation per repository, shared by linked worktrees; a second one is busy | `bridge.mutation_lock` | T: coordination (`RepositoryLock`) |
+| No new operation while a process of the previous one can still write | `bridge.MutationLock.settle`, `linux_runtime.py`, `windows_runtime.classify_job` | T: coordination (`ProcessDeath`, `LinuxSyncTracking`), windows_process (`RecoveryTable`, `test_a_living_descendant_is_never_reported_as_ended`) |
+| Source pins are created, settled and removed under the lock; only proven orphans are removed | `source_snapshot.py` | T: source_snapshot, coordination (`PinRecovery`) |
+| Identity check, lock, reference inspection and Git change use one recorded repository; a replacement at its path is never read as absence and never changed | `source_snapshot.hold_repository`, `git_runtime.PinnedGitDirectory`, `mission_candidate.recover` | T: repository_identity |
+| Each part is recovered on its own; an incomplete run is reported | `bridge.recover_candidates` | T: coordination (`RecoveryIsolation`) |
+| A mission is read once; the checked bytes are the hashed, stored and applied bytes in both lifecycles | `bridge.package_bytes`, `mission_candidate.py`, `patch_candidate.py` | T: mission_candidate, patch_candidate (`test_a_mission_swapped_after_validation_has_no_effect`, `test_a_stored_mission_swapped_after_its_check_is_not_applied`) |
+| One window; it does not close during an operation | `app.acquire_instance`, `app.App.close` | T: coordination (`InterfaceProcess`), bridge (Tk tests) |
 
-- Fixture construction and direct-Git oracles in tests remain independent of Runtime execution.
-- `tests/qualify_delivery.py` may use direct Git to inspect package contents; it is an independent qualification path and must not be routed through the product Runtime.
-- Sync call sites remain on the existing path.
-- Source inclusion and test authoring do not prove package generation, runtime conformance, or end-user success.
+## Source (B)
 
-**Current evidence level: source implementation + authored tests; execution and qualification NOT RUN.**
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| Complete dirty-state detection; ignored files are reported | `source_snapshot.qualify_source` | T: source_snapshot; Q: operation |
+| Pin and bundle rebuild the exact history alone | `source_snapshot.create_snapshot` | T: source_snapshot |
+| Each interruption is reconciled without a guess | `source_snapshot`, `journal_store` | T: source_snapshot, journal_store; Q: candidate_lifecycles |
+
+## Mission Candidate (C)
+
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| `main` and `master` in any case give a Candidate; other branches keep Direct Apply | `bridge.apply` | T: mission_candidate (`Routing`); Q: operation, candidate_lifecycles |
+| No file transaction runs in a protected checkout | `bridge.require_mutable_checkout` in `apply_changes` | T: mission_candidate (`test_transaction_itself_refuses_a_protected_checkout`, `test_switch_to_main_during_direct_apply_is_stopped_before_the_first_write`) |
+| Durable `REGISTERING` before the first Git change; no automatic cleanup after it | `mission_candidate.py`, `candidate_registry.py` | T: mission_candidate (`Recovery`), candidate_registry; Q: candidate_lifecycles |
+| A dead preparation, a pending cleanup and a removed folder do not leave recovery incomplete for ever | `mission_candidate.recover`, `candidate_registry.CandidateRemoved`, `bridge.retire_recovery` | T: mission_candidate (`Recovery`) |
+| Bounded Git-mutation leases with truthful outcomes | `candidate_registry.py` | T: candidate_registry |
+| Ownership is durable before the folder opens | `mission_candidate.open_candidate` | T: mission_candidate (`Handoff`) |
+
+## Patch Candidate (D, E)
+
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| Standalone repository from the verified bundle; exact baseline and local commit | `patch_candidate.py` | T: patch_candidate (`Lifecycle`); Q: candidate_lifecycles, desktop_git |
+| Canonical states and transitions only | `patch_candidate.TRANSITIONS` | T: patch_candidate (`test_registry_is_exactly_the_canonical_one`) |
+| Marker integrity; a marker implies no state | `patch_candidate.py` | T: patch_candidate |
+| No-replace activation, receipt with its contract content, then a second verification | `patch_candidate.py`, `filesystem.py` | T: patch_candidate (`Handoff`), filesystem; Q: candidate_lifecycles |
+| Only a handed-off Candidate is a source or offers a commit | `patch_candidate.CONSUMABLE`, `require_consumable` | T: patch_candidate (`Consumption`) |
+| A background fetch is not Owner activity | `patch_candidate.py` | T: patch_candidate (`OwnerActivity`) |
+| Remote only from a usable origin; no guess and no credentials | `patch_candidate.py`, `bridge.py` | T: patch_candidate (`Remotes`) |
+| Real GitHub Desktop: command line, recognition in its window, commit; a failed launch keeps the handoff | `patch_candidate.find_desktop`, `launch_desktop` | T: patch_candidate; Q: github_desktop |
+
+## Verification and platform (F to I)
+
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| Every Git metadata entry is classified by phase; unknown is drift | `git_metadata.py` | T: git_metadata |
+| Expected Tree independent of the Candidate's index and objects; the declared changes are exact | `verification.py` | T: verification, compared with plain Git |
+| Handle-relative access, no-replace publication, durable storage only | `filesystem.py` | T: filesystem; Q: windows_ntfs |
+| Every publication, removal and cleanup stays inside the checked directory | `bridge.pinned`, `save_file`, `remove_entry`, `new_archive`, `retire_recovery` | T: findings (`ParentSwap`), containment |
+| Candidate state only on a local disk | `filesystem._win_require_local_drive` | T: filesystem (scripted drive types; the real drive in the Windows job) |
+| Linux process tree drained before completion | `linux_runtime.py` | T: linux_process |
+| Windows Job Object: security, limits, handle policy, membership, drain and recovery | `windows_runtime.py` | T: windows_process; Q: windows_ntfs |
+
+## Interface, delivery and findings (J to L)
+
+| Requirement | Source | Checks |
+| --- | --- | --- |
+| Owner interface for both Candidates and recovery | `app.py` | T: bridge (Tk tests); Q: operation `--gui` |
+| The package has every imported module and nothing else | `scripts/release_package.py` | T: release (`test_package_has_every_imported_module_and_nothing_private`); Q: delivery |
+| The Handoff has only what the specialist needs | `bridge.capture_handoff` | T: bridge; Q: operation, candidate_lifecycles |
+| Protocol 3 stays valid | `bridge.py`, `SPECIALIST.md` | T: bridge; Q: operation, candidate_lifecycles |
+| One mission on the exact approved baseline | — | Q: candidate_lifecycles `--reference` |
+| No unexpected skip | `tests/run_suite.py` | Runs in both CI jobs |
+| FND-10 to FND-14 | [Dispositions](../audits/fnd-10-to-fnd-14.md) | T: findings and the tests named there |

@@ -18,6 +18,7 @@ import sys
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Callable
 
@@ -46,6 +47,19 @@ class IncompletePublication(FilesystemError):
     """A publication stopped before durable verification; its artifacts are preserved."""
 
 
+class StorageDurability(Enum):
+    """Storage a caller accepts for Candidate state."""
+
+    DURABLE = "durable"
+    # Explicit opt-in for tests; its results are never durability evidence.
+    VOLATILE_TEST_ONLY = "volatile-test-only"
+
+
+# overlayfs is absent on purpose: fstatfs cannot show whether its upper layer is
+# itself volatile, so persistence there cannot be proven.
+DURABLE_FILESYSTEMS = frozenset({"ext4", "xfs", "btrfs", "NTFS"})
+
+
 @dataclass(frozen=True)
 class FileIdentity:
     platform: str
@@ -64,6 +78,23 @@ class FileIdentity:
             and self.file_id == other.file_id
             and self.generation == other.generation
             and self.kind == other.kind
+        )
+
+    def same_durable_object(self, other: "FileIdentity") -> bool:
+        """Compare a recorded identity with a live one, also after a restart.
+
+        A Linux mount ID is valid only until the filesystem is mounted again, so
+        durable evidence binds the device, inode and birth time instead. Live
+        handle comparisons keep using the stricter same_object().
+        """
+        def volume(identity: "FileIdentity") -> str:
+            parts = identity.volume_id.split(":")
+            return ":".join(parts[:2]) if identity.platform == "linux" and len(parts) == 3 else identity.volume_id
+
+        return (
+            self.platform == other.platform and self.kind == other.kind
+            and volume(self) == volume(other) and self.file_id == other.file_id
+            and self.generation == other.generation
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -436,6 +467,8 @@ def _win_api():
     kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     kernel.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     kernel.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel.GetDriveTypeW.restype = wintypes.UINT
     kernel.GetVolumeInformationW.argtypes = [
         wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
         ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
@@ -503,6 +536,8 @@ def _win_nt_create_relative(parent_handle: int, name: str, *,
         desired |= 0xC0000000  # GENERIC_READ | GENERIC_WRITE (LockFileEx + readback)
     else:
         desired |= 0x0001  # FILE_READ_DATA
+    if delete and not directory:
+        desired |= 0x00010000  # DELETE is required to publish an existing file by handle
     # FILE_WRITE_THROUGH is essential for NTFS namespace durability. NTFS
     # flushes metadata changes (including create/rename) before the operation
     # completes when the affected object handle is opened with this option.
@@ -629,6 +664,19 @@ def _win_filesystem_name(handle: int) -> str:
     return fs_name.value.upper()
 
 
+_WIN_DRIVE_TYPES = {0: "of an unknown type", 1: "without a volume", 4: "a network drive",
+                    5: "an optical drive", 6: "a RAM disk"}
+
+
+def _win_require_local_drive(root: str) -> None:
+    """Refuse mapped network drives, which can also report NTFS, and volatile or unclear ones."""
+    kind = _win_api()["kernel"].GetDriveTypeW(root)
+    if kind not in {2, 3}:  # DRIVE_REMOVABLE and DRIVE_FIXED: a local disk.
+        raise FilesystemCapabilityError(
+            f"Windows Candidate state requires a local NTFS disk; {root} is "
+            f"{_WIN_DRIVE_TYPES.get(kind, 'of an unknown type')}.")
+
+
 def _win_root_handle(path: str) -> tuple[int, str]:
     api = _win_api()
     kernel = api["kernel"]
@@ -638,6 +686,7 @@ def _win_root_handle(path: str) -> tuple[int, str]:
     if not drive or not tail.startswith("\\") or drive.startswith("\\\\"):
         raise FilesystemCapabilityError("Only local drive-letter NTFS paths are supported on Windows.")
     root = drive + "\\"
+    _win_require_local_drive(root)  # Before anything is opened over a network.
     handle = kernel.CreateFileW(
         root, 0x0001 | 0x0020 | 0x0080 | 0x00100000, 0x7, None, 3,
         0x02000000 | 0x00200000 | 0x80000000, None,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT | WRITE_THROUGH
@@ -658,19 +707,30 @@ def _win_root_handle(path: str) -> tuple[int, str]:
         raise
 
 
+# NTFS bounds a file's attribute list, so 4 MiB is well above any real result.
+# Reaching the limit still fails closed instead of growing without end.
+_WIN_STREAM_BUFFER_INITIAL = 64 * 1024
+_WIN_STREAM_BUFFER_LIMIT = 4 * 1024 * 1024
+
+
 def _win_stream_names(handle: int) -> list[str]:
     """Enumerate named data streams from the already-open file handle."""
     api = _win_api()
     kernel = api["kernel"]
     wt = api["wintypes"]
     layout = api["FileStreamInfo"]
-    buffer_size = 64 * 1024
-    buffer = ctypes.create_string_buffer(buffer_size)
-    ok = kernel.GetFileInformationByHandleEx(
-        wt.HANDLE(handle), 7, buffer, buffer_size  # FileStreamInfo
-    )
-    if not ok:
+    buffer_size = _WIN_STREAM_BUFFER_INITIAL
+    while True:
+        buffer = ctypes.create_string_buffer(buffer_size)
+        if kernel.GetFileInformationByHandleEx(
+            wt.HANDLE(handle), 7, buffer, buffer_size  # FileStreamInfo
+        ):
+            break
         code = ctypes.get_last_error()
+        if code == 234 and buffer_size < _WIN_STREAM_BUFFER_LIMIT:  # ERROR_MORE_DATA
+            # The result is incomplete, so discard it and ask again with more room.
+            buffer_size = min(buffer_size * 4, _WIN_STREAM_BUFFER_LIMIT)
+            continue
         raise FilesystemCapabilityError(
             f"Windows handle-based stream enumeration failed (WinError {code})."
         )
@@ -935,6 +995,14 @@ class SafeFile:
         return False
 
 
+def descriptor_identity(descriptor: int) -> FileIdentity:
+    """Return the native identity of a file that was opened with ``os.open``."""
+    if os.name == "nt":
+        import msvcrt
+        return _win_identity(msvcrt.get_osfhandle(descriptor))
+    return _linux_identity(descriptor)
+
+
 class SafeDirectory:
     """A directory capability. Mutations are performed relative to its handle."""
 
@@ -1031,12 +1099,35 @@ class SafeDirectory:
         if self._closed:
             raise FilesystemError("Directory handle is closed.")
 
+    def require_storage(self, durability: StorageDurability) -> None:
+        """Reject storage whose contents may not survive a restart."""
+        if not isinstance(durability, StorageDurability):
+            raise TypeError("A StorageDurability mode is required.")
+        self.assert_identity()
+        if (durability is StorageDurability.DURABLE
+                and self.filesystem_name not in DURABLE_FILESYSTEMS):
+            raise FilesystemCapabilityError(
+                f"Candidate state requires durable local storage; {self.filesystem_name!r} is "
+                "volatile or cannot prove persistence."
+            )
+
     def assert_identity(self) -> FileIdentity:
         self._ensure_open()
         current = _win_identity(self._handle) if os.name == "nt" else _linux_identity(self._handle)
         if not current.same_object(self.identity):
             raise FilesystemIdentityError("The pinned directory handle identity changed.")
         return current
+
+    @property
+    def entry(self) -> Path:
+        """A path for other code that still names this directory after a replacement.
+
+        Linux opens the directory behind the descriptor, also in child processes.
+        Windows has no such path: there the caller must also hold the directory
+        with ``bridge.pinned``, which prevents the replacement itself.
+        """
+        self._ensure_open()
+        return Path(self.path_hint if os.name == "nt" else f"/proc/{os.getpid()}/fd/{self._handle}")
 
     def assert_path_binding(self) -> None:
         """Fail closed if the display path no longer names the pinned directory."""
@@ -1227,14 +1318,16 @@ class SafeDirectory:
             if path_handle is not None:
                 os.close(path_handle)
 
-    def open_file(self, name: str, *, read_write: bool = False) -> SafeFile:
+    def open_file(self, name: str, *, read_write: bool = False,
+                  for_rename: bool = False) -> SafeFile:
         self.assert_identity()
         name = validate_component(name)
-        if type(read_write) is not bool:
-            raise TypeError("read_write must be a boolean.")
+        if type(read_write) is not bool or type(for_rename) is not bool:
+            raise TypeError("File open flags must be booleans.")
         if os.name == "nt":
             handle = _win_nt_create_relative(
-                self._handle, name, directory=False, create=False, read_write=read_write
+                self._handle, name, directory=False, create=False,
+                read_write=read_write, delete=for_rename,
             )
         else:
             flags = (os.O_RDWR if read_write else os.O_RDONLY)

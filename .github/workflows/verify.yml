@@ -14,13 +14,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 90
     env:
       PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0  # The exact v0.4.5 baseline commit is a qualification input.
       - name: Remove checkout-only temporary credential includes before isolated Git
         shell: pwsh
         run: |
@@ -79,6 +80,22 @@ jobs:
           Write-Output "Removed $($records.Count) verified temporary checkout credential include entries; no other includeIf configuration was changed."
           exit 0
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Record the qualification environment
+        shell: pwsh
+        run: |
+          uv run --locked python -c "import platform, sys; assert sys.version_info[:2] == (3, 12); print(platform.platform(), 'Python', platform.python_version())"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git --version
+          if ($env:RUNNER_OS -eq 'Windows') {
+            foreach ($path in @([IO.Path]::GetTempPath(), $env:RUNNER_TEMP)) {
+              $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+              Write-Output "$path is on $($drive.DriveFormat)"
+              if ($drive.DriveFormat -ne 'NTFS') { throw 'Windows qualification requires NTFS.' }
+            }
+          } else {
+            uname -srm
+            findmnt --noheadings --output FSTYPE,OPTIONS --target /tmp
+          }
       - name: Qualify the exact operational ZIP and independently extracted Handoff
         env:
           UV_PYTHON_PREFERENCE: only-managed
@@ -110,10 +127,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             "BRIDGE_STABLE=$stable" >> $env:GITHUB_ENV
           }
+          "BRIDGE_ZIP=$zip" >> $env:GITHUB_ENV
           $digest = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "::notice title=Qualified operational ZIP SHA-256::$digest"
       - name: Exchange using the published GitHub Desktop Git without PATH Git
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $package = Join-Path $env:RUNNER_TEMP 'GitHubDesktop-4.0.1-x64-full.nupkg'
@@ -121,6 +139,8 @@ jobs:
           $sha = '358b7fd6fbb3733996b0bddf96e54b42e4bacc9d21d9de31dd8afa1851d660b3'
           curl.exe --fail --location --retry 2 --max-time 180 -o $package $url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "BRIDGE_DESKTOP=$package" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "BRIDGE_DESKTOP_SHA256=$sha" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $result = uv run --locked python tests/qualify_desktop_git.py $package $env:BRIDGE_STABLE $sha 2>&1
           $exit = $LASTEXITCODE
           $result | Write-Output
@@ -128,16 +148,50 @@ jobs:
             $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
             exit $exit
           }
-      - if: ${{ !cancelled() }}
+      - name: Hand over, review and commit in the window of the published GitHub Desktop
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $result = uv run --locked python tests/qualify_github_desktop.py package $env:BRIDGE_DESKTOP $env:BRIDGE_STABLE $env:BRIDGE_DESKTOP_SHA256 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
+      - name: Qualify both Candidate lifecycles and the exact baseline from the operational ZIP
+        shell: pwsh
+        run: |
+          $result = uv run --locked python tests/qualify_candidate_lifecycles.py $env:BRIDGE_ZIP $env:GITHUB_SHA --reference $env:GITHUB_WORKSPACE 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-Object -Last 4 | ForEach-Object { Write-Output "::error::$_" }
+            exit $exit
+          }
+      - name: Qualify native NTFS and Job Object behaviour without skips
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $result = uv run --locked python tests/qualify_windows_ntfs.py 2>&1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) {
+            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|MANDATORY|The test volume)' |
+              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            exit $exit
+          }
+      - name: Run the complete suite and refuse unexpected skips
+        if: ${{ !cancelled() }}
         env:
           BRIDGE_TEST_TK: ${{ runner.os == 'Windows' && '1' || '0' }}
         shell: pwsh
         run: |
-          $result = uv run --locked python -m unittest discover -s tests -v 2>&1
+          $result = uv run --locked python tests/run_suite.py 2>&1
           $exit = $LASTEXITCODE
           $result | Write-Output
           if ($exit -ne 0) {
-            $result | Select-String '^(FAIL:|ERROR:|AssertionError:|ValueError:)' |
-              Select-Object -Last 8 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            $result | Select-String '^(FAIL:|AssertionError:|ValueError:|SUITE )' |
+              Select-Object -Last 9 | ForEach-Object { Write-Output "::error::$($_.Line)" }
             exit $exit
           }

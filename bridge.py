@@ -3,29 +3,40 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import dataclass
+import ctypes
+from dataclasses import dataclass, field
 from enum import Enum
+import errno
 import hashlib
+import importlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import zipfile
 from uuid import uuid4
 
+if sys.version_info < (3, 12):
+    sys.exit("LLM Bridge needs Python 3.12 or later. This is Python "
+             + ".".join(map(str, sys.version_info[:3])) + ". Start it with uv as README.md describes.")
+
 from git_runtime import (
     ConfigOverride, ExpectedPostcondition, GitRepositoryContext, GitRuntime,
-    GitRuntimeError, RepositoryEnvironment, resolve_git_directory,
+    GitRuntimeError, RepositoryEnvironment, require_git_version, resolve_git_directory,
 )
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 LIMIT = 256 * 1024 * 1024
+PACKAGE_LIMIT = 2 * LIMIT  # A stored archive with its own headers and names.
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024
 JUNK_DIRS = {".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
@@ -35,12 +46,22 @@ RESERVED = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²�
                       re.IGNORECASE)
 SHA = re.compile(r"[0-9a-f]{64}")
 HEAD = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+LOCK_NAME = "llm-bridge.lock"  # In the Git common directory; never deleted.
+LOCK_OFFSET = 1 << 30
+SETTLE_SECONDS = 3
+SYNC_SECONDS = 120
+BUSY = ("Another Bridge operation is using this repository. Nothing was changed. "
+        "Wait until it has finished, then try again.")
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
                "rebase-apply", "sequencer", "index.lock")
 
 
 class Rejected(ValueError):
     """Validation failed before applying any changes."""
+
+
+class Busy(Rejected):
+    """Another Bridge operation is active. This one changed nothing."""
 
 
 class Readiness(Enum):
@@ -94,12 +115,9 @@ def diagnostic(error):
                 code = getattr(error, name, None)
                 if type(code) is int:
                     fields.append(f"{name}={code}")
-        runtime_file = str(Path(__file__).with_name("git_runtime.py"))
         frames = [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
                   for frame in traceback.extract_tb(error.__traceback__)
-                  if frame.filename in (
-                      str(Path(__file__)), str(Path(__file__).with_name("app.py")), runtime_file
-                  )]
+                  if Path(frame.filename).parent == Path(__file__).parent]
         if frames:
             fields.append("at " + " → ".join(frames[-4:]))
         details.append(" ".join(fields))
@@ -108,7 +126,7 @@ def diagnostic(error):
 
 
 def failure_detail(error):
-    if isinstance(error, Rejected):
+    if isinstance(error, Rejected) or getattr(error, "owner_message", False):
         if isinstance(error.__cause__, GitRuntimeError):
             return f"{error} {diagnostic(error.__cause__)}"
         return str(error)
@@ -240,9 +258,178 @@ def _runtime_git_failure(command, error):
     return reason
 
 
+def git_directory(repo):
+    try:
+        return resolve_git_directory(repo)
+    except ValueError as error:
+        raise Rejected(f"Cannot resolve the repository's per-worktree Git directory: {error}") from error
+
+
+def common_directory(git_dir):
+    """Return the Git directory that every linked worktree of a repository shares."""
+    marker = git_dir / "commondir"
+    if not marker.exists():
+        return git_dir
+    value = Path(marker.read_text(encoding="utf-8").strip())
+    return (value if value.is_absolute() else git_dir / value).resolve()
+
+
+def acquire_lock(path, message):
+    """Take one operating-system lock; the returned descriptor holds it until it is closed.
+
+    The system frees the lock when the process ends, however it ends. The file
+    stays, because after a deletion two owners could lock two different files.
+    """
+    file_info(path)  # Never follow a link.
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(descriptor, LOCK_OFFSET, os.SEEK_SET)  # Outside the contents.
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise Busy(message) from None
+            raise
+        info = file_info(path)
+        if os.name != "nt" and (info is None or not os.path.samestat(info, os.fstat(descriptor))):
+            raise Busy(message)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+class MutationLock:
+    """A held repository lock and the durable record of the Git process under it.
+
+    The lock ends with Bridge, but a Git process can outlive Bridge. So every
+    process that may write to the repository is recorded here before it starts,
+    and the next owner continues only after that process has provably ended.
+    """
+
+    def __init__(self, common, descriptor):
+        self.common = common
+        self.descriptor = descriptor
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        # An unfinished last line belongs to a step that was never taken.
+        *lines, _ = b"".join(iter(lambda: os.read(descriptor, 65536), b"")).split(b"\n")
+        try:
+            self.records = {name: dict(fields) for name, fields in map(json.loads, lines)}
+        except (ValueError, TypeError) as error:
+            raise Rejected(f"The Bridge lock record {common / LOCK_NAME} is damaged. Nothing was changed. "
+                           "Restart the computer, delete this file, then try again.") from error
+        self.settle()
+
+    def settle(self):
+        """Wait briefly for the end of a recorded process, or stop without any change."""
+        deadline = time.monotonic() + SETTLE_SECONDS
+        ended = False
+        while self.records:
+            completion = process_module().recorded_completion(self.records)
+            if completion == "ENDED" and ended:
+                break  # Seen twice, so a process between fork and exec is not missed.
+            ended = completion == "ENDED"
+            if not ended and time.monotonic() > deadline:
+                if completion == "ACTIVE":
+                    raise Busy("A Git process of an earlier Bridge operation still works in this repository. "
+                               "Nothing was changed. Wait until it has finished, then try again.")
+                raise Busy("Bridge cannot prove that the Git process of an earlier operation in this "
+                           "repository has ended. Nothing was changed. Restart the computer, then try again.")
+            time.sleep(0.1)
+        self.clear()
+
+    def clear(self):
+        os.ftruncate(self.descriptor, 0)
+        self.records = {}
+
+    def observe(self, name, fields):
+        """Record one process step durably before the step that follows it."""
+        if name in {"VERIFY_PROCESS_TREE_DRAINED", "NO_PROCESS_LAUNCHED"}:
+            self.clear()
+            return
+        if name in self.records:  # A new process: the previous one has no proven end yet.
+            if self.records.keys() == {"JOB_CREATE_INTENT"}:
+                self.clear()  # Only a name was tried, and no process existed.
+            else:
+                self.settle()
+        os.lseek(self.descriptor, 0, os.SEEK_END)
+        os.write(self.descriptor, json.dumps([name, fields]).encode("ascii") + b"\n")
+        os.fsync(self.descriptor)
+        self.records[name] = fields
+
+
+@contextmanager
+def common_lock(common, entry=None):
+    """Lock one Git common directory. ``entry`` names it while it is held open."""
+    descriptor = acquire_lock((entry or common) / LOCK_NAME, BUSY)
+    try:
+        yield MutationLock(common, descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def mutation_lock(repo, held=None):
+    """Hold the one lock that all worktrees of a repository share for one mutation.
+
+    It never waits for another owner. An operation that already holds the lock
+    passes it on as ``held``. Registries and journals are locked only inside it.
+    """
+    common = common_directory(git_directory(repo))
+    if held is None:
+        with common_lock(common) as lock:
+            yield lock
+    elif held.common == common:
+        yield held
+    else:
+        raise Rejected("The repository changed its Git directory during the operation.")
+
+
+def process_module():
+    return candidate_module("windows_runtime" if os.name == "nt" else "linux_runtime")
+
+
+def run_recorded_sync(argv, lock, *, env, input_data):
+    """Run one changing Sync command so that it cannot outlive Bridge unnoticed.
+
+    Windows ends the whole process tree with Bridge. Linux marks every process
+    of the tree, because a credential or SSH helper may legitimately stay.
+    """
+    module = process_module()
+    if os.name == "nt":
+        result = module.WindowsJobSupervisor().run(
+            argv, cwd=None, env=env, input_data=input_data, timeout=SYNC_SECONDS, observer=lock.observe)
+        if result.exit_code is None:
+            raise Rejected("Bridge could not run Git under control, or could not prove that it has ended.")
+        if result.failure_kind == "timeout" and result.exit_code != 0:
+            raise subprocess.TimeoutExpired(argv, SYNC_SECONDS)
+        return subprocess.CompletedProcess(argv, result.exit_code, result.stdout, result.stderr)
+    # Git maintenance of the previous step may still run; it keeps its record.
+    token = lock.records.get("PROCESS_CREATE_INTENT", {}).get("containment")
+    if token is None:
+        token = secrets.token_hex(16)
+        lock.observe("PROCESS_CREATE_INTENT", {"containment": token, "boot": module.boot_identity()})
+    finished = False
+    try:
+        result = subprocess.run(argv, input=input_data, capture_output=True, timeout=SYNC_SECONDS,
+                                env={**env, module.CONTAINMENT_VARIABLE: token})
+        finished = "fetch" in argv
+        return result
+    finally:
+        # Fetch itself makes every change; only its helpers can remain after it.
+        if finished or module.contained_processes(token) == []:
+            lock.clear()
+
+
 def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, noninteractive=False,
         runtime=None, profile="read-only", repository_context=None, config_overrides=(),
-        expected_postconditions=()):
+        expected_postconditions=(), lock=None):
     if runtime is not None:
         try:
             result = runtime.execute(
@@ -274,11 +461,14 @@ def git(repo, *args, input_data=None, allowed=(0,), object_directory=None, nonin
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     if object_directory is not None:
         env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
-    result = subprocess.run(
-        [git_executable(), "-C", str(repo), "-c", "core.fsmonitor=false", *args],
-        input=input_data, capture_output=True, env=env, timeout=120,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    argv = [git_executable(), "-C", str(repo), "-c", "core.fsmonitor=false", *args]
+    if lock is not None:
+        result = run_recorded_sync(argv, lock, env=env, input_data=input_data)
+    else:
+        result = subprocess.run(
+            argv, input=input_data, capture_output=True, env=env, timeout=SYNC_SECONDS,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
     if result.returncode not in allowed:
         detail = result.stderr.lower()
         if b"filter" in detail:
@@ -323,11 +513,62 @@ def ignored(repo, paths, *, work=None, runtime=None):
     )))
 
 
+def network_url(url):
+    """Accept only an unambiguous, credential-free HTTPS or SSH URL."""
+    if not url or any(ord(c) <= 32 or ord(c) == 127 for c in url) or any(c in url for c in "\\?#"):
+        return False
+    host = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
+    # scp-like syntax needs a user, so "C:/path" and "host:path" stay ambiguous.
+    return any(re.fullmatch(pattern, url, re.IGNORECASE) for pattern in (
+        rf"https://{host}(?::\d+)?/\S+", rf"ssh://(?:[a-z0-9._-]+@)?{host}(?::\d+)?/\S+",
+        rf"[a-z0-9._][a-z0-9._-]*@{host}:(?!//)[^\s:]+"))
+
+
+def protected_branch(name):
+    """main and master, in any letter case, are never changed by a mission."""
+    return name.casefold() in {"main", "master"}
+
+
+def configured_origins(repo, *, runtime):
+    return nul(git(repo, "config", "--get-all", "--null", "remote.origin.url",
+                   allowed=(0, 1), runtime=runtime))
+
+
+def snapshot_origin(repo, *, runtime):
+    """Return the one usable network origin, or an empty string without guessing."""
+    urls = configured_origins(repo, runtime=runtime)
+    if len(urls) != 1:
+        return ""
+    if network_url(urls[0]):
+        # Protocol 3 refuses every "://user@" form, even without a password. The
+        # Candidate still receives such an SSH remote directly from the source.
+        return "" if re.search(r"://[^/]*@", urls[0]) else urls[0]
+    # identity() rejects embedded credentials instead of silently dropping them.
+    return urls[0] if may_hold_credentials(urls[0]) else ""
+
+
+def may_hold_credentials(origin):
+    return bool(re.search(r"://[^/]*@", origin) and not network_url(origin)
+                or re.match(r"[^/@:\s]+:[^/@\s]+@", origin))
+
+
+def require_mission_identity(repo, meta, manifest, *, runtime):
+    expected = identity(manifest)
+    if meta == expected:
+        return
+    # An older snapshot recorded any configured origin, including a local one.
+    if (meta["origin"] == "" and dict(expected, origin="") == meta
+            and configured_origins(repo, runtime=runtime)[:1] == [expected["origin"]]):
+        return
+    raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
+
+
 def identity(document):
     keys = ("repo", "origin", "head", "branch")
     if (not isinstance(document, dict) or type(document.get("version")) is not int
             or document["version"] != 3
-            or any(not isinstance(document.get(k), str) or not document[k].strip()
+            or any(not isinstance(document.get(k), str)
+                   or not document[k].strip() and (k != "origin" or document[k])
                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in document[k])
                    for k in keys)):
         raise Rejected("A valid Protocol 3 identity is required.")
@@ -354,8 +595,11 @@ def git_state(repo, *, clean, runtime=None, profile="read-only"):
         raise Rejected("Select the Git repository root.")
     if any((git_dir / name).exists() for name in IN_PROGRESS):
         raise Rejected("Finish the Git operation in progress first.")
-    meta = identity(dict(version=3, repo=repo.name,
-                         origin=run("remote", "get-url", "origin").decode().rstrip("\r\n"),
+    if str(profile).startswith("sync-"):
+        origin = run("remote", "get-url", "origin").decode().rstrip("\r\n")
+    else:
+        origin = snapshot_origin(repo, runtime=runtime)
+    meta = identity(dict(version=3, repo=repo.name, origin=origin,
                          head=run("rev-parse", "HEAD").decode().strip(),
                          branch=run("symbolic-ref", "--short", "HEAD").decode().strip()))
     if any(not entry.startswith("H ") for entry in nul(run("ls-files", "-v", "-z"))):
@@ -427,9 +671,24 @@ def json_object(pairs):
     return result
 
 
-def package(path, metadata):
+def package_bytes(source):
+    """Read a mission exactly once. What is checked, hashed and stored are these same bytes."""
+    if isinstance(source, bytes):
+        return source
     try:
-        with zipfile.ZipFile(path) as archive:
+        with open(source, "rb") as stream:
+            data = stream.read(PACKAGE_LIMIT + 1)
+    except OSError as error:
+        raise Rejected(f"Cannot read the mission ZIP. {diagnostic(error)}") from error
+    if len(data) > PACKAGE_LIMIT:
+        raise Rejected("The archive exceeds the file count or 256 MiB limit.")
+    return data
+
+
+def package(source, metadata):
+    """Check and decode one package from a path, or from bytes that were already read."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(source) if isinstance(source, bytes) else source) as archive:
             members = archive.infolist()
             if len(members) > MAX_FILES + 1 or sum(i.file_size for i in members) > LIMIT:
                 raise Rejected("The archive exceeds the file count or 256 MiB limit.")
@@ -465,18 +724,74 @@ def encode(document):
 
 
 @contextmanager
+def pinned(root, parts=()):
+    """Hold one directory, and every directory on the way to it from ``root``.
+
+    POSIX yields a descriptor for operations relative to the pinned directory.
+    Windows yields None: its handles do not share delete access, so nobody can
+    rename a directory and put a junction in its place while they are open.
+    """
+    held = []
+    try:
+        if os.name == "nt":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateFileW.restype = ctypes.c_void_p
+            kernel.CreateFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                           ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+            kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+            for depth in range(len(parts) + 1):
+                folder = root.joinpath(*parts[:depth])
+                # FILE_LIST_DIRECTORY, shared for read and write, OPEN_EXISTING,
+                # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+                handle = kernel.CreateFileW(str(folder), 1, 3, None, 3, 0x02200000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                held.append(handle)
+                info = file_info(folder)  # Held now, so a junction cannot appear later.
+                if info is None or not stat.S_ISDIR(info.st_mode):
+                    raise Rejected(f"Expected a directory: {folder}")
+            yield None
+        else:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            held.append(os.open(root, flags))
+            for part in parts:
+                held.append(os.open(part, flags, dir_fd=held[-1]))
+            yield held[-1]
+    finally:
+        for handle in reversed(held):
+            kernel.CloseHandle(handle) if os.name == "nt" else os.close(handle)
+
+
+def pinned_parent(repo, relative):
+    """Hold every parent directory of one checked repository entry."""
+    return pinned(repo, path_parts(relative)[:-1])
+
+
+def discard_output(output, created, parent):
+    """Remove an incomplete output only while its name still is the file that Bridge created."""
+    name = output.name if parent is not None else output
+    try:
+        if os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), created):
+            os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+
+
+@contextmanager
 def new_archive(output, compression):
     output = Path(output)
-    directory(output.parent)
-    # Exclusive creation preserves any existing Owner file, even if it is ignored.
-    with output.open("xb") as stream:
-        try:
-            with zipfile.ZipFile(stream, "w", compression) as archive:
-                yield archive
-        except BaseException:
-            stream.close()
-            output.unlink()
-            raise
+    with pinned(directory(output.parent)) as parent:
+        # Exclusive creation preserves any existing Owner file, even if it is ignored.
+        with open(output.name if parent is not None else output, "xb",
+                  opener=lambda name, flags: os.open(name, flags, 0o666, dir_fd=parent)) as stream:
+            created = os.fstat(stream.fileno())
+            try:
+                with zipfile.ZipFile(stream, "w", compression) as archive:
+                    yield archive
+            except BaseException:
+                stream.close()
+                discard_output(output, created, parent)
+                raise
 
 
 def write_archive(output, metadata, document, files, *, exchange=True):
@@ -488,6 +803,7 @@ def write_archive(output, metadata, document, files, *, exchange=True):
         archive.writestr(metadata, document_data)
         for path, data in sorted(files.items()):
             archive.writestr("files/" + path, data)
+        return os.fstat(archive.fp.fileno())
 
 
 def outside(path, root):
@@ -497,24 +813,38 @@ def outside(path, root):
     return path
 
 
-def snapshot(repo, output, *, notify=None, describe=None, runtime=None):
+def require_consumable(repo, storage=None):
+    """Refuse a Patch Candidate repository that was never handed to the Owner.
+
+    This runs before any other step, so not even a lock file is added to a
+    folder that is preserved for review.
+    """
+    # The specialist's copy of Bridge has no Candidate records and no such folder.
+    if Path(__file__).with_name("patch_candidate.py").is_file():
+        candidate_module("patch_candidate").require_consumable(repo, storage)
+
+
+def snapshot(repo, output, *, notify=None, describe=None, runtime=None, storage=None):
     if runtime is None:
         with GitRuntime() as owned_runtime:
-            return snapshot(repo, output, notify=notify, describe=describe, runtime=owned_runtime)
+            return snapshot(repo, output, notify=notify, describe=describe, runtime=owned_runtime,
+                            storage=storage)
     repo = directory(repo)
-    require_ready(repo, notify)
-    output = outside(output, repo)
-    meta, index, paths = git_state(repo, clean=True, runtime=runtime)
-    if describe is not None:
-        describe({key: meta[key] for key in ("repo", "branch", "head")})
-    verify_index_bytes(repo, index, runtime=runtime)
-    files = read_tree(repo, paths)
-    if git_state(repo, clean=True, runtime=runtime) != (meta, index, paths) or read_tree(repo, paths) != files:
-        raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
-    verify_index_bytes(repo, index, runtime=runtime)
-    require_ready(repo, notify)
-    write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
-    return meta
+    require_consumable(repo, storage)
+    with mutation_lock(repo):
+        require_ready(repo, notify)
+        output = outside(output, repo)
+        meta, index, paths = git_state(repo, clean=True, runtime=runtime)
+        if describe is not None:
+            describe({key: meta[key] for key in ("repo", "branch", "head")})
+        verify_index_bytes(repo, index, runtime=runtime)
+        files = read_tree(repo, paths)
+        if git_state(repo, clean=True, runtime=runtime) != (meta, index, paths) or read_tree(repo, paths) != files:
+            raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
+        verify_index_bytes(repo, index, runtime=runtime)
+        require_ready(repo, notify)
+        write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
+        return meta
 
 
 def sync_hooks(repo):
@@ -554,12 +884,24 @@ def sync_policy(repo, paths, incoming, fetched):
             raise Rejected(f"Content conversion policy changes for existing file {key[0]!r}; use your normal Git workflow.")
 
 
-def sync_repository(repo, *, notify=None):
+def sync_repository(repo, *, notify=None, storage=None):
     """Fetch the active branch's configured upstream and advance only safely."""
     repo = directory(repo)
+    if os.name != "nt" and not sys.platform.startswith("linux"):
+        raise Rejected("Sync is supported on Windows and Linux only.")
+    require_consumable(repo, storage)
+    with mutation_lock(repo) as lock:
+        return _sync_repository(repo, lock, notify)
+
+
+def _sync_repository(repo, lock, notify):
     def sync_git(*args, **kwargs):
         return git(repo, *args, profile="sync-legacy", **kwargs)
 
+    try:
+        require_git_version(sync_git("version"))
+    except GitRuntimeError as error:
+        raise Rejected("Sync needs Git 2.40.0 or later. Update Git or GitHub Desktop.") from error
     require_ready(repo, notify)
     meta, index, paths = git_state(repo, clean=False, profile="sync-legacy-state")
     sync_hooks(repo)
@@ -574,7 +916,8 @@ def sync_repository(repo, *, notify=None):
     # Explicit refspec: do not run configured wildcard fetches, prune or update local branches.
     try:
         sync_git("fetch", "--no-tags", "--no-prune", "--no-recurse-submodules",
-            "--no-auto-maintenance", "--refmap=", "--", remote, source + ":" + tracking, noninteractive=True)
+            "--no-auto-maintenance", "--refmap=", "--", remote, source + ":" + tracking,
+            noninteractive=True, lock=lock)
     except subprocess.TimeoutExpired as error:
         raise Rejected("Fetch timed out. Check network access and credentials before retrying.") from error
     fetched = sync_git("rev-parse", "--verify", tracking + "^{commit}").decode().strip()
@@ -614,11 +957,11 @@ def sync_repository(repo, *, notify=None):
         return f"Fetched. Local update blocked: {error}\n{context}"
     # Merge the exact fetched commit, never pull/rebase/stash or overwrite ignored files.
     try:
-        sync_git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched)
+        sync_git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched, lock=lock)
         after, after_index, after_paths = git_state(repo, clean=True, profile="sync-legacy-state")
         verify_index_bytes(repo, after_index, profile="sync-legacy-index")
         if (after != dict(meta, head=fetched) or set(after_paths) != set(incoming)
-                or sync_git("write-tree").strip() != sync_git("rev-parse", fetched + "^{tree}").strip()):
+                or sync_git("write-tree", lock=lock).strip() != sync_git("rev-parse", fetched + "^{tree}").strip()):
             raise Rejected("Unexpected checkout identity after update.")
     except Exception as error:
         try:
@@ -630,6 +973,112 @@ def sync_repository(repo, *, notify=None):
             return f"Fetched. Local update blocked; original checkout verified unchanged. {failure_detail(error)}\n{context}"
         raise RuntimeError("Sync update could not be confirmed. Inspect the checkout before retrying.") from error
     return f"Synced by fast-forward.\n{context}\nNew HEAD {fetched}"
+
+
+def candidate_module(name):
+    """Load a Candidate module. The specialist's copy of Bridge has none."""
+    own = Path(__file__).resolve().with_name(name + ".py")
+    if not own.is_file():
+        raise Rejected("Candidates need the Owner's complete Bridge installation.")
+    module = importlib.import_module(name)
+    if Path(module.__file__).resolve() != own:
+        raise Rejected(f"Another program provides {name}. Start Bridge with Launch.cmd.")
+    return module
+
+
+def open_folder(path):
+    """Ask the desktop to show one folder. The request is not proof of a window."""
+    if os.name == "nt":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@dataclass
+class RecoveryReport:
+    """Every recovery result. One failed part never hides or stops another."""
+
+    entries: list[str] = field(default_factory=list)
+    complete: bool = True  # False when any part failed, is busy or is still unfinished.
+
+    def summary(self):
+        text = "\n\n".join(self.entries) or "Nothing needs recovery. No Candidate is recorded."
+        if not self.complete:
+            text = ("Recovery is not complete. The parts named below were left unchanged and need "
+                    "another attempt or a review.\n\n" + text)
+        return text
+
+
+def recover_candidates(*, runtime, storage=None, repo=None):
+    """Reconcile unfinished work and report every Candidate that is still present.
+
+    Interrupted work continues only where durable evidence proves that it is
+    safe. Anything else is reported for review and stays unchanged. Direct Apply
+    keeps its recovery data in the changed repository, so only ``repo`` names it.
+    """
+    missions, patches, snapshots = map(
+        candidate_module, ("mission_candidate", "patch_candidate", "source_snapshot"))
+    storage = storage or candidate_module("journal_store").CandidateStorage.default()
+    report = RecoveryReport()
+
+    def attempt(label, operation, *arguments, **options):
+        try:
+            return operation(*arguments, **options)
+        except Exception as error:
+            text = failure_detail(error)
+            # A stopped Candidate names itself and its recorded final state.
+            known = getattr(error, "candidate_id", None)
+            report.entries.append(text if known and known in text else f"{label}: {text}")
+            report.complete = report.complete and getattr(error, "settled", False)
+            return None
+
+    def candidates(kind, module, recover, unfinished, absent):
+        """Report what is present. A finished Candidate that the Owner removed needs nothing."""
+        for name in attempt(f"{kind}s could not be listed", module.list_candidates, storage) or ():
+            result = attempt(f"{kind} {name} could not be recovered", recover, name,
+                             runtime=runtime, storage=storage)
+            if result is not None and not absent(result):
+                report.entries.append(result.summary())
+                report.complete = report.complete and not unfinished(result)
+
+    candidates("Mission Candidate", missions, lambda *args, **options: missions.recover(
+        *args, retry=True, **options), lambda result: result.unfinished,
+        lambda result: result.state.value == "CREATION_FAILED"
+        or result.removed and result.state.value in {"READY_FOR_OWNER_REVIEW", "OWNER_OWNED"})
+    candidates("Patch Candidate", patches, patches.resume, lambda result: False,
+               lambda result: result.state.value == "OWNER_REMOVED")
+    for name in attempt("Source snapshots could not be listed", snapshots.list_snapshots, storage) or ():
+        attempt(f"Source snapshot {name} could not be recovered", _recover_pin, snapshots, storage,
+                name, runtime, report)
+    if repo is not None:
+        attempt(f"Direct Apply in {Path(repo).name}", _recover_direct_apply, Path(repo), storage, report)
+    return report
+
+
+def _recover_pin(snapshots, storage, name, runtime, report):
+    status, repository = snapshots.pin_status(storage, name)
+    if status is snapshots.PinStatus.UNSETTLED:
+        snapshots.recover_snapshot(storage, name, runtime)
+        status, repository = snapshots.pin_status(storage, name)
+    pin = f"Source snapshot {name}: the temporary reference refs/bridge/pins/{name} in {repository}"
+    if status is snapshots.PinStatus.UNSETTLED:
+        report.complete = False
+        report.entries.append(pin + " could not be removed safely and was left unchanged. Make the "
+                              "repository available, close other Git tools, then recover again.")
+    elif status is snapshots.PinStatus.CONFLICT:
+        report.entries.append(pin + " was changed by another program. Bridge leaves it unchanged. "
+                              "No Candidate needs it.")
+
+
+def _recover_direct_apply(repo, storage, report):
+    """Close a verified Direct Apply. An unverified one stays blocked for review."""
+    repo = directory(repo)
+    require_consumable(repo, storage)
+    with mutation_lock(repo):
+        if file_info(recovery_path(repo)) is not None:
+            require_ready(repo, report.entries.append)
+            report.entries.append(f"The finished Direct Apply in {repo.name} was closed. "
+                                  "Review and commit its changes before you capture again.")
 
 
 def capture_handoff(repo, output, *, notify=None, describe=None, runtime=None):
@@ -724,8 +1173,6 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
             return mission(snapshot_path, work, commit, output, delete=delete,
                            include=include, skip=skip, runtime=owned_runtime)
     meta, base = load_snapshot(snapshot_path)
-    if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Switch to a mission branch in GitHub Desktop.")
     if not isinstance(commit, str) or not commit.strip() or "\0" in commit:
         raise Rejected("Provide a commit message.")
     work = directory(work)
@@ -810,13 +1257,14 @@ def mission(snapshot_path, work, commit, output, *, delete=(), include=(), skip=
         raise Rejected("No transferable changes. Skipped: " + (", ".join(sorted(skipped)) or "none"))
     manifest = dict(version=3, commit=commit, base=hashes(base), changes=changes,
                     **identity(meta))
-    write_archive(output, "manifest.json", manifest, payload)
+    created = write_archive(output, "manifest.json", manifest, payload)
     try:
         expected = dict(version=3, parent=meta["head"], repo=meta["repo"],
                         origin=meta["origin"], branch=meta["branch"])
         write_archive(prediction, "expected.json", expected, files)
     except BaseException:
-        output.unlink()
+        with pinned(directory(output.parent)) as parent:
+            discard_output(output, created, parent)
         raise
     return changes, sorted(skipped)
 
@@ -833,8 +1281,11 @@ class ApplyResult:
     changes: list[Change]
     commit_message: str
     readiness: Readiness
+    candidate: object | None = None  # MissionReport when main or master was selected.
 
     def summary(self):
+        if self.candidate is not None:
+            return self.candidate.summary()
         return (f"Applied and verified {len(self.changes)} changes. "
                 + self.readiness.guidance(applied=True))
 
@@ -892,26 +1343,47 @@ def confirm_target(repo, path, expected, mode):
     return full
 
 
-def save_file(path, data, mode, *, replace, before_publish, on_publish):
-    # A complete staging file makes a failed write safe for the existing target.
-    fd, name = tempfile.mkstemp(prefix=".llm-bridge-", dir=path.parent)
-    staged = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if mode is not None:
-            staged.chmod(mode)
-        published_mode = stat.S_IMODE(staged.stat().st_mode)
-        before_publish()
-        if replace:
-            os.replace(staged, path)
+def remove_entry(repo, relative, *, confirm=None):
+    """Remove one checked entry without following a parent that was swapped after the check."""
+    with pinned_parent(repo, relative) as parent:
+        # Without a confirmation the entry is a folder; only an empty one can disappear.
+        full = confirm() if confirm else repo / relative
+        if parent is None:
+            full.unlink() if confirm else full.rmdir()
         else:
-            os.link(staged, path)  # Atomic create without overwriting an existing file.
-        on_publish(published_mode)
-    finally:
-        staged.unlink(missing_ok=True)
+            (os.unlink if confirm else os.rmdir)(full.name, dir_fd=parent)
+
+
+def save_file(path, data, mode, *, root, replace, before_publish, on_publish):
+    """Publish complete bytes at ``path`` without following a parent swapped after the check."""
+    with pinned_parent(root, path.relative_to(root).as_posix()) as parent:
+        # A complete staging file makes a failed write safe for the existing target.
+        name = f".llm-bridge-{secrets.token_hex(8)}"
+        staged, final = (name, path.name) if parent is not None else (path.with_name(name), path)
+        descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                             | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0),
+                             0o600, dir_fd=parent)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+                if mode is not None and parent is not None:
+                    os.fchmod(stream.fileno(), mode)
+            if mode is not None and parent is None:
+                os.chmod(staged, mode)
+            published_mode = stat.S_IMODE(os.stat(staged, dir_fd=parent, follow_symlinks=False).st_mode)
+            before_publish()
+            if replace:
+                os.replace(staged, final, src_dir_fd=parent, dst_dir_fd=parent)
+            else:  # Atomic create without overwriting an existing file.
+                os.link(staged, final, src_dir_fd=parent, dst_dir_fd=parent)
+            on_publish(published_mode)
+        finally:
+            try:
+                os.unlink(staged, dir_fd=parent)
+            except FileNotFoundError:
+                pass
 
 
 def report_notice(notify, message):
@@ -922,27 +1394,32 @@ def report_notice(notify, message):
 
 
 def recovery_path(repo):
-    try:
-        git_dir = resolve_git_directory(repo)
-    except ValueError as error:
-        raise Rejected(f"Cannot resolve the repository's per-worktree Git directory: {error}") from error
-    return git_dir / "llm-bridge-recovery"
+    return git_directory(repo) / "llm-bridge-recovery"
 
 
 def retire_recovery(recovery, notify):
     """Only a verified terminal operation may leave the active recovery slot."""
     retired = recovery.with_name(f"llm-bridge-finished-{uuid4().hex}")
     try:
-        recovery.rename(retired)
+        with pinned(recovery.parent) as parent:
+            old, new = (recovery.name, retired.name) if parent is not None else (recovery, retired)
+            for delay in (0.2, 0.4, 0.8, None):
+                try:
+                    os.rename(old, new, src_dir_fd=parent, dst_dir_fd=parent)
+                    break
+                except OSError:  # On Windows a scanner may still hold the new backup open.
+                    if delay is None:
+                        raise
+                    time.sleep(delay)
+            try:
+                shutil.rmtree(new, dir_fd=parent)
+            except OSError as error:
+                report_notice(notify, "The repository can continue. A private backup from a completed "
+                              f"operation remains in {retired.name}. Share the report, not the backup. "
+                              + diagnostic(error))
     except OSError as error:
         report_notice(notify, "Recovery cleanup is pending. " + diagnostic(error))
         return False
-    try:
-        shutil.rmtree(retired)
-    except OSError as error:
-        report_notice(notify, "The repository can continue. A private backup from a completed "
-                      f"operation remains in {retired.name}. Share the report, not the backup. "
-                      + diagnostic(error))
     return True
 
 
@@ -1048,24 +1525,50 @@ def verify_commit_effect(repo, index, expected, updated, before_filters, *, runt
     return normalized
 
 
-def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None):
+def apply(repo, mission_path, *, operational=None, notify=None, describe=None, runtime=None,
+          storage=None):
+    """Apply directly to a mission branch, or prepare a Candidate for main/master."""
     if runtime is None:
         with GitRuntime() as owned_runtime:
             return apply(repo, mission_path, operational=operational, notify=notify,
-                         describe=describe, runtime=owned_runtime)
+                         describe=describe, runtime=owned_runtime, storage=storage)
     repo = directory(repo)
     operational = Path(operational or Path(__file__).parent).resolve()
     if operational.is_relative_to(repo) or repo.is_relative_to(operational):
         raise Rejected("Use a separate Bridge folder outside the development checkout.")
-    require_ready(repo, notify)
-    manifest, payload = package(mission_path, "manifest.json")
-    meta, index, paths = git_state(repo, clean=True, runtime=runtime)
-    if describe is not None:
-        describe({key: meta[key] for key in ("repo", "branch", "head")})
-    if meta != identity(manifest):
-        raise Rejected("Repository, origin, branch or HEAD differs. Use the matching fresh snapshot.")
-    if meta["branch"].casefold() in {"main", "master"}:
-        raise Rejected("Switch to a mission branch in GitHub Desktop.")
+    require_consumable(repo, storage)
+    with mutation_lock(repo) as lock:
+        require_ready(repo, notify)
+        raw = package_bytes(mission_path)
+        manifest, payload = package(raw, "manifest.json")
+        meta, index, paths = git_state(repo, clean=True, runtime=runtime)
+        if describe is not None:
+            describe({key: meta[key] for key in ("repo", "branch", "head")})
+        require_mission_identity(repo, meta, manifest, runtime=runtime)
+        if protected_branch(meta["branch"]):
+            return candidate_module("mission_candidate").prepare(
+                repo, raw, runtime=runtime, storage=storage, notify=notify,
+                operational=operational, lock=lock)
+        return apply_changes(repo, manifest, payload, (meta, index, paths), notify=notify, runtime=runtime)
+
+
+def require_mutable_checkout(state):
+    """Refuse every tracked-file mutation of a checkout on main or master.
+
+    This guards the mutation itself, so no caller can bypass it by choosing
+    another entry point.
+    """
+    if protected_branch(state[0]["branch"]):
+        raise Rejected("Bridge never changes files on main or master directly.")
+
+
+def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
+    """Run the one tracked-file transaction used by Direct Apply and Mission Candidates.
+
+    The caller holds the repository lock.
+    """
+    meta, index, paths = state
+    require_mutable_checkout(state)
     verify_index_bytes(repo, index, runtime=runtime)
     base = read_tree(repo, paths)
     plan = plan_changes(manifest, payload, base)
@@ -1112,13 +1615,16 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
                 or read_tree(repo, paths) != base or ignored(repo, additions, runtime=runtime)):
             raise Rejected("Repository changed during validation.")
         for change in sorted(plan, key=lambda row: row.new is not None):
-            if git_state(repo, clean=False, runtime=runtime) != (meta, index, paths):
+            current_state = git_state(repo, clean=False, runtime=runtime)
+            require_mutable_checkout(current_state)
+            if current_state != (meta, index, paths):
                 raise Rejected("Git state changed during application.")
             mode = modes[change.path]
             full = confirm_target(repo, change.path, change.old, mode)
             started_mutation = True
             if change.new is None:
-                full.unlink()
+                remove_entry(repo, change.path,
+                             confirm=lambda: confirm_target(repo, change.path, change.old, mode))
                 done.append(change)
             else:
                 for parent in reversed(full.parents):
@@ -1129,7 +1635,7 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
                     done.append(change)
                     published_modes[change.path] = published_mode
 
-                save_file(full, change.new, mode, replace=change.old is not None,
+                save_file(full, change.new, mode, root=repo, replace=change.old is not None,
                           before_publish=lambda: confirm_target(repo, change.path, change.old, mode),
                           on_publish=record_publication)
 
@@ -1155,16 +1661,17 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
                 if current != change.new or mode != published_modes.get(change.path):
                     raise Rejected(f"Target changed after Bridge wrote it: {change.path!r}.")
                 if change.old is None:
-                    full.unlink()
+                    remove_entry(repo, change.path,
+                                 confirm=lambda: confirm_target(repo, change.path, change.new, mode))
                 else:
-                    save_file(full, change.old, modes[change.path], replace=current is not None,
+                    save_file(full, change.old, modes[change.path], root=repo, replace=current is not None,
                               before_publish=lambda: confirm_target(repo, change.path, change.new, mode),
                               on_publish=lambda mode: None)
             except Exception as undo_error:
                 problems.append(failure_detail(undo_error))
         for parent in reversed(created):
             try:
-                parent.rmdir()
+                remove_entry(repo, parent.relative_to(repo).as_posix())
             except OSError as undo_error:
                 problems.append(failure_detail(undo_error))
         try:
@@ -1200,7 +1707,8 @@ def main():
     for name, arguments in (
         ("handoff", ("repo", "output")), ("snapshot", ("repo", "output")), ("unpack", ("snapshot_path", "work")),
         ("mission", ("snapshot_path", "work", "commit", "output")),
-        ("apply", ("repo", "mission_path")),
+        ("apply", ("repo", "mission_path")), ("patch-candidate", ("repo", "mission_path")),
+        ("open-candidate", ("candidate_id",)), ("recover-candidates", ()),
     ):
         command = commands.add_parser(name)
         for argument in arguments:
@@ -1209,6 +1717,8 @@ def main():
             command.add_argument("--delete", action="append", default=[], metavar="PATH")
             command.add_argument("--include", action="append", default=[], metavar="PATH")
             command.add_argument("--skip", action="append", default=[], metavar="PATH")
+        if name == "recover-candidates":
+            command.add_argument("repo", nargs="?", help="also check this repository for an unfinished Direct Apply")
     options = vars(parser.parse_args())
     command = options.pop("command")
     try:
@@ -1230,6 +1740,28 @@ def main():
             for path in skipped:
                 print("Skipped new ignored/cache file:", path)
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
+        elif command == "patch-candidate":
+            with GitRuntime() as runtime:
+                report = candidate_module("patch_candidate").prepare(**options, runtime=runtime)
+            print(report.summary())
+            if not report.consumable:
+                return 6
+            print("Suggested commit message:", report.commit_message)
+        elif command == "open-candidate":
+            with GitRuntime() as runtime:
+                report, problem = candidate_module("mission_candidate").open_candidate(
+                    **options, runtime=runtime, opener=open_folder)
+            print(report.summary())
+            if problem:
+                print(problem)
+        elif command == "recover-candidates":
+            with GitRuntime() as runtime:
+                recovery = recover_candidates(**options, runtime=runtime)
+            print(recovery.summary())
+            if options["repo"] is None:
+                print("\nTo check a Direct Apply too, add the path of its repository.")
+            if not recovery.complete:
+                return 6
         else:
             base_identity = {}
             with GitRuntime() as runtime:
@@ -1251,4 +1783,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Candidate modules import "bridge"; run that same module, not a second copy.
+    from bridge import main as run
+    sys.exit(run())

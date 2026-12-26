@@ -18,6 +18,7 @@ import warnings
 import zipfile
 
 import bridge
+from journal_store import CandidateStorage
 
 
 def sha(data):
@@ -302,19 +303,11 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("secret", result.stderr)
         self.assertFalse(self.bundle.exists())
 
-    def assert_mission_generation_from_branch(self, branch, *, rejected=False):
+    def assert_mission_generation_from_branch(self, branch):
         self.git("branch", "-m", branch)
         self.prepare()
         original_tree = tree(self.repo)
         self.changes()
-        if rejected:
-            result = self.make(ok=False)
-            self.assertIn("Switch to a mission branch", result.stderr)
-            self.assertFalse(self.output.exists())
-            self.assertEqual(tree(self.repo), original_tree)
-            self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
-            self.assertEqual(self.git("status", "--porcelain"), "")
-            return
         self.make()
         manifest, payload = self.load_mission()
         self.assertEqual(manifest["branch"], branch)
@@ -325,11 +318,33 @@ class Exchange(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.head)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
-    def test_mission_generation_rejects_main_snapshot(self):
-        self.assert_mission_generation_from_branch("main", rejected=True)
+    # v0.4.5 Mission J: a specialist can generate from main and master. The
+    # protection moved to Apply, which never changes a checkout on them.
+    def test_mission_generation_accepts_main_snapshot(self):
+        self.assert_mission_generation_from_branch("main")
 
-    def test_mission_generation_rejects_master_snapshot(self):
-        self.assert_mission_generation_from_branch("master", rejected=True)
+    def test_mission_generation_accepts_master_snapshot(self):
+        self.assert_mission_generation_from_branch("master")
+
+    def test_snapshot_without_a_usable_origin_records_an_empty_one(self):
+        for url in (None, "../local", str(self.directory / "elsewhere"), "file:///srv/x.git",
+                    "ext::sh -c true", "http://example.invalid/x.git",
+                    "ssh://git@example.invalid/x.git"):
+            with self.subTest(url):
+                self.git("config", "--remove-section", "remote.origin")
+                self.git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                if url is not None:
+                    self.git("config", "remote.origin.url", url)
+                output = self.directory / f"s-{len(os.listdir(self.directory))}.zip"
+                self.cli("snapshot", self.repo, output)
+                self.assertEqual(bridge.load_snapshot(output)[0]["origin"], "")
+        for url in ("https://example.invalid/x.git", "git@example.invalid:x/y.git",
+                    "ssh://example.invalid:22/x.git"):
+            with self.subTest(url):
+                self.git("config", "remote.origin.url", url)
+                output = self.directory / f"s-{len(os.listdir(self.directory))}.zip"
+                self.cli("snapshot", self.repo, output)
+                self.assertEqual(bridge.load_snapshot(output)[0]["origin"], url)
 
     def test_git_state_and_recovery_paths_support_linked_worktrees(self):
         work = self.directory / "linked-candidate"
@@ -376,9 +391,42 @@ class Exchange(unittest.TestCase):
             if self.git("branch", "--show-current").strip() != branch:
                 self.git("branch", "-m", branch)
             self.write_mission(meta | {"branch": branch}, entries)
-            with self.assertRaisesRegex(bridge.Rejected, "mission branch"):
-                self.apply()
+            state = CandidateStorage(self.directory / f"state-{branch}")
+            result = bridge.apply(self.repo, self.output, operational=self.operational, storage=state)
+            self.assertEqual(result.candidate.state.value, "READY_FOR_OWNER_REVIEW")
             self.assertEqual(tree(self.repo), self.base)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            self.assertEqual(self.git("rev-parse", branch).strip(), self.head)
+
+    def test_specialist_copy_explains_that_candidates_need_the_owner_installation(self):
+        self.prepare()
+        self.changes()
+        self.make()
+        result = self.cli("patch-candidate", self.repo, self.output, ok=False)
+        self.assertIn("complete Bridge installation", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_candidate_command_line_round(self):
+        self.git("branch", "-m", "main")
+        self.prepare()
+        self.changes()
+        self.make()
+        environment = os.environ | {"LLM_BRIDGE_STATE_DIR": str(self.directory / "state")}
+
+        def run(*args, code=0):
+            result = subprocess.run([sys.executable, "-X", "utf8", bridge.__file__, *map(str, args)],
+                                    capture_output=True, text=True, encoding="utf-8", env=environment)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return result.stdout
+
+        self.assertIn("No Candidate", run("recover-candidates"))
+        self.assertIn("READY_FOR_OWNER_REVIEW", run("apply", self.repo, self.output))
+        self.assertIn("OWNER_OWNED", run("patch-candidate", self.repo, self.output))
+        report = run("recover-candidates")
+        self.assertIn("READY_FOR_OWNER_REVIEW", report)
+        self.assertIn("OWNER_OWNED", report)
+        run("open-candidate", "unknown-id", code=3)
+        self.assertEqual(tree(self.repo), self.base)
 
     def test_rollback_after_delete_and_replace(self):
         self.prepare()
@@ -593,12 +641,12 @@ class Exchange(unittest.TestCase):
         self.prepare()
         self.changes()
         self.make()
-        save, rename = bridge.save_file, Path.rename
+        save, rename = bridge.save_file, os.rename
         recovery = self.repo / ".git/llm-bridge-recovery"
         notices = []
 
         def locked_recovery(path, *args, **kwargs):
-            if path == recovery:
+            if Path(path).name == recovery.name:
                 raise PermissionError("test: cleanup blocked")
             return rename(path, *args, **kwargs)
 
@@ -607,7 +655,7 @@ class Exchange(unittest.TestCase):
                 raise PermissionError("test: write blocked")
             return save(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", locked_recovery):
+        with patch.object(os, "rename", locked_recovery):
             with patch.object(bridge, "save_file", side_effect=fail_bin):
                 with self.assertRaises(bridge.ApplyFailed) as outcome:
                     bridge.apply(self.repo, self.output, operational=self.operational,
@@ -739,14 +787,14 @@ class Exchange(unittest.TestCase):
         expected = self.changes()
         self.make()
         recovery = self.repo / ".git/llm-bridge-recovery"
-        rename = Path.rename
+        rename = os.rename
 
         def lock_recovery(path, *args, **kwargs):
-            if path == recovery:
+            if Path(path).name == recovery.name:
                 raise PermissionError("test: active backup is held")
             return rename(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", lock_recovery), patch.object(
+        with patch.object(os, "rename", lock_recovery), patch.object(
             sys, "argv", ["bridge.py", "apply", str(self.repo), str(self.output)]
         ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
             code = bridge.main()
@@ -1060,6 +1108,61 @@ class Exchange(unittest.TestCase):
         self.assertEqual((self.repo / "bin").read_bytes(), b"smaller")
 
     @unittest.skipUnless(os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
+    def test_owner_gui_distinguishes_candidates_and_opens_them(self):
+        import tkinter as tk
+        import app
+
+        self.git("branch", "-m", "main")
+        self.prepare()
+        self.changes()
+        self.make()
+        window = tk.Tk()
+        self.addCleanup(window.destroy)
+        interface = app.App(window)
+        self.assertNotIn("dedicated", interface.report.get("1.0", "end"))
+        self.assertEqual([str(b.cget("text")) for b in interface.buttons],
+                         ["Select repository", "Sync repository", "Capture for specialist",
+                          "Apply mission", "Prepare Patch Candidate", "Recover Candidates"])
+        interface.repo = self.repo
+
+        def finish():
+            deadline = time.monotonic() + 120
+            while interface.busy and time.monotonic() < deadline:
+                window.update()
+                time.sleep(0.02)
+            window.update()
+            self.assertFalse(interface.busy)
+            return interface.report.get("1.0", "end")
+
+        opened = []
+        with patch.dict(os.environ, {"LLM_BRIDGE_STATE_DIR": str(self.directory / "state")}), \
+                patch.object(app.filedialog, "askopenfilename", return_value=str(self.output)), \
+                patch.object(bridge, "open_folder", opened.append):
+            interface.receive()
+            report = finish()
+            self.assertIn("Mission Candidate ready for your review", report)
+            self.assertIn("Suggested commit message", report)
+            self.assertTrue(interface.open_candidate.instate(["!disabled"]))
+            interface.open_candidate.invoke()
+            report = finish()
+            self.assertIn("OWNER_OWNED", report)
+            self.assertTrue(interface.copy_commit.instate(["!disabled"]))
+            self.assertEqual(len(opened), 1)
+            interface.patch()
+            report = finish()
+            self.assertIn("Patch Candidate handed off", report)
+            self.assertIn("receipt VALID", report)
+            interface.recover()
+            report = finish()
+            self.assertEqual(report.count("OWNER_OWNED"), 2)
+            self.assertTrue(interface.open_candidate.instate(["disabled"]))
+            self.git("commit", "--allow-empty", "-qm", "newer")
+            interface.receive()
+            self.assertIn("Rejected: ", finish())
+            self.assertTrue(interface.open_candidate.instate(["disabled"]))
+        self.assertEqual(tree(self.repo), self.base)
+
+    @unittest.skipUnless(os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
     def test_owner_gui_report_and_output_identity(self):
         import tkinter as tk
         import app
@@ -1104,21 +1207,21 @@ class Exchange(unittest.TestCase):
             report = finish()
         self.assertIn("ROLLED_BACK", report)
         self.assertIn("PermissionError errno=13", report)
-        self.assertIn("bridge.py:apply:", report)
+        self.assertIn("bridge.py:apply_changes:", report)
         self.assertIn(self.head, report)
         self.assertNotIn("secret-", report)
         self.assertEqual(tree(self.repo), self.base)
         interface.copy.invoke()
         self.assertIn("PermissionError errno=13", window.clipboard_get())
 
-        rename = Path.rename
+        rename = os.rename
 
         def held_recovery(path, *args, **kwargs):
-            if path.name == "llm-bridge-recovery":
+            if Path(path).name == "llm-bridge-recovery":
                 raise PermissionError("test: temporarily held recovery")
             return rename(path, *args, **kwargs)
 
-        with patch.object(Path, "rename", held_recovery):
+        with patch.object(os, "rename", held_recovery):
             with patch.object(app.filedialog, "askopenfilename", return_value=str(self.output)):
                 interface.receive()
             report = finish()

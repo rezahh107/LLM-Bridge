@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -196,6 +197,7 @@ class FilesystemTests(unittest.TestCase):
         kernel = SimpleNamespace(
             CreateFileW=Mock(return_value=12345),
             CloseHandle=Mock(return_value=1),
+            GetDriveTypeW=Mock(return_value=3),
         )
         api = {"kernel": kernel, "wintypes": wintypes}
 
@@ -223,6 +225,36 @@ class FilesystemTests(unittest.TestCase):
             with self.assertRaises(FilesystemIntegrityError):
                 SafeFile(self.root, "untrusted.bin", 34567)
         self.assertEqual(kernel.CloseHandle.call_count, 1)
+
+    def test_windows_drive_types_are_qualified_before_the_volume_is_opened(self):
+        """Scripted native answers on any host. A mapped Z: may itself report NTFS."""
+        import ntpath
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import filesystem
+
+        for kind, reason in ((0, "unknown type"), (1, "without a volume"), (2, None), (3, None),
+                             (4, "network drive"), (5, "optical"), (6, "RAM disk"), (99, "unknown type")):
+            kernel = SimpleNamespace(GetDriveTypeW=Mock(return_value=kind), CreateFileW=Mock(return_value=77),
+                                     CloseHandle=Mock())
+            with self.subTest(kind=kind), patch.object(
+                    filesystem, "_win_api", return_value={"kernel": kernel, "wintypes": None}), patch.object(
+                    filesystem, "_win_identity"), patch.object(
+                    filesystem, "_win_filesystem_name", return_value="NTFS"), patch.object(
+                    filesystem.os, "path", ntpath), patch.object(
+                    ntpath, "abspath", side_effect=lambda path: path):
+                if reason is None:
+                    self.assertEqual(filesystem._win_root_handle("Z:\\state"), (77, "Z:\\"))
+                else:
+                    with self.assertRaisesRegex(FilesystemCapabilityError, "Z:.*" + reason):
+                        filesystem._win_root_handle("Z:\\state")
+                    kernel.CreateFileW.assert_not_called()
+                kernel.GetDriveTypeW.assert_called_once_with("Z:\\")
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS qualification only.")
+    def test_the_native_drive_type_of_the_test_volume_is_accepted(self):
+        import filesystem
+        filesystem._win_require_local_drive(os.path.splitdrive(os.path.abspath(self.path))[0] + "\\")
 
     def test_directory_identity_is_native_and_reopens_to_same_generation(self):
         self.assertTrue(self.root.identity.volume_id)
@@ -554,6 +586,100 @@ class FilesystemTests(unittest.TestCase):
             marker.flush()
         self.assertEqual((moved / "pinned-marker.txt").read_bytes(), b"pinned-directory")
         self.assertFalse((outside / "pinned-marker.txt").exists())
+
+
+    def windows_streams(self, results):
+        """Drive the native stream parser with scripted kernel results on any host."""
+        import ctypes
+        from ctypes import wintypes
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import filesystem
+
+        class StreamInfo(ctypes.Structure):
+            _fields_ = [
+                ("NextEntryOffset", ctypes.c_uint32), ("StreamNameLength", ctypes.c_uint32),
+                ("StreamSize", ctypes.c_longlong), ("StreamAllocationSize", ctypes.c_longlong),
+                ("StreamName", ctypes.c_uint16 * 1),
+            ]
+
+        sizes, pending = [], list(results)
+
+        def query(handle, kind, buffer, size):
+            self.assertEqual(kind, 7)
+            sizes.append(size)
+            outcome = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(outcome, int):
+                query.error = outcome
+                return 0
+            ctypes.memmove(buffer, outcome, len(outcome))
+            return 1
+
+        api = {"kernel": SimpleNamespace(GetFileInformationByHandleEx=query),
+               "wintypes": wintypes, "FileStreamInfo": StreamInfo}
+        with patch.object(filesystem, "_win_api", return_value=api), patch.object(
+                filesystem.ctypes, "get_last_error", side_effect=lambda: query.error, create=True):
+            try:
+                return filesystem._win_stream_names(1), sizes
+            except filesystem.FilesystemError as error:
+                return error, sizes
+
+    @staticmethod
+    def stream_entries(*names):
+        import struct
+        entries = b""
+        for number, name in enumerate(names):
+            data = name.encode("utf-16-le")
+            length = (24 + len(data) + 7) // 8 * 8
+            following = 0 if number == len(names) - 1 else length
+            entries += (struct.pack("<IIqq", following, len(data), 0, 0) + data).ljust(length, b"\0")
+        return entries
+
+    def test_stream_enumeration_resizes_after_more_data_and_uses_only_the_full_result(self):
+        names = ["::$DATA", *(f":stream-{number}:$DATA" for number in range(3000))]
+        found, sizes = self.windows_streams([234, 234, self.stream_entries(*names)])
+        self.assertEqual(found, names)
+        self.assertEqual(sizes, [64 * 1024, 256 * 1024, 1024 * 1024])
+
+    def test_stream_enumeration_stops_at_its_bound_and_on_other_errors(self):
+        error, sizes = self.windows_streams([234])
+        self.assertIsInstance(error, FilesystemCapabilityError)
+        self.assertIn("234", str(error))
+        self.assertEqual(sizes[-1], 4 * 1024 * 1024)
+        self.assertLessEqual(len(sizes), 5)
+        error, sizes = self.windows_streams([5])
+        self.assertIsInstance(error, FilesystemCapabilityError)
+        self.assertEqual(sizes, [64 * 1024])
+
+    def test_stream_enumeration_rejects_malformed_native_buffers(self):
+        import struct
+        for label, data in {
+            "odd name length": struct.pack("<IIqq", 0, 3, 0, 0),
+            "name beyond buffer": struct.pack("<IIqq", 0, 0x7FFFFFFE, 0, 0),
+            "backward entry": struct.pack("<IIqq", 8, 0, 0, 0),
+            "entry beyond buffer": struct.pack("<IIqq", 0x7FFFFFF8, 0, 0, 0),
+            "invalid UTF-16": struct.pack("<IIqq", 0, 2, 0, 0) + b"\x00\xd8",
+        }.items():
+            with self.subTest(label):
+                error, _ = self.windows_streams([data])
+                self.assertIsInstance(error, FilesystemIntegrityError)
+
+
+
+class DurableIdentity(unittest.TestCase):
+    def test_only_the_linux_mount_id_is_ignored_across_a_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with SafeDirectory.open(Path(folder).resolve()) as directory:
+                identity = directory.identity
+        self.assertTrue(identity.same_durable_object(identity))
+        for field in ("file_id", "generation"):
+            self.assertFalse(identity.same_durable_object(replace(identity, **{field: "other"})), field)
+        if identity.platform == "linux":
+            device, _, mount = identity.volume_id.rpartition(":")
+            remounted = replace(identity, volume_id=f"{device}:{mount}9")
+            self.assertTrue(identity.same_durable_object(remounted))
+            self.assertFalse(identity.same_object(remounted))
+        self.assertFalse(identity.same_durable_object(replace(identity, volume_id="9:9:9")))
 
 
 if __name__ == "__main__":
