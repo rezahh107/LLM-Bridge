@@ -482,6 +482,14 @@ class Effects(StageCase):
                 operation()
 
     def test_a_killed_apply_is_recovered_after_a_discard(self):
+        self.recover_after_a_discard()
+
+    def test_a_discard_may_write_the_line_endings_of_windows(self):
+        """Git for Windows checks text files out with CRLF, also where the Owner had LF before."""
+        git(self.repo, "config", "core.eol", "crlf")
+        self.recover_after_a_discard()
+
+    def recover_after_a_discard(self):
         mission, key = self.make({"a.txt": ("M", b"x\n"), "new.txt": ("A", b"new\n")})
         code = f"""if True:
             import os, bridge, stage_lifecycle

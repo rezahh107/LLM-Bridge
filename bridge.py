@@ -1103,7 +1103,11 @@ def _recover_direct_apply(repo, storage, report):
 
 
 def close_original_state(repo, notify):
-    """Close an interrupted Direct Apply only if the checkout provably equals its recorded base."""
+    """Close an interrupted Direct Apply only if the checkout provably equals its recorded base.
+
+    Git must find every tracked file at the recorded HEAD. A discard may write other
+    line endings than before, so only that difference from the backup is allowed.
+    """
     recovery = recovery_path(repo)
     if (not stat.S_ISDIR(file_info(recovery).st_mode) or file_info(recovery / "verified") is not None
             or file_info(recovery / "original.zip") is None):
@@ -1113,7 +1117,10 @@ def close_original_state(repo, notify):
         with GitRuntime() as runtime:
             meta, index, paths = git_state(repo, clean=True, runtime=runtime)
             verify_index_bytes(repo, index, runtime=runtime)
-            unchanged = (identity(recorded) == meta and read_tree(repo, original) == original
+            current = read_tree(repo, original)
+            unchanged = (identity(recorded) == meta
+                         and all(current[path].replace(b"\r\n", b"\n") == data.replace(b"\r\n", b"\n")
+                                 for path, data in original.items())
                          and all(read_current(repo, path)[2] == mode for path, mode in recorded["modes"].items()))
     except (Rejected, KeyError, AttributeError):
         return False
