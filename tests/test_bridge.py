@@ -1122,7 +1122,8 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("dedicated", interface.report.get("1.0", "end"))
         self.assertEqual([str(b.cget("text")) for b in interface.buttons],
                          ["Select repository", "Sync repository", "Capture for specialist",
-                          "Apply mission", "Prepare Patch Candidate", "Recover Candidates"])
+                          "Apply mission", "Prepare Patch Candidate", "Recover Candidates",
+                          "Check Snapshot", "Run Exchange"])
         interface.repo = self.repo
 
         def finish():

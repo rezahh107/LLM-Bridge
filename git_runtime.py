@@ -318,6 +318,7 @@ _ID = r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"
 _OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 _PIN = rf"refs/bridge/pins/{_ID}"
 _PATCH = rf"bridge/patch-candidate/{_ID}"
+_STAGE_REF = r"refs/bridge/stage/[A-Z0-9]+-STG-[0-9]{3}[A-Z]?"
 _ABSOLUTE = object()  # One absolute, NUL- and newline-free path argument.
 # Complete argument vectors: strings are full-match patterns. No form can name an
 # Owner branch, so none can move or check out main or master.
@@ -366,6 +367,39 @@ _CANDIDATE_FORMS = {
         ("ls-files", "--stage", "-z"),
         ("for-each-ref", r"--format=%\(refname\) %\(objectname\)"),
         ("rev-parse", "--verify", rf"{_OID}\^\{{(?:commit|tree)\}}"),
+    ),
+    # Stage lifecycle. Reads name exact objects, never a branch or an option of the caller.
+    "stage-read": (
+        ("merge-base", "--is-ancestor", _OID, _OID),
+        ("merge-base", _OID, _OID),
+        ("rev-list", "--count", rf"{_OID}\.\.{_OID}"),
+        ("rev-list", "--merges", "--count", rf"{_OID}\.\.{_OID}"),
+        ("rev-parse", "--verify", "--quiet", r"refs/(?:remotes/origin|heads|bridge/stage)/[A-Za-z0-9._/-]+"),
+        ("rev-parse", "--verify", rf"{_OID}\^\{{(?:commit|tree)\}}"),
+        ("rev-parse", rf"{_OID}\^@"),
+        ("diff-tree", "--root", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", _OID),
+        ("diff-tree", "--root", "-p", "--binary", "--no-ext-diff", "--no-textconv", "--full-index", _OID),
+        ("diff", "--name-status", "--no-renames", "-z", _OID, _OID),
+        ("diff", "--no-ext-diff", "--no-textconv", "--ignore-cr-at-eol", _OID, _OID),
+        ("ls-tree", "-r", "-z", "--full-tree", _OID),
+        ("log", "-z", "--max-count=[0-9]{1,2}", "--no-show-signature", "--format=%H%x1f%P%x1f%cI%x1f%s", _OID),
+    ),
+    # A merge simulation. Its new objects go to a temporary directory only.
+    "stage-merge": (("merge-tree", "--write-tree", _OID, _OID),),
+    # The Expected Tree of a stage mission, through a temporary index only.
+    "stage-tree": (
+        ("read-tree", _OID),
+        ("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"),
+        ("write-tree",),
+    ),
+    # One commit object and the one private Bridge reference that keeps it.
+    "stage-commit": (
+        ("commit-tree", _OID, "-p", _OID, "-F", "-"),
+        ("update-ref", "--no-deref", _STAGE_REF, _OID),
+    ),
+    "stage-bundle": (
+        ("bundle", "create", "--quiet", _ABSOLUTE, "HEAD"),
+        ("bundle", "create", "--quiet", _ABSOLUTE, "HEAD", rf"\^{_OID}"),
     ),
 }
 _BRANCH_TRANSACTION = re.compile(
@@ -452,6 +486,24 @@ PROFILES: Mapping[str, OperationProfile] = MappingProxyType({
                                   "for-each-ref", "rev-parse"}),
         timeout_seconds=600, metadata_effects=("none-intended",),
         base_overrides=(_FS, _EDITOR, _SEQ_EDITOR), process_tree_containment=True),
+    "stage-read": OperationProfile(
+        "stage-read", frozenset({"merge-base", "rev-list", "rev-parse", "diff-tree", "diff", "ls-tree", "log"}),
+        metadata_effects=("none-intended",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "stage-merge": OperationProfile(
+        "stage-merge", frozenset({"merge-tree"}),
+        metadata_effects=("explicit GIT_OBJECT_DIRECTORY only",),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
+    "stage-tree": OperationProfile(
+        "stage-tree", frozenset({"read-tree", "add", "write-tree"}), timeout_seconds=300,
+        metadata_effects=("objects", "explicit temporary index only"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR, *_NO_MAINTENANCE), process_tree_containment=True),
+    "stage-commit": OperationProfile(
+        "stage-commit", frozenset({"commit-tree", "update-ref"}), timeout_seconds=60,
+        metadata_effects=("objects", "refs/bridge/stage/<stage-id>"),
+        base_overrides=(_FS, _EDITOR, _SEQ_EDITOR, *_NO_MAINTENANCE), process_tree_containment=True),
+    "stage-bundle": OperationProfile(
+        "stage-bundle", frozenset({"bundle"}), timeout_seconds=300,
+        metadata_effects=("explicit bundle file only",), base_overrides=(_FS, _EDITOR, _SEQ_EDITOR)),
 })
 PATCH_BRANCH_PREFIX = "bridge/patch-candidate/"
 MISSION_BRANCH_PREFIX = "bridge/mission-candidate/"
@@ -816,7 +868,7 @@ class GitRuntime:
                if item.key.lower() not in _NEUTRALIZED_REQUEST_KEYS):
             raise GitRuntimeError("A requested command-scope override violates the non-Sync config policy.")
         non_sync_overrides = _NON_SYNC_OVERRIDES
-        if profile.name in {"object-write", "verify-tree"}:
+        if profile.name in {"object-write", "verify-tree", "stage-tree"}:
             # hash-object writes only to the explicit, empty temporary ODB.
             # safecrlf round-trip rejection does not apply to this prediction-only
             # canonicalization; Attributes and the resulting OID are validated
@@ -1120,6 +1172,17 @@ class GitRuntime:
                     raise GitRuntimeError("verify-tree must not write into the Candidate Git directory.")
         elif p.name == "verify-read" and repository_context is not None:
             pass
+        elif p.name == "stage-tree":
+            if (repository_context is None or repository_environment.index_file is None
+                    or repository_environment.object_directory is not None):
+                raise GitRuntimeError("stage-tree requires a typed context and only a temporary index.")
+            if Path(repository_environment.index_file).resolve().is_relative_to(Path(repository_context.git_dir)):
+                raise GitRuntimeError("stage-tree must not use an index inside the Git directory.")
+        elif p.name == "stage-merge":
+            if (cwd is None or repository_context is not None or repository_environment.index_file is not None
+                    or repository_environment.object_directory is None
+                    or repository_environment.alternate_object_directory is None):
+                raise GitRuntimeError("stage-merge requires a temporary object directory and one alternate.")
         elif p.process_tree_containment and (
                 cwd is None or repository_context is not None
                 or repository_environment != RepositoryEnvironment()):

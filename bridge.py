@@ -34,8 +34,9 @@ from git_runtime import (
     GitRuntimeError, RepositoryEnvironment, require_git_version, resolve_git_directory,
 )
 
-VERSION = "0.4.5"
+VERSION = "0.5.0"
 LIMIT = 256 * 1024 * 1024
+STAGE_BRANCH = re.compile(r"stage/[A-Z0-9]+-STG-[0-9]{3}[A-Z]?")
 PACKAGE_LIMIT = 2 * LIMIT  # A stored archive with its own headers and names.
 MAX_FILES = 50_000
 MAX_METADATA = 16 * 1024 * 1024
@@ -86,12 +87,13 @@ class Readiness(Enum):
 
 
 class ApplyFailed(RuntimeError):
-    def __init__(self, message, *, restored, readiness, recovery=None):
+    def __init__(self, message, *, restored, readiness, recovery=None, status=None, guidance=None):
+        self.detail = message
         self.restored = restored
         self.readiness = readiness
         self.recovery = recovery
-        status = "ROLLED_BACK" if restored else "PARTIAL"
-        super().__init__(f"{status}: {message}\n{readiness.guidance()}")
+        status = status or ("ROLLED_BACK" if restored else "PARTIAL")
+        super().__init__(f"{status}: {message}\n{guidance or readiness.guidance()}")
 
 
 def diagnostic(error):
@@ -824,6 +826,13 @@ def require_consumable(repo, storage=None):
         candidate_module("patch_candidate").require_consumable(repo, storage)
 
 
+def pushed_to_origin(repo, meta, *, runtime):
+    """Whether the last push or fetch left exactly this HEAD on the branch of origin. No network."""
+    listed = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/",
+                 runtime=runtime).decode("utf-8").splitlines()
+    return f"refs/remotes/origin/{meta['branch']} {meta['head']}" in listed
+
+
 def snapshot(repo, output, *, notify=None, describe=None, runtime=None, storage=None):
     if runtime is None:
         with GitRuntime() as owned_runtime:
@@ -835,6 +844,8 @@ def snapshot(repo, output, *, notify=None, describe=None, runtime=None, storage=
         require_ready(repo, notify)
         output = outside(output, repo)
         meta, index, paths = git_state(repo, clean=True, runtime=runtime)
+        if STAGE_BRANCH.fullmatch(meta["branch"]):
+            raise Rejected("A stage branch has its own Snapshot. Use Capture in Bridge, or stage-capture.")
         if describe is not None:
             describe({key: meta[key] for key in ("repo", "branch", "head")})
         verify_index_bytes(repo, index, runtime=runtime)
@@ -843,7 +854,10 @@ def snapshot(repo, output, *, notify=None, describe=None, runtime=None, storage=
             raise Rejected("The repository changed during capture. Capture a fresh snapshot.")
         verify_index_bytes(repo, index, runtime=runtime)
         require_ready(repo, notify)
-        write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta), files)
+        marker = {} if pushed_to_origin(repo, meta, runtime=runtime) else {"unpushed": True}
+        write_archive(output, "snapshot.json", dict(version=3, hashes=hashes(files), **meta, **marker), files)
+        if marker and notify is not None:  # The command line prints exactly one JSON line.
+            report_notice(notify, "This commit was not found on origin, so the Snapshot is marked as unpushed.")
         return meta
 
 
@@ -1071,14 +1085,39 @@ def _recover_pin(snapshots, storage, name, runtime, report):
 
 
 def _recover_direct_apply(repo, storage, report):
-    """Close a verified Direct Apply. An unverified one stays blocked for review."""
+    """Close a finished Direct Apply, or one whose original state is proven again.
+
+    Any other unfinished Direct Apply stays blocked for review.
+    """
     repo = directory(repo)
     require_consumable(repo, storage)
     with mutation_lock(repo):
         if file_info(recovery_path(repo)) is not None:
+            if close_original_state(repo, report.entries.append):
+                report.entries.append(f"{repo.name} is unchanged since before the interrupted Direct Apply: every "
+                                      "tracked file is at HEAD. You can apply the mission again.")
+                return
             require_ready(repo, report.entries.append)
             report.entries.append(f"The finished Direct Apply in {repo.name} was closed. "
                                   "Review and commit its changes before you capture again.")
+
+
+def close_original_state(repo, notify):
+    """Close an interrupted Direct Apply only if the checkout provably equals its recorded base."""
+    recovery = recovery_path(repo)
+    if (not stat.S_ISDIR(file_info(recovery).st_mode) or file_info(recovery / "verified") is not None
+            or file_info(recovery / "original.zip") is None):
+        return False
+    try:
+        recorded, original = package(recovery / "original.zip", "recovery.json")
+        with GitRuntime() as runtime:
+            meta, index, paths = git_state(repo, clean=True, runtime=runtime)
+            verify_index_bytes(repo, index, runtime=runtime)
+            unchanged = (identity(recorded) == meta and read_tree(repo, original) == original
+                         and all(read_current(repo, path)[2] == mode for path, mode in recorded["modes"].items()))
+    except (Rejected, KeyError, AttributeError):
+        return False
+    return unchanged and finish_recovery(recovery, notify) is Readiness.READY
 
 
 def capture_handoff(repo, output, *, notify=None, describe=None, runtime=None):
@@ -1544,6 +1583,8 @@ def apply(repo, mission_path, *, operational=None, notify=None, describe=None, r
         meta, index, paths = git_state(repo, clean=True, runtime=runtime)
         if describe is not None:
             describe({key: meta[key] for key in ("repo", "branch", "head")})
+        if STAGE_BRANCH.fullmatch(meta["branch"]):
+            raise Rejected("A stage branch accepts only a Stage Mission with its APPLY-KEY.")
         require_mission_identity(repo, meta, manifest, runtime=runtime)
         if protected_branch(meta["branch"]):
             return candidate_module("mission_candidate").prepare(
@@ -1562,10 +1603,11 @@ def require_mutable_checkout(state):
         raise Rejected("Bridge never changes files on main or master directly.")
 
 
-def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
-    """Run the one tracked-file transaction used by Direct Apply and Mission Candidates.
+def apply_changes(repo, manifest, payload, state, *, notify=None, runtime, finalize=None):
+    """Run the one tracked-file transaction used by every way to apply a mission.
 
-    The caller holds the repository lock.
+    The caller holds the repository lock. ``finalize`` records the verified result
+    as the last step; if it fails, the files are rolled back like after any failure.
     """
     meta, index, paths = state
     require_mutable_checkout(state)
@@ -1649,6 +1691,8 @@ def apply_changes(repo, manifest, payload, state, *, notify=None, runtime):
             raise Rejected("Final repository state differs from the mission.")
         if normalized:
             report_notice(notify, "Git will normalize line endings when committing: " + ", ".join(normalized))
+        if finalize is not None:
+            finalize()
         verified = True
     except (Exception, KeyboardInterrupt) as error:
         if not started_mutation:
@@ -1709,6 +1753,9 @@ def main():
         ("mission", ("snapshot_path", "work", "commit", "output")),
         ("apply", ("repo", "mission_path")), ("patch-candidate", ("repo", "mission_path")),
         ("open-candidate", ("candidate_id",)), ("recover-candidates", ()),
+        ("stage-capture", ("repo", "folder")), ("stage-apply", ("repo", "mission_path", "key")),
+        ("exchange", ("source", "output")),
+        ("stage-mission", ("snapshot", "work", "mission", "rev", "output")),
     ):
         command = commands.add_parser(name)
         for argument in arguments:
@@ -1717,6 +1764,13 @@ def main():
             command.add_argument("--delete", action="append", default=[], metavar="PATH")
             command.add_argument("--include", action="append", default=[], metavar="PATH")
             command.add_argument("--skip", action="append", default=[], metavar="PATH")
+        if name == "exchange":
+            command.add_argument("--repo", help="the repository that the operations use")
+            command.add_argument("--allow", action="append", default=[], metavar="STEP",
+                                 help="allow one step that commits, pushes or writes to GitHub")
+        if name == "stage-mission":
+            command.add_argument("--delete", action="append", default=[], metavar="PATH")
+            command.add_argument("--commit", default="", metavar="MESSAGE")
         if name == "recover-candidates":
             command.add_argument("repo", nargs="?", help="also check this repository for an unfinished Direct Apply")
     options = vars(parser.parse_args())
@@ -1740,6 +1794,15 @@ def main():
             for path in skipped:
                 print("Skipped new ignored/cache file:", path)
             print(f"Wrote {options['output']} and next-base.zip (prediction only).")
+        elif command == "stage-capture":
+            print(candidate_module("stage_lifecycle").capture(**options, notify=print).summary())
+        elif command == "exchange":
+            answer = candidate_module("exchange").run(
+                Path(options["source"]), options["repo"], options["output"], allowed=frozenset(options["allow"]))
+            print(f"{answer.status}: {answer.path}")
+            return 0 if answer.status == "OK" else 6
+        elif command == "stage-mission":
+            print(f"Wrote {candidate_module('stage_package').mission_from_work(**options)}")
         elif command == "patch-candidate":
             with GitRuntime() as runtime:
                 report = candidate_module("patch_candidate").prepare(**options, runtime=runtime)
@@ -1765,7 +1828,8 @@ def main():
         else:
             base_identity = {}
             with GitRuntime() as runtime:
-                result = apply(**options, describe=base_identity.update, runtime=runtime)
+                operation = candidate_module("stage_lifecycle").apply_mission if command == "stage-apply" else apply
+                result = operation(**options, describe=base_identity.update, runtime=runtime)
             print("APPLIED: " + result.summary())
             print(json.dumps(base_identity, ensure_ascii=False))
             for change in result.changes:
