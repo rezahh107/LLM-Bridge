@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 import bridge
+from candidate_fixtures import QUIET
 
 
 class Sync(unittest.TestCase):
@@ -24,7 +25,7 @@ class Sync(unittest.TestCase):
 
     def git(self, repo, *args):
         return subprocess.check_output(['git', '-C', str(repo), '-c', 'user.name=Test',
-                                        '-c', 'user.email=test@example.invalid', *args],
+                                        '-c', 'user.email=test@example.invalid', *QUIET, *args],
                                        stderr=subprocess.PIPE, text=True).strip()
 
     def head(self, repo):

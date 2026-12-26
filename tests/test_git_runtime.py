@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from candidate_fixtures import QUIET
 from git_runtime import (
     ConfigOverride, DirectProcessSupervisor, EnvironmentPolicy, ExpectedPostcondition, GitRepositoryContext,
     GitRuntime, GitRuntimeError, PROFILES, RepositoryEnvironment, build_environment,
@@ -20,7 +21,7 @@ GIT = shutil.which("git")
 
 
 def oracle(cwd, *args):
-    cmd = [GIT or "git"]
+    cmd = [GIT or "git", *QUIET]
     if cwd is not None:
         cmd += ["-C", str(cwd)]
     cmd += list(args)

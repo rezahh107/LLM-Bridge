@@ -18,6 +18,7 @@ import warnings
 import zipfile
 
 import bridge
+from candidate_fixtures import QUIET
 from journal_store import CandidateStorage
 
 
@@ -73,7 +74,7 @@ class Exchange(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-C", str(self.repo), "-c", "user.name=Bridge Test",
-             "-c", "user.email=bridge@example.invalid", *args],
+             "-c", "user.email=bridge@example.invalid", *QUIET, *args],
             text=True, encoding="utf-8",
         )
 
