@@ -818,8 +818,18 @@ def lifecycle_presentation(report, override=None):
         or "CAPTURE REJECTED" in normalized
         or "BAD EXCHANGE" in normalized
         or "THE SNAPSHOT COULD NOT BE READ" in normalized
+        or "MISSION CANDIDATE WAS NOT CREATED" in normalized
+        or "CREATION FAILED" in normalized
     ):
         key = "rejected"
+    elif (
+        "FOLDER FOR REVIEW ONLY" in normalized
+        or "STOPPED AS" in normalized
+        or "CANDIDATE IS INCOMPLETE" in normalized
+        or "NO LONGER AT ITS MANAGED PATH" in normalized
+        or "CANDIDATE FOLDER WAS REMOVED OR MOVED" in normalized
+    ):
+        key = "review"
     else:
         key = "success"
 

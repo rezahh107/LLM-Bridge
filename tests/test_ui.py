@@ -71,6 +71,23 @@ class RepositoryStatus(unittest.TestCase):
 
 
 class OfflineGuidePackaging(unittest.TestCase):
+    def test_non_consumable_candidates_are_never_presented_as_ready(self):
+        key, first, second, tag = app.lifecycle_presentation(
+            "Patch Candidate stopped as QUARANTINED. Everything is preserved. "
+            "Folder for review only, not for a commit: /external/candidate"
+        )
+        self.assertEqual(key, "review")
+        self.assertIn("Review required", first)
+        self.assertEqual(tag, "banner_review")
+
+    def test_candidate_creation_failure_is_presented_as_rejected(self):
+        key, first, second, tag = app.lifecycle_presentation(
+            "Mission Candidate was not created. No Git change was made."
+        )
+        self.assertEqual(key, "rejected")
+        self.assertIn("Rejected", first)
+        self.assertEqual(tag, "banner_rejected")
+
     def test_thread_start_failure_is_rejected_without_a_recovery_lock(self):
         key, first, second, tag = app.lifecycle_presentation(
             "Bridge could not confirm the result because the operation thread did not start. "
