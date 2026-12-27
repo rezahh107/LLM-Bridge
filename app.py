@@ -26,6 +26,9 @@ class App:
         self.busy = False
         self.candidate = None
         self.recovery_visible = False
+        self.recovery_locked = False
+        self.recovery_attempt = False
+        self.recovery_in_flight = False
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         window.minsize(820, 520)
         window.protocol("WM_DELETE_WINDOW", self.close)
@@ -260,10 +263,10 @@ class App:
         self.show(f"Repository status refreshed.\n{self.branch_status.get()}")
 
     def _has_repository(self):
-        if self.repo is None:
+        if self.repo is None or self.recovery_locked:
             return False
         kind, _branch, _message = repository_status(self.repo)
-        return kind not in {"none", "not_git"}
+        return kind not in {"none", "not_git", "detached"}
 
     def _update_repository_context(self):
         self.repo_kind, self.branch_name, status = repository_status(self.repo)
@@ -271,6 +274,8 @@ class App:
         self.branch_status.set(status)
         if self.repo_kind == "protected":
             self.apply_impact.set("External folder only (safe on main)")
+        elif self.repo_kind == "detached":
+            self.apply_impact.set("Switch to a local branch before applying")
         elif self.repo_kind in {"none", "not_git"}:
             self.apply_impact.set("Select a valid Git repository first")
         else:
@@ -418,6 +423,7 @@ class App:
             self.launch(self.exchange_result, request, self.repo, Path(folder), allowed)
 
     def recover(self):
+        self.recovery_attempt = True
         self.launch(self.recover_result, self.repo)
 
     @staticmethod
@@ -569,12 +575,13 @@ class App:
         self.candidate = None
         for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
             button.configure(state="disabled")
-        self._set_recovery_visibility(False)
 
     def launch(self, operation, *args):
         if self.busy:
             return
         self.busy = True
+        self.recovery_in_flight = self.recovery_attempt
+        self.recovery_attempt = False
         self.clear_result()
         for button in [*self.buttons, getattr(self, "refresh_button", None),
                        getattr(self, "direct_recover_button", None)]:
@@ -606,7 +613,12 @@ class App:
             # UI banners are presentation-only: preserve the clean technical clipboard payload.
             report = bridge.candidate_module("exchange").quote_triggers(report)
             self.clip = report
+            was_recovery = self.recovery_in_flight
+            self.recovery_in_flight = False
             self.show(report)
+            if was_recovery and not recovery_still_pending(report):
+                self.recovery_locked = False
+                self._set_recovery_visibility(False)
             if self.commit_message:
                 self.copy_commit.configure(state="normal")
             if output is not None:
@@ -663,7 +675,11 @@ class App:
         self.report.insert("end", "─" * 72 + "\n", "report_divider")
         self.report.insert("end", text.rstrip() + "\n")
         self.report.configure(state="disabled")
-        self._set_recovery_visibility(key in {"partial", "review", "recovery"})
+        if key in {"partial", "review", "recovery"}:
+            self.recovery_locked = True
+            self._set_recovery_visibility(True)
+        elif key != "busy" and not self.recovery_locked:
+            self._set_recovery_visibility(False)
 
     def _set_recovery_visibility(self, visible):
         if not hasattr(self, "recovery_bar"):
@@ -742,6 +758,16 @@ def repository_status(repo):
     )
 
 
+def recovery_still_pending(report):
+    """A complete Recover Candidates result releases the UI lock; uncertain results do not."""
+    normalized = " ".join(str(report).upper().replace("_", " ").split())
+    return any(marker in normalized for marker in (
+        "RECOVERY IS NOT COMPLETE", "RECOVERY REQUIRED", "CLEANUP PENDING",
+        "PARTIAL", "REVIEW REQUIRED", "MANUAL REVIEW", "BRIDGE COULD NOT CONFIRM",
+        "COULD NOT CONFIRM THE RESULT", "NEEDS ANOTHER ATTEMPT",
+    )) or normalized.startswith("REJECTED")
+
+
 def lifecycle_presentation(report, override=None):
     """Prepare a human summary without modifying the technical report."""
     normalized = " ".join(str(report).upper().replace("_", " ").split())
@@ -760,7 +786,12 @@ def lifecycle_presentation(report, override=None):
         or "BRIDGE COULD NOT CONFIRM" in normalized
     ):
         key = "review"
-    elif "RECOVERY REQUIRED" in normalized or "CLEANUP PENDING" in normalized:
+    elif (
+        "RECOVERY REQUIRED" in normalized
+        or "CLEANUP PENDING" in normalized
+        or "RECOVERY IS NOT COMPLETE" in normalized
+        or "NEEDS ANOTHER ATTEMPT" in normalized
+    ):
         key = "recovery"
     elif (
         normalized.startswith("REJECTED")
@@ -826,6 +857,13 @@ def lifecycle_presentation(report, override=None):
     elif "SYNC" in normalized and ("UP TO DATE" in normalized or "SYNCED" in normalized):
         succeeded = "Repository synchronization completed."
         next_step = "Review the branch in GitHub Desktop, then capture a fresh Snapshot for the next handoff."
+    elif (
+        "SPECIALIST ZIP SAVED" in normalized
+        or "STAGE SNAPSHOT" in normalized
+        or ("CAPTURE" in normalized and "SAVED" in normalized)
+    ):
+        succeeded = "The specialist Snapshot ZIP was saved."
+        next_step = "Open the capture folder, review the tracked contents, and share the ZIP with your specialist."
     elif "SNAPSHOT" in normalized and ("SAVED" in normalized or "COMPLETE" in normalized):
         succeeded = "The Snapshot was saved or verified."
         next_step = "Open the capture folder, review the tracked contents, and share the ZIP with your specialist."
