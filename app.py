@@ -40,7 +40,7 @@ class App:
         purpose.pack(fill="x", pady=(0, 7))
         ttk.Label(
             purpose,
-            text="Safely exchange project files between your local Git repository and an AI/remote specialist who cannot access GitHub.",
+            text="Safely exchange Git project files with an AI specialist who cannot access GitHub.",
             wraplength=640,
         ).pack(side="left", fill="x", expand=True)
         self.guide_button = ttk.Button(
@@ -134,19 +134,19 @@ class App:
         )
         self.exchange_button = add_tool_row(
             tools_tab, "Run Exchange", self.exchange,
-            "Run a pasted JSON request or Exchange ZIP; each external effect needs explicit approval. "
-            "GitHub-only Exchanges work without selecting a repository.",
-            "Asks permission per effect; repository steps need a selected repository",
+            "Run a JSON request or Exchange ZIP; each external effect needs explicit approval. "
+            "GitHub-only needs no repository; repository steps do.",
+            "Per-effect approval; GitHub-only needs no repo; repository steps do",
         )
         self.inspect_button = add_tool_row(
             tools_tab, "Check Snapshot", self.inspect,
-            "Inspect and verify a Snapshot ZIP without changing repository files.",
-            "Read-only; works before selecting a repository",
+            "Verify a Snapshot ZIP or unpacked Snapshot without changing project files.",
+            "Read-only; no repository selection needed",
         )
         self.recover_button = add_tool_row(
             tools_tab, "Recover Candidates", self.recover,
-            "Find and safely recover interrupted Candidates or unfinished Direct Apply operations.",
-            "Recovery / cleanup; works without a repository and checks Direct Apply when one is selected",
+            "Recover interrupted Candidates and unfinished Direct Apply operations.",
+            "Recovery / cleanup; repository needed only for Direct Apply",
         )
 
         # Preserve the original public widget collection and exact label order for qualification.
