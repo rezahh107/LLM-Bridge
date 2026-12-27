@@ -2,6 +2,10 @@
 
 LLM Bridge transfers a clean Git checkout to a specialist without GitHub access. The specialist returns a Protocol 3 mission ZIP. Bridge applies its verified file changes locally, or prepares them in a separate Candidate folder. You review and commit those changes in GitHub Desktop.
 
+## Desktop interface
+
+The native Tkinter window has a **Main Workflow** tab for Capture and Apply, plus **More Tools & Recovery** for independent actions. The repository bar shows the selected branch and operating mode; use **Refresh** after changing branches in another application. The bundled `QUICK_GUIDE.html` is available offline from **Quick Guide (60s)** and can also be opened directly from the extracted application folder.
+
 ## Windows setup
 
 1. Use the supplied `LLM-Bridge-v<version>-Windows.zip`, or download the same asset if it is listed in [GitHub Releases](https://github.com/rezahh107/LLM-Bridge/releases). In Explorer, right-click the operational ZIP and choose **Extract All**. The accompanying `SHA256SUMS.txt` checks the ZIP's SHA-256.

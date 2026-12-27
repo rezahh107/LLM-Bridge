@@ -23,7 +23,7 @@ RUNTIME_MODULES = (
     "stage_package.py", "stage_lifecycle.py", "exchange.py", "github_cli.py", "ci_result.py",
 )
 CONTENTS = ("Launch.cmd", *RUNTIME_MODULES, "pyproject.toml", "uv.lock",
-            ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt")
+            ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt", "QUICK_GUIDE.html")
 VERSION_DOCUMENTS = ("CHANGELOG.md", "RELEASE_NOTES.md")
 
 

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light"><title>LLM Bridge — Quick Guide</title>
+<style>
+:root{font-family:Vazirmatn,Tahoma,Arial,sans-serif;color:#172033;background:#f5f7fa;line-height:1.7}
+*{box-sizing:border-box}body{margin:0}header{background:#172b46;color:#fff;padding:1.4rem max(1rem,calc((100% - 980px)/2))}
+header h1{margin:0;font-size:1.6rem}header p{margin:.2rem 0;color:#e5edf8}
+main{max-width:980px;margin:1.2rem auto;padding:0 1rem 2.5rem}.toolbar{display:flex;gap:.6rem;justify-content:flex-end;margin-bottom:1rem}
+button{font:inherit;font-weight:700;border:2px solid #334b6b;border-radius:.5rem;padding:.4rem .9rem;background:#fff;color:#172033;cursor:pointer}
+button[aria-pressed=true]{background:#173e75;color:#fff;border-color:#173e75}
+button:focus-visible,a:focus-visible{outline:3px solid #005fcc;outline-offset:3px}
+.panel{background:#fff;border:1px solid #718096;border-radius:.7rem;padding:1rem 1.2rem;margin:0 0 1rem}
+h2{font-size:1.2rem;margin:.1rem 0 .6rem;color:#173e75}h3{font-size:1rem;margin:.8rem 0 .2rem}
+p{margin:.35rem 0 .7rem}ul,ol{padding-inline-start:1.5rem;margin:.35rem 0 .65rem}li{margin:.24rem 0}
+.note,.warning{padding:.6rem .8rem;margin:.7rem 0;border-inline-start:4px solid #315d89;background:#eef4fb}
+.warning{border-color:#8f3c1b;background:#fff1e8;color:#57250f}
+table{width:100%;border-collapse:collapse;margin:.6rem 0}th,td{border:1px solid #718096;padding:.5rem;text-align:start;vertical-align:top}
+th{background:#edf2f7}small{color:#42536a}[hidden]{display:none!important}
+@media(max-width:620px){header{padding:1rem}main{padding-inline:.7rem}.toolbar{justify-content:flex-start}table{font-size:.92rem}th,td{padding:.4rem}}
+</style></head>
+<body>
+<header><h1>LLM Bridge</h1><p id="subtitle">A safe, local handoff between your Git project and a specialist without GitHub access.</p></header>
+<main>
+<nav class="toolbar" aria-label="Language"><button id="english" type="button" aria-pressed="true">English</button><button id="persian" type="button" aria-pressed="false">فارسی</button></nav>
+<div id="english-content">
+<section class="panel"><h2>Why Bridge asks for a repository</h2>
+<p>Your repository is the local project Bridge needs to inspect and identify. It reads the branch and tracked project files to create a Snapshot that a specialist can use without GitHub access. Select the repository root: the folder containing its <bdi dir="ltr">.git</bdi> directory or worktree pointer.</p>
+<p class="note">Bridge does not commit or push for you. You review the result and make the final commit in GitHub Desktop.</p></section>
+<section class="panel"><h2>The 3-step handoff loop</h2>
+<ol><li><bdi dir="ltr">Select repository</bdi> — choose the top-level project folder and check the branch/status above the tabs.</li>
+<li><bdi dir="ltr">Capture for specialist</bdi> — save the external Snapshot ZIP, review its tracked contents, and send it with your goal, constraints and acceptance criteria. The specialist works on a separate copy and returns a Mission ZIP.</li>
+<li><bdi dir="ltr">Apply mission</bdi> — select the returned ZIP. Bridge validates it and applies it according to the current branch. Review the resulting files in GitHub Desktop, then commit deliberately.</li></ol>
+<p class="note"><b>Before Capture or Apply:</b> commit or otherwise preserve existing changes. Keep editors and GitHub Desktop paused while Bridge runs.</p></section>
+<section class="panel"><h2>Four terms</h2><table><tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><bdi dir="ltr">Repo</bdi></td><td>Your local Git project and its repository metadata.</td></tr>
+<tr><td><bdi dir="ltr">Snapshot ZIP</bdi></td><td>A packaged view of the tracked project state used as the specialist's starting point.</td></tr>
+<tr><td><bdi dir="ltr">Mission ZIP</bdi></td><td>The specialist's returned, structured set of proposed project changes.</td></tr>
+<tr><td><bdi dir="ltr">Candidate</bdi></td><td>An isolated project folder prepared for review; selected workflows use it to leave the current checkout unchanged.</td></tr></table></section>
+<section class="panel"><h2>What each action can change</h2><table><tr><th>Action</th><th>Impact</th></tr>
+<tr><td><bdi dir="ltr">Select repository / Refresh</bdi></td><td>Read the repository marker and current <bdi dir="ltr">HEAD</bdi>; no project files are changed.</td></tr>
+<tr><td><bdi dir="ltr">Sync repository</bdi></td><td>Fetches from the configured upstream and may fast-forward a clean checkout. It does not push, reset, rebase or stash. Local changes or unsafe conditions block checkout advancement.</td></tr>
+<tr><td><bdi dir="ltr">Capture for specialist</bdi></td><td>Writes a Snapshot/handoff ZIP outside the repository; it does not edit tracked project files.</td></tr>
+<tr><td><bdi dir="ltr">Apply mission</bdi></td><td>On <bdi dir="ltr">main</bdi>/<bdi dir="ltr">master</bdi>, prepares an external Mission Candidate and leaves the selected checkout unchanged. On a normal branch, it can modify the checkout. Stage branches require the matching <bdi dir="ltr">APPLY-KEY</bdi>.</td></tr>
+<tr><td><bdi dir="ltr">Prepare Patch Candidate</bdi></td><td>Creates an isolated external folder without touching the current checkout.</td></tr>
+<tr><td><bdi dir="ltr">Run Exchange</bdi></td><td>Asks explicit permission before each effect. A request may read or change repository/GitHub state and may save its answer in the external folder you choose.</td></tr>
+<tr><td><bdi dir="ltr">Check Snapshot</bdi></td><td>Read-only verification of a Snapshot ZIP or unpacked Snapshot.</td></tr>
+<tr><td><bdi dir="ltr">Recover Candidates</bdi></td><td>Recovery/cleanup may restore or remove Bridge-managed temporary data. Read the report and preserve private backups when asked.</td></tr>
+<tr><td><bdi dir="ltr">Open … folder / Copy …</bdi></td><td>Opens a folder or copies text to the clipboard; it does not commit or push.</td></tr></table>
+<p><b>Branch guidance:</b> <bdi dir="ltr">main</bdi>/<bdi dir="ltr">master</bdi> uses a separate Candidate for Apply. <bdi dir="ltr">stage/&lt;Stage-ID&gt;</bdi> uses Stage Snapshots and an <bdi dir="ltr">APPLY-KEY</bdi>. A normal working branch can be modified directly.</p></section>
+<section class="panel"><h2>When something goes wrong</h2>
+<h3>Rejected</h3><p>Bridge stopped before the requested repository change. Follow the precondition in the report—for example, preserve local edits, switch branch, or capture a fresh Snapshot.</p>
+<h3>Partial, Review required, Recovery required or Cleanup pending</h3>
+<p class="warning">Do not commit, capture again, delete backups or retry the original operation until recovery is resolved.</p>
+<ol><li>Use <bdi dir="ltr">Copy result</bdi> and share the technical report with your specialist.</li>
+<li>Use the prominent <bdi dir="ltr">Recover Candidates</bdi> button in Main Workflow.</li>
+<li>Keep the checkout and private backup in place. Follow the recovery report; request specialist review if manual review is needed.</li>
+<li>Resume only after Bridge reports recovery/cleanup complete and the repository safe.</li></ol>
+<p>While <bdi dir="ltr">Busy / Working</bdi>, keep editors and GitHub Desktop paused. Do not close Bridge while the operation runs.</p></section>
+<small>Offline guide — all content and scripts are stored in this file; no network connection is required.</small>
+</div>
+<div id="persian-content" hidden>
+<section class="panel"><h2>چرا Bridge پوشهٔ Repository را می‌خواهد؟</h2>
+<p>این پوشه پروژهٔ محلی شماست که Bridge باید وضعیت و هویت آن را بررسی کند. Bridge شاخه و فایل‌های ثبت‌شدهٔ پروژه را می‌خواند تا Snapshot بسازد؛ متخصص بدون دسترسی به GitHub روی یک کپی جدا کار می‌کند. پوشهٔ ریشهٔ مخزن را انتخاب کنید؛ همان پوشه‌ای که دایرکتوری <bdi dir="ltr">.git</bdi> یا فایل اشاره‌گر Worktree در آن است.</p>
+<p class="note">Bridge به‌جای شما Commit یا Push نمی‌کند. بررسی نتیجه و Commit نهایی در GitHub Desktop با شماست.</p></section>
+<section class="panel"><h2>چرخهٔ تبادل در ۳ مرحله</h2>
+<ol><li><bdi dir="ltr">Select repository</bdi> — پوشهٔ اصلی پروژهٔ Git را انتخاب کنید و Branch و وضعیت بالای تب‌ها را بخوانید.</li>
+<li><bdi dir="ltr">Capture for specialist</bdi> — Snapshot ZIP بیرونی را ذخیره و محتوای ثبت‌شده را بررسی کنید؛ سپس آن را همراه هدف، محدودیت‌ها و معیارهای پذیرش برای متخصص بفرستید. متخصص روی کپی جدا کار می‌کند و Mission ZIP را بازمی‌گرداند.</li>
+<li><bdi dir="ltr">Apply mission</bdi> — Mission ZIP برگشتی را انتخاب کنید. Bridge آن را اعتبارسنجی و متناسب با Branch اعمال می‌کند. فایل‌های حاصل را در GitHub Desktop بررسی و سپس آگاهانه Commit کنید.</li></ol>
+<p class="note"><b>پیش از Capture یا Apply:</b> تغییرات موجود را تعیین تکلیف، Commit یا به شکل امن حفظ کنید. هنگام اجرای Bridge، ویرایشگرها و GitHub Desktop را متوقف نگه دارید.</p></section>
+<section class="panel"><h2>چهار اصطلاح اصلی</h2><table><tr><th>اصطلاح</th><th>معنی</th></tr>
+<tr><td><bdi dir="ltr">Repo</bdi></td><td>پروژهٔ Git محلی به همراه Metadata مخزن.</td></tr>
+<tr><td><bdi dir="ltr">Snapshot ZIP</bdi></td><td>بسته‌ای از وضعیت ثبت‌شدهٔ پروژه که نقطهٔ شروع کار متخصص است.</td></tr>
+<tr><td><bdi dir="ltr">Mission ZIP</bdi></td><td>مجموعهٔ ساختاریافتهٔ تغییرات پیشنهادی که متخصص بازمی‌گرداند.</td></tr>
+<tr><td><bdi dir="ltr">Candidate</bdi></td><td>پوشهٔ پروژهٔ مستقلی برای بررسی که در مسیرهای مشخص مانع تغییر Checkout فعلی می‌شود.</td></tr></table></section>
+<section class="panel"><h2>هر عملیات چه چیزی را تغییر می‌دهد؟</h2><table><tr><th>عملیات</th><th>اثر و محدوده</th></tr>
+<tr><td><bdi dir="ltr">Select repository / Refresh</bdi></td><td>نشانگر مخزن و <bdi dir="ltr">HEAD</bdi> فعلی را می‌خواند؛ فایل‌های پروژه تغییر نمی‌کنند.</td></tr>
+<tr><td><bdi dir="ltr">Sync repository</bdi></td><td>از Upstream تنظیم‌شده Fetch می‌کند و ممکن است Checkout تمیز را Fast-forward کند. Push، Reset، Rebase یا Stash انجام نمی‌دهد. تغییرات محلی یا شرایط ناامن، جلو رفتن Checkout را متوقف می‌کند.</td></tr>
+<tr><td><bdi dir="ltr">Capture for specialist</bdi></td><td>Snapshot/Handoff ZIP را بیرون از مخزن می‌نویسد و فایل‌های ثبت‌شدهٔ پروژه را ویرایش نمی‌کند.</td></tr>
+<tr><td><bdi dir="ltr">Apply mission</bdi></td><td>روی <bdi dir="ltr">main</bdi>/<bdi dir="ltr">master</bdi> یک Mission Candidate بیرونی می‌سازد و Checkout را تغییر نمی‌دهد. روی Branch کاری معمولی می‌تواند Checkout را تغییر دهد. در Stage Branch، <bdi dir="ltr">APPLY-KEY</bdi> متناظر لازم است.</td></tr>
+<tr><td><bdi dir="ltr">Prepare Patch Candidate</bdi></td><td>پوشهٔ مستقل بیرونی می‌سازد و Checkout فعلی را تغییر نمی‌دهد.</td></tr>
+<tr><td><bdi dir="ltr">Run Exchange</bdi></td><td>پیش از هر اثر، اجازهٔ صریح می‌گیرد. درخواست ممکن است وضعیت Repository/GitHub را بخواند یا تغییر دهد و پاسخ را در پوشهٔ بیرونی ذخیره کند.</td></tr>
+<tr><td><bdi dir="ltr">Check Snapshot</bdi></td><td>اعتبارسنجی فقط‌خواندنی Snapshot ZIP یا Snapshot استخراج‌شده.</td></tr>
+<tr><td><bdi dir="ltr">Recover Candidates</bdi></td><td>بازیابی/پاک‌سازی ممکن است داده‌های موقت مدیریت‌شده توسط Bridge را بازگرداند یا حذف کند. گزارش را بخوانید و Backup خصوصی را تا زمان تأیید حفظ کنید.</td></tr>
+<tr><td><bdi dir="ltr">Open … folder / Copy …</bdi></td><td>پوشه‌ای را باز یا متن را در Clipboard کپی می‌کند؛ Commit یا Push انجام نمی‌دهد.</td></tr></table>
+<p><b>راهنمای Branch:</b> در <bdi dir="ltr">main</bdi>/<bdi dir="ltr">master</bdi>، Apply از Candidate جداگانه استفاده می‌کند. در <bdi dir="ltr">stage/&lt;Stage-ID&gt;</bdi> از Stage Snapshot و <bdi dir="ltr">APPLY-KEY</bdi> استفاده می‌شود. Apply روی Branch کاری معمولی می‌تواند Checkout را مستقیماً تغییر دهد.</p></section>
+<section class="panel"><h2>اگر خطا یا وضعیت بازیابی رخ داد</h2><h3>Rejected</h3>
+<p>Bridge پیش از تغییر درخواستی مخزن متوقف شده است. پیش‌شرط گزارش فنی را رفع کنید؛ مثلاً تغییرات محلی را حفظ یا Commit کنید، به Branch لازم بروید یا Snapshot تازه‌ای بگیرید.</p>
+<h3>Partial، Review required، Recovery required یا Cleanup pending</h3>
+<p class="warning">تا رفع وضعیت بازیابی، Commit نکنید، Capture تازه نگیرید، Backup را حذف نکنید و عملیات قبلی را دوباره اجرا نکنید.</p>
+<ol><li>با <bdi dir="ltr">Copy result</bdi> گزارش فنی را کپی و برای متخصص ارسال کنید.</li>
+<li>از دکمهٔ برجستهٔ <bdi dir="ltr">Recover Candidates</bdi> در تب Main Workflow استفاده کنید.</li>
+<li>Checkout و Backup خصوصی را دست‌نخورده نگه دارید و گزارش بازیابی را دنبال کنید. در صورت درخواست بررسی دستی از متخصص کمک بگیرید.</li>
+<li>فقط پس از گزارش تکمیل بازیابی/پاک‌سازی و امن بودن مخزن ادامه دهید.</li></ol>
+<p>در وضعیت <bdi dir="ltr">Busy / Working</bdi>، ویرایشگرها و GitHub Desktop را متوقف نگه دارید و تا پایان عملیات Bridge را نبندید.</p></section>
+<small>راهنمای آفلاین است؛ همهٔ متن‌ها و اسکریپت‌ها داخل همین فایل قرار دارند و اتصال شبکه لازم نیست.</small>
+</div></main>
+<script>
+(()=>{const en=document.getElementById("english-content"),fa=document.getElementById("persian-content"),eb=document.getElementById("english"),fb=document.getElementById("persian"),sub=document.getElementById("subtitle");function set(lang){const rtl=lang==="fa";document.documentElement.lang=rtl?"fa":"en";document.documentElement.dir=rtl?"rtl":"ltr";en.hidden=rtl;fa.hidden=!rtl;eb.setAttribute("aria-pressed",String(!rtl));fb.setAttribute("aria-pressed",String(rtl));sub.textContent=rtl?"تبادل امن فایل‌های پروژهٔ Git با متخصصی که به GitHub دسترسی ندارد.":"A safe, local handoff between your Git project and a specialist without GitHub access."}eb.addEventListener("click",()=>set("en"));fb.addEventListener("click",()=>set("fa"))})();
+</script>
+</body></html>

@@ -33,7 +33,7 @@ class ReleasePackage(unittest.TestCase):
                      "mission_candidate.py", "patch_candidate.py", "stage_package.py", "stage_lifecycle.py",
                      "exchange.py", "github_cli.py", "ci_result.py", "pyproject.toml", "uv.lock",
                      ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt",
-                     "CHANGELOG.md", "RELEASE_NOTES.md"):
+                     "CHANGELOG.md", "RELEASE_NOTES.md", "QUICK_GUIDE.html"):
             data = subprocess.check_output(["git", "cat-file", "blob", f"HEAD:{name}"], cwd=ROOT)
             (self.repo / name).write_bytes(data)
         self.git("init", "--quiet", "--template=")
@@ -256,7 +256,7 @@ class ReleasePackage(unittest.TestCase):
         self.assertEqual({name for name in names if name.endswith(".py")}, needed)
         self.assertEqual(names - needed, {
             "Launch.cmd", "pyproject.toml", "uv.lock", ".python-version", "README.md",
-            "SPECIALIST.md", "LICENSE", "SOURCE.txt"})
+            "SPECIALIST.md", "LICENSE", "SOURCE.txt", "QUICK_GUIDE.html"})
 
     def test_missing_member_rejected_by_both_boundaries(self):
         archive = self.build()

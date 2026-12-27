@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from uuid import uuid4
 
@@ -16,56 +17,213 @@ class App:
     def __init__(self, window):
         self.window = window
         self.repo = None
+        self.repo_kind = "none"
+        self.branch_name = ""
         self.output = None
         self.clip = ""
         self.commit_message = ""
         self.results = queue.Queue()
         self.busy = False
-        self.candidate = None  # Worker that opens the reported Candidate folder.
+        self.candidate = None
+        self.recovery_visible = False
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
-        window.minsize(760, 400)
+        window.minsize(820, 520)
         window.protocol("WM_DELETE_WINDOW", self.close)
-        body = ttk.Frame(window, padding=18)
+
+        body = ttk.Frame(window, padding=12)
         body.pack(fill="both", expand=True)
+
+        purpose = ttk.Frame(body)
+        purpose.pack(fill="x", pady=(0, 7))
+        ttk.Label(
+            purpose,
+            text="Safely exchange project files between your local Git repository and an AI/remote specialist who cannot access GitHub.",
+            wraplength=640,
+        ).pack(side="left", fill="x", expand=True)
+        self.guide_button = ttk.Button(
+            purpose, text="Quick Guide (60s)", command=self.open_quick_guide
+        )
+        self.guide_button.pack(side="right", padx=(8, 0))
+
+        context = ttk.Frame(body)
+        context.pack(fill="x", pady=(0, 8))
         self.selection = tk.StringVar(value="No repository selected")
-        ttk.Label(body, textvariable=self.selection, wraplength=560).pack(anchor="w", pady=(0, 12))
-        self.buttons = []
-        for actions in ((
-            ("Select repository", self.select),
-            ("Sync repository", self.sync),
-            ("Capture for specialist", self.capture),
-            ("Apply mission", self.receive),
-        ), (
-            ("Prepare Patch Candidate", self.patch),
-            ("Recover Candidates", self.recover),
-            ("Check Snapshot", self.inspect),
-            ("Run Exchange", self.exchange),
-        )):
-            row = ttk.Frame(body)
-            row.pack(fill="x", pady=(0, 6))
-            for label, action in actions:
-                button = ttk.Button(row, text=label, command=action)
-                button.pack(side="left", padx=(0, 8))
-                self.buttons.append(button)
-        self.report = tk.Text(body, height=12, wrap="word", state="disabled", padx=8, pady=8)
-        self.report.pack(fill="both", expand=True, pady=12)
+        ttk.Label(context, textvariable=self.selection, wraplength=760, justify="left").pack(anchor="w")
+        self.branch_status = tk.StringVar(
+            value="No repository selected — Select a project folder to enable repository actions."
+        )
+        ttk.Label(context, textvariable=self.branch_status, wraplength=760, justify="left").pack(
+            anchor="w", pady=(2, 5)
+        )
+
+        top_actions = ttk.Frame(context)
+        top_actions.pack(fill="x")
+        self.select_button = ttk.Button(top_actions, text="Select repository", command=self.select)
+        self.select_button.pack(side="left", padx=(0, 7))
+        self.sync_button = ttk.Button(top_actions, text="Sync repository", command=self.sync)
+        self.sync_button.pack(side="left", padx=(0, 7))
+        self.refresh_button = ttk.Button(
+            top_actions, text="Refresh", command=self.refresh, state="disabled"
+        )
+        self.refresh_button.pack(side="left")
+
+        self.notebook = ttk.Notebook(body)
+        self.notebook.pack(fill="x", pady=(0, 8))
+        main_tab = ttk.Frame(self.notebook, padding=10)
+        tools_tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(main_tab, text="Main Workflow")
+        self.notebook.add(tools_tab, text="More Tools & Recovery")
+
+        ttk.Label(
+            main_tab, text="STEP 1 · Create the specialist handoff",
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+        step_one = ttk.Frame(main_tab)
+        step_one.pack(fill="x", pady=(0, 9))
+        self.capture_button = ttk.Button(step_one, text="Capture for specialist", command=self.capture)
+        self.capture_button.pack(side="left", padx=(0, 12))
+        ttk.Label(step_one, text="External ZIP only").pack(side="left")
+
+        ttk.Label(
+            main_tab, text="STEP 2 · Verify and apply the returned Mission ZIP",
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+        step_two = ttk.Frame(main_tab)
+        step_two.pack(fill="x")
+        self.apply_button = ttk.Button(
+            step_two, text="Apply mission", command=self.receive, default="active"
+        )
+        self.apply_button.pack(side="left", padx=(0, 12))
+        self.apply_impact = tk.StringVar(value="Select a repository first")
+        ttk.Label(step_two, textvariable=self.apply_impact).pack(side="left")
+
+        self.recovery_bar = ttk.Frame(
+            main_tab, padding=(8, 6), relief="solid", borderwidth=1
+        )
+        ttk.Label(
+            self.recovery_bar,
+            text="Recovery is required before another commit or capture.",
+            font=("TkDefaultFont", 9, "bold"),
+        ).pack(side="left", padx=(0, 10))
+        self.direct_recover_button = ttk.Button(
+            self.recovery_bar, text="Recover Candidates", command=self.recover
+        )
+        self.direct_recover_button.pack(side="right")
+        self.recovery_bar.pack_forget()
+
+        def add_tool_row(parent, label, command, description, impact):
+            row = ttk.Frame(parent)
+            row.pack(fill="x", pady=4)
+            button = ttk.Button(row, text=label, command=command, width=24)
+            button.pack(side="left", padx=(0, 12))
+            details = ttk.Frame(row)
+            details.pack(side="left", fill="x", expand=True)
+            ttk.Label(details, text=description, wraplength=600, justify="left").pack(anchor="w")
+            ttk.Label(
+                details, text=f"Impact: {impact}", font=("TkDefaultFont", 9, "bold")
+            ).pack(anchor="w", pady=(1, 0))
+            return button
+
+        self.patch_button = add_tool_row(
+            tools_tab, "Prepare Patch Candidate", self.patch,
+            "Prepare an isolated copy of a Mission ZIP without touching your checkout.",
+            "External folder only",
+        )
+        self.exchange_button = add_tool_row(
+            tools_tab, "Run Exchange", self.exchange,
+            "Run a pasted JSON request or Exchange ZIP; each external effect needs explicit approval. "
+            "GitHub-only Exchanges work without selecting a repository.",
+            "Asks permission per effect; repository steps need a selected repository",
+        )
+        self.inspect_button = add_tool_row(
+            tools_tab, "Check Snapshot", self.inspect,
+            "Inspect and verify a Snapshot ZIP without changing repository files.",
+            "Read-only; works before selecting a repository",
+        )
+        self.recover_button = add_tool_row(
+            tools_tab, "Recover Candidates", self.recover,
+            "Find and safely recover interrupted Candidates or unfinished Direct Apply operations.",
+            "Recovery / cleanup; works without a repository and checks Direct Apply when one is selected",
+        )
+
+        # Preserve the original public widget collection and exact label order for qualification.
+        self.buttons = [
+            self.select_button, self.sync_button, self.capture_button, self.apply_button,
+            self.patch_button, self.recover_button, self.inspect_button, self.exchange_button,
+        ]
+
+        # Pack the footer before the expanding report: small windows and high DPI must not clip it.
         footer = ttk.Frame(body)
-        footer.pack(fill="x")
-        self.folder = ttk.Button(footer, text="Open capture folder", command=self.open_output,
-                                 state="disabled")
-        self.folder.pack(side="left", padx=(0, 8))
-        self.open_candidate = ttk.Button(footer, text="Open Candidate folder",
-                                         command=lambda: self.launch(self.candidate), state="disabled")
-        self.open_candidate.pack(side="left", padx=(0, 8))
-        self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
-                               state="disabled")
-        self.copy.pack(side="left", padx=(0, 8))
-        self.copy_commit = ttk.Button(footer, text="Copy commit message",
-                                      command=lambda: self.copy_text(self.commit_message), state="disabled")
+        footer.pack(side="bottom", fill="x", pady=(7, 0))
+        self.folder = ttk.Button(
+            footer, text="Open capture folder", command=self.open_output, state="disabled"
+        )
+        self.folder.pack(side="left", padx=(0, 7))
+        self.open_candidate = ttk.Button(
+            footer, text="Open Candidate folder",
+            command=lambda: self.launch(self.candidate), state="disabled",
+        )
+        self.open_candidate.pack(side="left", padx=(0, 7))
+        self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result, state="disabled")
+        self.copy.pack(side="left", padx=(0, 7))
+        self.copy_commit = ttk.Button(
+            footer, text="Copy commit message",
+            command=lambda: self.copy_text(self.commit_message), state="disabled",
+        )
         self.copy_commit.pack(side="left")
-        self.show("Select a repository on any branch. A mission for main or master is prepared in a "
-                  "separate Candidate folder, so your checkout stays unchanged. Commit or preserve "
-                  "existing changes in GitHub Desktop before capture or apply.")
+
+        report_frame = ttk.Frame(body)
+        report_frame.pack(fill="both", expand=True)
+        self.report = tk.Text(
+            report_frame, height=9, wrap="word", state="disabled", padx=10, pady=8
+        )
+        report_scroll = ttk.Scrollbar(
+            report_frame, orient="vertical", command=self.report.yview
+        )
+        self.report.configure(yscrollcommand=report_scroll.set)
+        report_scroll.pack(side="right", fill="y")
+        self.report.pack(side="left", fill="both", expand=True)
+
+        self.report.tag_configure(
+            "empty_heading", font=("TkDefaultFont", 11, "bold"), foreground="#172033",
+            spacing1=2, spacing3=4,
+        )
+        self.report.tag_configure(
+            "flow", font=("TkDefaultFont", 10, "bold"), foreground="#172033",
+            background="#eef2f7", lmargin1=6, lmargin2=6, rmargin=6,
+            spacing1=4, spacing3=7,
+        )
+        self.report.tag_configure("steps", foreground="#263449", lmargin1=8, lmargin2=8)
+        self.report.tag_configure("muted", foreground="#526174")
+        self.report.tag_configure(
+            "banner_success", background="#edf7ef", foreground="#174d2b",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure(
+            "banner_busy", background="#edf4ff", foreground="#173e75",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure(
+            "banner_rejected", background="#fff5df", foreground="#70420a",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure(
+            "banner_partial", background="#feecec", foreground="#8f1d1d",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure(
+            "banner_review", background="#fff0e5", foreground="#853b12",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure(
+            "banner_recovery", background="#fff6df", foreground="#70420a",
+            font=("TkDefaultFont", 10, "bold"), lmargin1=6, lmargin2=6, rmargin=6,
+        )
+        self.report.tag_configure("report_divider", foreground="#8290a3", spacing1=3, spacing3=5)
+
+        self._update_repository_context()
+        self._update_action_states()
+        self._show_empty_report()
         window.after(100, self.poll)
 
     def close(self):
@@ -78,16 +236,93 @@ class App:
 
     def select(self):
         selected = filedialog.askdirectory(title="Select the Git repository root")
-        if selected:
-            self.repo = Path(selected)
-            self.selection.set(str(self.repo))
-            self.clear_result()
-            self.show(f"Selected {self.repo.name}. Sync, capture a snapshot or select a mission.")
+        if not selected:
+            return
+        self.repo = Path(selected)
+        self.clear_result()
+        self._update_repository_context()
+        self._update_action_states()
+        if self.repo_kind == "not_git":
+            self.show(
+                "Not a Git repository. Select the project's top-level folder containing its .git marker.",
+                state="rejected",
+            )
+        else:
+            self.show(
+                f"Selected repository {self.repo.name}. Choose Capture for specialist or Apply mission."
+            )
+
+    def refresh(self):
+        if self.repo is None:
+            return
+        self._update_repository_context()
+        self._update_action_states()
+        self.show(f"Repository status refreshed.\n{self.branch_status.get()}")
+
+    def _has_repository(self):
+        if self.repo is None:
+            return False
+        kind, _branch, _message = repository_status(self.repo)
+        return kind not in {"none", "not_git"}
+
+    def _update_repository_context(self):
+        self.repo_kind, self.branch_name, status = repository_status(self.repo)
+        self.selection.set(str(self.repo) if self.repo is not None else "No repository selected")
+        self.branch_status.set(status)
+        if self.repo_kind == "protected":
+            self.apply_impact.set("External folder only (safe on main)")
+        elif self.repo_kind in {"none", "not_git"}:
+            self.apply_impact.set("Select a valid Git repository first")
+        else:
+            self.apply_impact.set("Can modify checkout")
+
+    def _update_action_states(self):
+        if self.busy:
+            for button in self.buttons:
+                button.configure(state="disabled")
+            self.refresh_button.configure(state="disabled")
+            self.direct_recover_button.configure(state="disabled")
+            return
+        self.select_button.configure(state="normal")
+        repo_ready = self._has_repository()
+        for button in (
+            self.sync_button, self.capture_button, self.apply_button, self.patch_button,
+        ):
+            button.configure(state="normal" if repo_ready else "disabled")
+        self.refresh_button.configure(state="normal" if repo_ready else "disabled")
+        for button in (self.recover_button, self.inspect_button, self.exchange_button):
+            button.configure(state="normal")
+        self.direct_recover_button.configure(
+            state="normal" if self.recovery_visible else "disabled"
+        )
+
+    def open_quick_guide(self):
+        guide = Path(__file__).with_name("QUICK_GUIDE.html")
+        if not guide.is_file():
+            messagebox.showerror(
+                "Quick Guide unavailable",
+                f"The offline guide is missing from this folder:\n{guide}",
+                parent=self.window,
+            )
+            return
+        try:
+            opened = webbrowser.open(guide.resolve().as_uri())
+        except Exception as error:
+            messagebox.showerror(
+                "Could not open Quick Guide",
+                f"Open this file manually:\n{guide}\n\n{type(error).__name__}: {error}",
+                parent=self.window,
+            )
+            return
+        if not opened:
+            messagebox.showerror(
+                "Could not open Quick Guide",
+                f"Open this file manually in your browser:\n{guide}",
+                parent=self.window,
+            )
 
     def sync(self):
-        if self.repo is None:
-            self.select()
-        if self.repo is not None:
+        if self._has_repository():
             self.launch(self.sync_result, self.repo)
 
     @staticmethod
@@ -102,12 +337,12 @@ class App:
         return with_notices(f"{report}\n\nSync · {repo.name}", notices), "", None
 
     def capture(self):
-        if self.repo is None:
-            self.select()
-        if self.repo is None:
+        if not self._has_repository():
             return
         if stage_branch(self.repo):
-            folder = filedialog.askdirectory(title="Save the Stage Snapshot in a folder outside the repository")
+            folder = filedialog.askdirectory(
+                title="Save the Stage Snapshot in a folder outside the repository"
+            )
             if folder:
                 self.launch(self.stage_capture_result, self.repo, Path(folder))
             return
@@ -126,16 +361,19 @@ class App:
         self.use_mission(self.patch_result)
 
     def use_mission(self, operation, stage=None):
-        if self.repo is None:
-            self.select()
-        if self.repo is None:
+        if not self._has_repository():
             return
-        selected = filedialog.askopenfilename(title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")])
+        selected = filedialog.askopenfilename(
+            title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")]
+        )
         if not selected:
             return
-        if stage is not None and bridge.candidate_module("stage_package").parse_zip_name(Path(selected).name):
-            key = simpledialog.askstring("APPLY-KEY", "Paste the APPLY-KEY for this Stage Mission:",
-                                         parent=self.window)
+        if stage is not None and bridge.candidate_module("stage_package").parse_zip_name(
+            Path(selected).name
+        ):
+            key = simpledialog.askstring(
+                "APPLY-KEY", "Paste the APPLY-KEY for this Stage Mission:", parent=self.window
+            )
             if key:
                 self.launch(stage, self.repo, Path(selected), key)
             return
@@ -159,15 +397,23 @@ class App:
             request = module.read_request(source)
         except bridge.Rejected as error:
             self.clear_result()
-            self.show(rejection(error))
+            self.clip = module.quote_triggers(rejection(error))
+            self.show(self.clip)
+            self._update_action_states()
             return
         except OSError as error:
             self.clear_result()
-            self.show(f"Rejected: {bridge.diagnostic(error)}")
+            self.clip = module.quote_triggers(f"Rejected: {bridge.diagnostic(error)}")
+            self.show(self.clip, state="rejected")
+            self._update_action_states()
             return
-        allowed = frozenset(step.name for step in request.effects
-                            if ask_permission(self.window, module.approval_text(step)))
-        folder = filedialog.askdirectory(title="Save the answer in a folder outside the repository")
+        allowed = frozenset(
+            step.name for step in request.effects
+            if ask_permission(self.window, module.approval_text(step))
+        )
+        folder = filedialog.askdirectory(
+            title="Save the answer in a folder outside the repository"
+        )
         if folder:
             self.launch(self.exchange_result, request, self.repo, Path(folder), allowed)
 
@@ -323,15 +569,21 @@ class App:
         self.candidate = None
         for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
             button.configure(state="disabled")
+        self._set_recovery_visibility(False)
 
     def launch(self, operation, *args):
         if self.busy:
-            return  # A second event can arrive before the buttons are disabled.
+            return
         self.busy = True
         self.clear_result()
-        self.show("Working… Keep editors and Git operations paused until the result appears.")
-        for button in self.buttons:
-            button.configure(state="disabled")
+        for button in [*self.buttons, getattr(self, "refresh_button", None),
+                       getattr(self, "direct_recover_button", None)]:
+            if button is not None:
+                button.configure(state="disabled")
+        self.show(
+            "Bridge is performing the requested operation. Keep editors and GitHub Desktop paused.",
+            state="busy",
+        )
 
         def worker():
             try:
@@ -340,10 +592,8 @@ class App:
                 self.results.put((uncertain_failure(error), "", None))
 
         try:
-            # Not a daemon: the interpreter waits for a running change to finish.
             threading.Thread(target=worker, name="bridge-operation", daemon=False).start()
         except Exception as error:
-            # A failed start must not leave the interface permanently busy.
             self.results.put((uncertain_failure(error), "", None))
 
     def poll(self):
@@ -353,7 +603,7 @@ class App:
             pass
         else:
             self.busy = False
-            # A copied result must not address anybody in the chat where it is pasted.
+            # UI banners are presentation-only: preserve the clean technical clipboard payload.
             report = bridge.candidate_module("exchange").quote_triggers(report)
             self.clip = report
             self.show(report)
@@ -365,15 +615,69 @@ class App:
             if candidate and candidate[0] is not None:
                 self.candidate = candidate[0]
                 self.open_candidate.configure(state="normal")
-            for button in [*self.buttons, self.copy]:
-                button.configure(state="normal")
+            self._update_repository_context()
+            self._update_action_states()
+            self.copy.configure(state="normal")
         self.window.after(100, self.poll)
 
-    def show(self, text):
+    def _show_empty_report(self):
         self.report.configure(state="normal")
         self.report.delete("1.0", "end")
-        self.report.insert("1.0", text)
+        self.report.insert("end", "How the handoff loop works\n", "empty_heading")
+        self.report.insert(
+            "end",
+            "[Your Project (Repo)]  →  Snapshot ZIP  →  [Specialist works offline]  →  "
+            "Mission ZIP  →  [Bridge verifies]  →  [You commit in GitHub Desktop]\n\n",
+            "flow",
+        )
+        self.report.insert("end", "1.  Select repository — choose the project's Git root.\n", "steps")
+        self.report.insert(
+            "end", "2.  Capture for specialist — review and share the external Snapshot ZIP.\n",
+            "steps",
+        )
+        self.report.insert(
+            "end", "3.  Apply mission & commit in GitHub Desktop — review the verified result first.\n",
+            "steps",
+        )
+        self.report.insert(
+            "end",
+            "\nBridge never commits or pushes for you. Use the tabs above for the main workflow, "
+            "independent tools and recovery.\n",
+            "muted",
+        )
         self.report.configure(state="disabled")
+        self.clip = ""
+        self._set_recovery_visibility(False)
+
+    def show(self, text, state=None):
+        if not hasattr(self, "report"):
+            return
+        if not text and state is None:
+            self._show_empty_report()
+            return
+        key, first_line, second_line, tag = lifecycle_presentation(text, state)
+        self.report.configure(state="normal")
+        self.report.delete("1.0", "end")
+        self.report.insert("end", first_line + "\n", tag)
+        self.report.insert("end", second_line + "\n", tag)
+        self.report.insert("end", "─" * 72 + "\n", "report_divider")
+        self.report.insert("end", text.rstrip() + "\n")
+        self.report.configure(state="disabled")
+        self._set_recovery_visibility(key in {"partial", "review", "recovery"})
+
+    def _set_recovery_visibility(self, visible):
+        if not hasattr(self, "recovery_bar"):
+            return
+        self.recovery_visible = bool(visible)
+        if self.recovery_visible:
+            if not self.recovery_bar.winfo_manager():
+                self.recovery_bar.pack(fill="x", pady=(8, 0))
+            self.direct_recover_button.configure(
+                state="disabled" if self.busy else "normal"
+            )
+        else:
+            self.recovery_bar.pack_forget()
+            self.direct_recover_button.configure(state="disabled")
 
     def copy_result(self):
         self.copy_text(self.clip)
@@ -387,6 +691,151 @@ class App:
             bridge.open_folder(self.output)
         except OSError as error:
             messagebox.showerror("Could not open folder", bridge.diagnostic(error))
+
+
+def repository_status(repo):
+    """Read the checkout's HEAD without opening a GitRuntime or mutation lock."""
+    if repo is None:
+        return (
+            "none", "",
+            "No repository selected — Select a project folder to enable repository actions.",
+        )
+    try:
+        git_dir = bridge.git_directory(repo)
+        head = (git_dir / "HEAD").read_text(encoding="ascii").strip()
+    except (bridge.Rejected, OSError, UnicodeError, ValueError):
+        return (
+            "not_git", "",
+            "Not a Git repository — Choose the project's top-level folder containing its .git marker.",
+        )
+    if head.startswith("ref: refs/heads/"):
+        branch = head.removeprefix("ref: refs/heads/")
+        if not branch or any(ord(char) < 32 for char in branch):
+            return (
+                "not_git", "",
+                "Not a Git repository — The selected folder has an invalid HEAD reference.",
+            )
+        if branch in {"main", "master"}:
+            return (
+                "protected", branch,
+                f"Branch: {branch} — Protected: Apply mission prepares a separate Candidate folder; "
+                "your checkout stays unchanged.",
+            )
+        if bridge.STAGE_BRANCH.fullmatch(branch):
+            return (
+                "stage", branch,
+                f"Branch: {branch} — Stage mode: Capture writes a Stage Snapshot; "
+                "Apply requires an APPLY-KEY.",
+            )
+        return (
+            "normal", branch,
+            f"Branch: {branch} — Direct apply branch: pause GitHub Desktop while Bridge runs.",
+        )
+    if re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", head):
+        return (
+            "detached", "",
+            "Detached HEAD — Switch to a local branch before starting repository operations.",
+        )
+    return (
+        "not_git", "",
+        "Not a Git repository — The selected folder has an unreadable or unsupported HEAD state.",
+    )
+
+
+def lifecycle_presentation(report, override=None):
+    """Prepare a human summary without modifying the technical report."""
+    normalized = " ".join(str(report).upper().replace("_", " ").split())
+    if override is not None:
+        key = override
+    elif (
+        "RESTORATION COULD NOT BE VERIFIED" in normalized
+        or "RESTORE FAILED" in normalized
+        or "PARTIAL" in normalized
+    ):
+        key = "partial"
+    elif (
+        "REVIEW REQUIRED" in normalized
+        or "MANUAL REVIEW" in normalized
+        or "COULD NOT CONFIRM THE RESULT" in normalized
+        or "BRIDGE COULD NOT CONFIRM" in normalized
+    ):
+        key = "review"
+    elif "RECOVERY REQUIRED" in normalized or "CLEANUP PENDING" in normalized:
+        key = "recovery"
+    elif (
+        normalized.startswith("REJECTED")
+        or "SYNC BLOCKED" in normalized
+        or "CAPTURE REJECTED" in normalized
+        or "BAD EXCHANGE" in normalized
+        or "THE SNAPSHOT COULD NOT BE READ" in normalized
+    ):
+        key = "rejected"
+    else:
+        key = "success"
+
+    if key == "busy":
+        return (
+            key,
+            "Busy / Working — Bridge is performing the requested operation.",
+            "Keep editors and GitHub Desktop paused; the window cannot close until Bridge finishes safely.",
+            "banner_busy",
+        )
+    if key == "partial":
+        return (
+            key,
+            "Partial — Restoration could not be verified; leave your checkout and private backup in place.",
+            "Click Copy result for your specialist, then use Recover Candidates before committing or retrying.",
+            "banner_partial",
+        )
+    if key == "review":
+        return (
+            key,
+            "Review required — Recovery or verification needs manual review; no commit message is suggested.",
+            "Keep the checkout and backup intact, share Copy result with your specialist, and use Recover Candidates.",
+            "banner_review",
+        )
+    if key == "recovery":
+        return (
+            key,
+            "Recovery required / Cleanup pending — Finish the pending recovery before another commit or capture.",
+            "Run Recover Candidates now and keep the checkout unchanged until the report confirms a safe state.",
+            "banner_recovery",
+        )
+    if key == "rejected":
+        if "DIRTY" in normalized or "UNCOMMITTED" in normalized:
+            advice = "Commit or stash existing changes in GitHub Desktop, then retry."
+        elif "BRANCH" in normalized or "DETACHED HEAD" in normalized:
+            advice = "Switch to the required local branch, click Refresh, and retry."
+        elif "SNAPSHOT" in normalized or "NO ROOT" in normalized:
+            advice = "Capture a fresh Snapshot from the current repository and select that ZIP."
+        else:
+            advice = "Resolve the precondition described in the technical report, then retry."
+        return (
+            key,
+            "Rejected — Bridge stopped safely before making the requested repository changes.",
+            advice,
+            "banner_rejected",
+        )
+
+    if "CANDIDATE" in normalized:
+        succeeded = "A Candidate is ready for owner review."
+        next_step = "Open Candidate folder, inspect its changes in GitHub Desktop, and commit only after review."
+    elif "APPLIED AND VERIFIED" in normalized or "CONTINUATION READY" in normalized:
+        succeeded = "The mission changes were applied and verified."
+        next_step = "Review the result in GitHub Desktop, copy the commit message, then commit deliberately."
+    elif "SYNC" in normalized and ("UP TO DATE" in normalized or "SYNCED" in normalized):
+        succeeded = "Repository synchronization completed."
+        next_step = "Review the branch in GitHub Desktop, then capture a fresh Snapshot for the next handoff."
+    elif "SNAPSHOT" in normalized and ("SAVED" in normalized or "COMPLETE" in normalized):
+        succeeded = "The Snapshot was saved or verified."
+        next_step = "Open the capture folder, review the tracked contents, and share the ZIP with your specialist."
+    elif "EXCHANGE" in normalized:
+        succeeded = "The Exchange request finished."
+        next_step = "Review the returned answer and saved output before using any of its results."
+    else:
+        succeeded = "The requested operation completed."
+        next_step = "Review the technical report and choose the next action deliberately."
+    return "success", f"Success / Ready — {succeeded}", next_step, "banner_success"
 
 
 def rejection(error):
