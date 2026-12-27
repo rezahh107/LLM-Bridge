@@ -133,6 +133,32 @@ class NativeTkUI(unittest.TestCase):
             self.assertTrue(button.instate(["!disabled"]))
         self.assertIn("How the handoff loop works", self.interface.report.get("1.0", "end"))
 
+    def test_detached_repository_can_be_refreshed_after_a_branch_switch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            head = repo / ".git" / "HEAD"
+            head.write_text("a" * 40 + "\n", encoding="ascii")
+            self.interface.repo = repo
+            self.interface._update_repository_context()
+            self.interface._update_action_states()
+            self.assertIn("Detached HEAD", self.interface.branch_status.get())
+            self.assertTrue(self.interface.refresh_button.instate(["!disabled"]))
+            for button in (
+                self.interface.sync_button, self.interface.capture_button,
+                self.interface.apply_button, self.interface.patch_button,
+            ):
+                self.assertTrue(button.instate(["disabled"]))
+            head.write_text("ref: refs/heads/feature/recovered\n", encoding="ascii")
+            self.interface.refresh()
+            self.window.update()
+            self.assertIn("feature/recovered", self.interface.branch_status.get())
+            for button in (
+                self.interface.sync_button, self.interface.capture_button,
+                self.interface.apply_button, self.interface.patch_button,
+            ):
+                self.assertTrue(button.instate(["!disabled"]))
+
     def test_copy_result_excludes_the_visual_summary_banner(self):
         technical = "Applied and verified 1 changes\nchanged.txt"
         self.interface.results.put((technical, "", None))

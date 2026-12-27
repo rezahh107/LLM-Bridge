@@ -263,7 +263,14 @@ class App:
         self.show(f"Repository status refreshed.\n{self.branch_status.get()}")
 
     def _has_repository(self):
-        """Return repository validity only; recovery is an independent UI action lock."""
+        """Return Git repository validity, including a detached checkout."""
+        if self.repo is None:
+            return False
+        kind, _branch, _message = repository_status(self.repo)
+        return kind not in {"none", "not_git"}
+
+    def _has_operational_branch(self):
+        """A local branch is required for repository operations, but not for Refresh."""
         if self.repo is None:
             return False
         kind, _branch, _message = repository_status(self.repo)
@@ -290,12 +297,15 @@ class App:
             self.direct_recover_button.configure(state="disabled")
             return
         self.select_button.configure(state="normal")
-        repo_ready = self._has_repository() and not self.recovery_locked
+        repository_selected = self._has_repository() and not self.recovery_locked
+        branch_ready = self._has_operational_branch() and not self.recovery_locked
         for button in (
             self.sync_button, self.capture_button, self.apply_button, self.patch_button,
         ):
-            button.configure(state="normal" if repo_ready else "disabled")
-        self.refresh_button.configure(state="normal" if repo_ready else "disabled")
+            button.configure(state="normal" if branch_ready else "disabled")
+        self.refresh_button.configure(
+            state="normal" if repository_selected else "disabled"
+        )
         for button in (self.recover_button, self.inspect_button, self.exchange_button):
             button.configure(state="normal")
         self.direct_recover_button.configure(
@@ -328,7 +338,7 @@ class App:
             )
 
     def sync(self):
-        if self._has_repository():
+        if self._has_operational_branch():
             self.launch(self.sync_result, self.repo)
 
     @staticmethod
@@ -343,7 +353,7 @@ class App:
         return with_notices(f"{report}\n\nSync · {repo.name}", notices), "", None
 
     def capture(self):
-        if not self._has_repository():
+        if not self._has_operational_branch():
             return
         if stage_branch(self.repo):
             folder = filedialog.askdirectory(
@@ -367,7 +377,7 @@ class App:
         self.use_mission(self.patch_result)
 
     def use_mission(self, operation, stage=None):
-        if not self._has_repository():
+        if not self._has_operational_branch():
             return
         selected = filedialog.askopenfilename(
             title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")]
