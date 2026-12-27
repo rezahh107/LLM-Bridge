@@ -581,7 +581,7 @@ class App:
         if self.busy:
             return
         self.busy = True
-        self.recovery_in_flight = self.recovery_attempt
+        self.recovery_in_flight = bool(getattr(self, "recovery_attempt", False))
         self.recovery_attempt = False
         self.clear_result()
         for button in [*self.buttons, getattr(self, "refresh_button", None),
