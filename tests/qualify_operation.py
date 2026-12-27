@@ -71,7 +71,12 @@ def gui_operation(gui, path=None, *, apply=False, sync=False, button=None):
     interface.copy.invoke()
     copied = window.clipboard_get().replace("\r\n", "\n")
     assert copied == technical, "Copy result must contain the clean technical report only"
-    assert copied in report, "The copied technical report must remain visible below the UI banner"
+    separator = "─" * 72 + "\n"
+    sections = report.split(separator, 1)
+    assert len(sections) == 2, "The report must show its summary banner and technical section separately"
+    assert sections[1].strip() == technical.strip(), (
+        "The visible technical section must match the clipboard payload apart from display-only edge whitespace"
+    )
     assert not any(marker in copied for marker in (
         "Success / Ready", "Busy / Working", "Rejected —",
         "Partial —", "Review required —", "Recovery required / Cleanup pending",
