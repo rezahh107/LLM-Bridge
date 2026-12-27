@@ -2,8 +2,12 @@
 import os
 from pathlib import Path
 import tempfile
-import tkinter as tk
 import unittest
+
+try:
+    import tkinter as tk
+except ImportError:  # Tk is optional on headless Unix Python builds.
+    tk = None
 
 import app
 from scripts import release_package
@@ -14,7 +18,8 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 TK_REQUIRED = unittest.skipUnless(
-    os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display"
+    os.environ.get("BRIDGE_TEST_TK") == "1" and tk is not None,
+    "requires a Tk display",
 )
 
 
