@@ -71,6 +71,14 @@ class RepositoryStatus(unittest.TestCase):
 
 
 class OfflineGuidePackaging(unittest.TestCase):
+    def test_recovery_is_not_complete_is_never_presented_as_success(self):
+        key, first, second, tag = app.lifecycle_presentation(
+            "Recovery is not complete. The parts below need another attempt."
+        )
+        self.assertEqual(key, "recovery")
+        self.assertIn("Recovery required", first)
+        self.assertEqual(tag, "banner_recovery")
+
     def test_guide_exists_and_is_in_both_packaging_inventories(self):
         guide = ROOT / "QUICK_GUIDE.html"
         self.assertTrue(guide.is_file())
@@ -138,7 +146,10 @@ class NativeTkUI(unittest.TestCase):
                 self.window.update()
                 self.assertTrue(self.interface.recovery_bar.winfo_manager())
                 self.assertTrue(self.interface.direct_recover_button.instate(["!disabled"]))
-        self.interface.show("Capture completed successfully.")
+        self.interface.recovery_in_flight = True
+        self.interface.results.put(("Nothing needs recovery. No Candidate is recorded.", "", None))
+        self.interface.poll()
+        self.assertFalse(self.interface.recovery_locked)
         self.assertFalse(self.interface.recovery_bar.winfo_manager())
         self.assertTrue(self.interface.direct_recover_button.instate(["disabled"]))
 
@@ -171,14 +182,6 @@ class NativeTkUI(unittest.TestCase):
                 self.interface.apply_button, self.interface.patch_button,
             ):
                 self.assertTrue(button.instate(["!disabled"]))
-
-    def test_recovery_is_not_complete_is_never_presented_as_success(self):
-        key, first, second, tag = app.lifecycle_presentation(
-            "Recovery is not complete. The parts below need another attempt."
-        )
-        self.assertEqual(key, "recovery")
-        self.assertIn("Recovery required", first)
-        self.assertEqual(tag, "banner_recovery")
 
     def test_permission_dialog_default_focus_and_escape_refusal(self):
         seen = {}
