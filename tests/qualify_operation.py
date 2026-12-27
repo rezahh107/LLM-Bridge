@@ -67,8 +67,15 @@ def gui_operation(gui, path=None, *, apply=False, sync=False, button=None):
     assert not interface.busy, "Packaged GUI did not finish in time"
     assert all(b.instate(["!disabled"]) for b in interface.buttons)
     report = interface.report.get("1.0", "end").strip()
+    technical = interface.clip.replace("\r\n", "\n")
     interface.copy.invoke()
-    assert window.clipboard_get().replace("\r\n", "\n") == report
+    copied = window.clipboard_get().replace("\r\n", "\n")
+    assert copied == technical, "Copy result must contain the clean technical report only"
+    assert copied in report, "The copied technical report must remain visible below the UI banner"
+    assert not any(marker in copied for marker in (
+        "Success / Ready", "Busy / Working", "Rejected —",
+        "Partial —", "Review required —", "Recovery required / Cleanup pending",
+    )), "A presentation-only lifecycle banner leaked into Copy result"
     return report
 
 
