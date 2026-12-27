@@ -166,6 +166,7 @@ class NativeTkUI(unittest.TestCase):
             self.window.update()
             self.assertTrue(self.interface.recovery_locked)
             self.assertTrue(self.interface.recovery_bar.winfo_manager())
+            self.assertTrue(self.interface._has_repository())
             for button in (
                 self.interface.sync_button, self.interface.capture_button,
                 self.interface.apply_button, self.interface.patch_button,
