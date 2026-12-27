@@ -109,8 +109,10 @@ class NativeTkUI(unittest.TestCase):
         self.window.update()
 
     def test_two_tabs_keep_labels_and_disable_repo_actions(self):
-        tabs = [self.window.nametowidget(tab).cget("text")
-                for tab in self.interface.notebook.tabs()]
+        tabs = [
+            self.interface.notebook.tab(tab, "text")
+            for tab in self.interface.notebook.tabs()
+        ]
         self.assertEqual(tabs, ["Main Workflow", "More Tools & Recovery"])
         self.assertEqual(
             [button.cget("text") for button in self.interface.buttons],
