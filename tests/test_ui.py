@@ -71,6 +71,15 @@ class RepositoryStatus(unittest.TestCase):
 
 
 class OfflineGuidePackaging(unittest.TestCase):
+    def test_thread_start_failure_is_rejected_without_a_recovery_lock(self):
+        key, first, second, tag = app.lifecycle_presentation(
+            "Bridge could not confirm the result because the operation thread did not start. "
+            "No repository operation was started."
+        )
+        self.assertEqual(key, "rejected")
+        self.assertIn("Rejected", first)
+        self.assertEqual(tag, "banner_rejected")
+
     def test_recovery_is_not_complete_is_never_presented_as_success(self):
         key, first, second, tag = app.lifecycle_presentation(
             "Recovery is not complete. The parts below need another attempt."

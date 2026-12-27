@@ -602,7 +602,13 @@ class App:
         try:
             threading.Thread(target=worker, name="bridge-operation", daemon=False).start()
         except Exception as error:
-            self.results.put((uncertain_failure(error), "", None))
+            # Thread.start failed synchronously: the operation callable never ran.
+            report = (
+                "Bridge could not confirm the result because the operation thread did not start. "
+                "No repository operation was started and no project files were changed.\n"
+                + bridge.diagnostic(error)
+            )
+            self.results.put((report, "", None))
 
     def poll(self):
         try:
@@ -780,6 +786,8 @@ def lifecycle_presentation(report, override=None):
         or "PARTIAL" in normalized
     ):
         key = "partial"
+    elif "OPERATION THREAD DID NOT START" in normalized:
+        key = "rejected"
     elif (
         "REVIEW REQUIRED" in normalized
         or "MANUAL REVIEW" in normalized
