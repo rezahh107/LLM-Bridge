@@ -126,6 +126,39 @@ class Verdicts(StageCase):
         found = self.check()
         self.assertEqual((found["result"], found["eol_only"]), ("MATCH", True))
 
+    def test_stat_cached_unattributed_crlf_capture_rejected_until_attributes_set(self):
+        import time
+
+        self.commit({".gitattributes": None}, "no attributes")
+        git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.push()
+        text_paths = ("a.txt", "keep.txt", "folder/gone.txt", ".github/workflows/ci.yml")
+        self.assertFalse((self.repo / ".gitattributes").exists())
+        for path in text_paths:
+            (self.repo / path).unlink()
+        git(self.repo, "-c", "core.autocrlf=true", "checkout", "--", ".")
+        older = time.time() - 10
+        for path in (*text_paths, "folder/data.bin"):
+            os.utime(self.repo / path, (older, older))
+        git(self.repo, "-c", "core.autocrlf=true", "status")
+        crlf_out = self.out / "crlf"
+        fixed_out = self.out / "fixed"
+        crlf_out.mkdir()
+        fixed_out.mkdir()
+        with bridge.GitRuntime() as runtime:
+            with self.assertRaises(bridge.Rejected) as caught:
+                stage_lifecycle.capture(self.repo, crlf_out, runtime=runtime)
+            message = str(caught.exception)
+            self.assertIn("4 tracked files have CRLF line endings", message)
+            self.assertIn("'.github/workflows/ci.yml', 'a.txt', 'folder/gone.txt' and 1 more", message)
+            self.assertIn(".gitattributes", message)
+
+            attributes = self.repo / ".git/info/attributes"
+            attributes.parent.mkdir(exist_ok=True)
+            attributes.write_text("* text=auto eol=lf\n", encoding="utf-8")
+            result = stage_lifecycle.capture(self.repo, fixed_out, runtime=runtime)
+        self.assertTrue(result.path.is_file())
+
     def merge_main(self, change=None):
         git(self.repo, "fetch", "-q", "origin")
         git(self.repo, "merge", "-q", "--no-commit", "--no-ff", "origin/main")

@@ -643,6 +643,32 @@ def read_tree(repo, paths):
     return files
 
 
+def _all_crlf_only_mismatches(root, mismatched):
+    total = 0
+    for path, exp_oid, _ in mismatched:
+        if len(exp_oid) == 40:
+            algorithm = "sha1"
+        elif len(exp_oid) == 64:
+            algorithm = "sha256"
+        else:
+            return False
+        try:
+            full = target(root, path)
+            info = file_info(full)
+            if info is None or not stat.S_ISREG(info.st_mode) or total + info.st_size > LIMIT:
+                return False
+            with full.open("rb") as stream:
+                data = stream.read(LIMIT - total + 1)
+        except (Rejected, OSError):
+            return False
+        total += len(data)
+        if total > LIMIT or b"\r\n" not in data:
+            return False
+        if git_blob(data.replace(b"\r\n", b"\n"), algorithm) != exp_oid:
+            return False
+    return True
+
+
 def verify_index_bytes(repo, index, *, runtime=None, profile="read-only"):
     def run(*args, **kwargs):
         return git(repo, *args, runtime=runtime, profile=profile, **kwargs)
@@ -660,8 +686,32 @@ def verify_index_bytes(repo, index, *, runtime=None, profile="read-only"):
     if paths:
         actual = run("hash-object", "--stdin-paths",
                      input_data="".join(f"{p}\n" for p in paths).encode()).decode().splitlines()
-        if actual != expected:
+        if len(actual) != len(expected):
             raise Rejected("Tracked files differ from the index. Preserve your changes first.")
+        mismatched = sorted(
+            ((path, exp_oid, act_oid)
+             for path, exp_oid, act_oid in zip(paths, expected, actual)
+             if act_oid != exp_oid),
+            key=lambda item: item[0],
+        )
+        if mismatched:
+            mismatched_paths = [path for path, _, _ in mismatched]
+            shown = ", ".join(repr(path) for path in mismatched_paths[:3])
+            if len(mismatched_paths) > 3:
+                shown += f" and {len(mismatched_paths) - 3} more"
+            count = len(mismatched)
+            if _all_crlf_only_mismatches(Path(repo), mismatched):
+                subject = "tracked file has" if count == 1 else "tracked files have"
+                raise Rejected(
+                    f"{count} {subject} CRLF line endings in the working tree while the Git index stores LF blobs "
+                    f"({shown}). git status and GitHub Desktop can appear clean when the index stat cache matches. "
+                    "Add a repository .gitattributes rule (such as `* text=auto eol=lf`) or re-check out "
+                    "tracked files as LF with `core.autocrlf=false`."
+                )
+            label = "file" if count == 1 else "files"
+            raise Rejected(
+                f"Tracked files differ from the index. Preserve your changes first. ({count} {label}: {shown})"
+            )
 
 
 def json_object(pairs):

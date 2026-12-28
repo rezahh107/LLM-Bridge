@@ -519,6 +519,85 @@ class Exchange(unittest.TestCase):
         self.apply()
         self.assertEqual((self.repo / "README.md").read_bytes(), b"Verify a new workflow.\n")
 
+    def test_stat_cached_unattributed_crlf_checkout_reports_eol_diagnostics(self):
+        import app
+
+        repo = self.directory / "crlf-repo"
+        repo.mkdir()
+        text_files = {
+            "AGENTS.md": b"Line 1\nLine 2\n",
+            "README.md": b"Readme line 1\nReadme line 2\n",
+            "index.php": b"<?php\necho 'hi';\n",
+            "z.txt": b"last\nfile\n",
+        }
+        binary_data = b"\x00\x01\n\xff"
+        for path, data in text_files.items():
+            put(repo, path, data)
+        put(repo, "bin.dat", binary_data)
+
+        def rgit(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(repo), "-c", "user.name=Bridge Test",
+                 "-c", "user.email=bridge@example.invalid", *QUIET, *args],
+            )
+
+        rgit("init", "-q", "--template=", "-b", "mission")
+        rgit("config", "core.autocrlf", "false")
+        rgit("add", "-A")
+        rgit("commit", "-qm", "base")
+        rgit("remote", "add", "origin", "https://example.invalid/repo.git")
+        self.assertFalse((repo / ".gitattributes").exists())
+
+        for path in (*text_files, "bin.dat"):
+            (repo / path).unlink()
+        rgit("-c", "core.autocrlf=true", "checkout", "--", ".")
+        for path in text_files:
+            self.assertIn(b"\r\n", (repo / path).read_bytes())
+        self.assertEqual((repo / "bin.dat").read_bytes(), binary_data)
+
+        older = time.time() - 10
+        for path in (*text_files, "bin.dat"):
+            os.utime(repo / path, (older, older))
+        rgit("-c", "core.autocrlf=true", "status")
+        self.assertEqual(rgit("-c", "core.autocrlf=true", "diff-files"), b"")
+
+        with bridge.GitRuntime() as runtime:
+            status = runtime.execute(("status", "--porcelain=v1", "-z"), cwd=repo)
+            self.assertEqual(status.stdout, b"")
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.snapshot(repo, self.directory / "crlf-snap.zip", runtime=runtime)
+        message = str(caught.exception)
+        self.assertIn("4 tracked files have CRLF line endings", message)
+        self.assertIn("'AGENTS.md', 'README.md', 'index.php' and 1 more", message)
+        self.assertIn(".gitattributes", message)
+        self.assertIn("core.autocrlf=false", message)
+        self.assertIn("git status", message)
+        self.assertIn("GitHub Desktop", message)
+        self.assertNotIn("bin.dat", message)
+        self.assertNotIn(str(repo), message)
+        self.assertIsNone(app.REVIEW_MARKS.search(message))
+        self.assertIsNone(app.CLEANUP_MARKS.search(message))
+
+    def test_stat_masked_same_size_edit_reports_tracked_path(self):
+        readme = self.repo / "README.md"
+        older = time.time() - 10
+        os.utime(readme, (older, older))
+        self.git("status")
+        original = readme.read_bytes()
+        st = readme.stat()
+        mutated = (b"X" if original[0:1] != b"X" else b"Y") + original[1:]
+        self.assertEqual(len(mutated), len(original))
+        readme.write_bytes(mutated)
+        os.utime(readme, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        with bridge.GitRuntime() as runtime:
+            _, index, _ = bridge.git_state(self.repo, clean=True, runtime=runtime)
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.verify_index_bytes(self.repo, index, runtime=runtime)
+        message = str(caught.exception)
+        self.assertIn("Tracked files differ from the index. Preserve your changes first.", message)
+        self.assertIn("(1 file: 'README.md')", message)
+
     def test_linked_path_rejected(self):
         self.prepare()
         self.changes()

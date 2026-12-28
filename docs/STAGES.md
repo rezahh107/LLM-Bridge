@@ -132,5 +132,5 @@ A classic Snapshot of another branch has the extra field `unpushed: true` if HEA
 
 - Stages need a repository with SHA-1 commit identifiers and a remote named `origin` with the branch `main`.
 - Bridge recognizes tokens of GitHub, AWS and Slack, JSON Web Tokens and private keys in every part of a Snapshot and in the files of a mission, and warns about them. An exchange refuses to send such a Snapshot. Passwords in a URL and forms such as `password=` are not recognized on purpose, because ordinary code and tests are full of them. Bridge cannot find every secret. Review a Snapshot before you share it.
-- Line-ending rules must be in `.gitattributes`. If only `core.autocrlf` converts a file, Bridge reports it as an uncommitted change, as in earlier versions.
+- Line-ending rules must be in `.gitattributes`. If only `core.autocrlf` converts a file to CRLF in the working tree without a repository `.gitattributes` rule, Bridge rejects the checkout during byte verification (even when Git's index stat cache makes `git status` appear clean) and reports the affected CRLF paths.
 - The record is local. A new clone starts without it.

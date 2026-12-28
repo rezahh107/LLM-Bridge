@@ -170,6 +170,10 @@ REJECTED_MARKS = re.compile(
     r"The Snapshot could not be read\.|Mission Candidate was not created)")
 EXCHANGE_STATUS = re.compile(r"(?m)^Exchange (\w+)\.")
 REJECTION_GUIDANCE = (
+    (r"CRLF line endings|line-ending policy|\.gitattributes",
+     "Windows line-ending conversion differs from the repository's .gitattributes rules, so GitHub "
+     "Desktop may show no changes. Share Copy result with your specialist to add .gitattributes rules "
+     "or normalize tracked files to LF, then try again."),
     (r"uncommitted|dirty|Preserve|differ from the index",
      "Commit or stash your changes in GitHub Desktop, then try again."),
     (r"differs|HEAD_MISMATCH|newer|stale|fresh snapshot|matching",

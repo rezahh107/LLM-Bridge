@@ -222,6 +222,32 @@ class ResultSummary(unittest.TestCase):
         self.assertIn("Commit or stash", rejected.line2)
         self.assertTrue(app.classify_result("Apply mission", PAYLOADS["success"], commit=True).line2.startswith("Next:"))
 
+    def test_crlf_rejection_maps_to_line_ending_guidance_without_review_lock(self):
+        crlf_detail = (
+            "4 tracked files have CRLF line endings in the working tree while the Git index stores LF blobs "
+            "('AGENTS.md', 'README.md', 'index.php' and 1 more). git status and GitHub Desktop can appear "
+            "clean when the index stat cache matches. Add a repository .gitattributes rule (such as "
+            "`* text=auto eol=lf`) or re-check out tracked files as LF with `core.autocrlf=false`."
+        )
+        for action, report in (
+            ("Capture for specialist", f"Capture rejected for repo. {crlf_detail}"),
+            ("Apply mission", f"Rejected: {crlf_detail}"),
+        ):
+            with self.subTest(action=action):
+                outcome = app.classify_result(action, report)
+                self.assertEqual(outcome.state, "rejected")
+                self.assertIn(".gitattributes", outcome.line2)
+                self.assertNotIn("Commit or stash", outcome.line2)
+                self.assertIsNone(app.REVIEW_MARKS.search(report))
+                self.assertIsNone(app.CLEANUP_MARKS.search(report))
+                self.assertIsNone(app.DIRECT_BLOCK.search(report))
+        content_mismatch = (
+            "Rejected: Tracked files differ from the index. Preserve your changes first. (1 file: 'README.md')"
+        )
+        outcome = app.classify_result("Apply mission", content_mismatch)
+        self.assertEqual(outcome.state, "rejected")
+        self.assertIn("Commit or stash", outcome.line2)
+
     def test_more_real_messages_are_not_mistaken_for_success(self):
         for action, report, state in (
                 ("Apply mission", "ROLLED_BACK: x\nContinuation READY. Resolve it.", "rejected"),
