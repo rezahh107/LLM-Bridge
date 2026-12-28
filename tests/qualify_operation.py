@@ -37,6 +37,9 @@ def start_gui(stable, repo):
     import tkinter as tk
     import app
 
+    # The module under test must be the one that was packaged, with its own Quick Guide.
+    assert Path(app.__file__).resolve().parent == Path(stable).resolve(), app.__file__
+    assert app.guide_path() == Path(stable).resolve() / "QUICK_GUIDE.html" and app.guide_path().is_file()
     window = tk.Tk()
     interface = app.App(window)
     with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
@@ -66,9 +69,13 @@ def gui_operation(gui, path=None, *, apply=False, sync=False, button=None):
         time.sleep(0.02)
     assert not interface.busy, "Packaged GUI did not finish in time"
     assert all(b.instate(["!disabled"]) for b in interface.buttons)
-    report = interface.report.get("1.0", "end").strip()
+    report = interface.technical_report().strip()
+    # The summary banner sits above the technical report and must never be part of Copy result.
+    assert report and interface.report.get("1.0", "end").strip().endswith(report)
     interface.copy.invoke()
-    assert window.clipboard_get().replace("\r\n", "\n") == report
+    copied = window.clipboard_get().replace("\r\n", "\n")
+    assert copied == report
+    assert interface.banner is not None and not any(line in copied for line in interface.banner)
     return report
 
 
@@ -116,6 +123,168 @@ def candidate_rounds(lab, owner, repo, gui):
           "both committed; main and its checkout unchanged")
 
 
+def wait_for(gui, seconds=90):
+    _, window, interface = gui
+    deadline = time.monotonic() + seconds
+    while interface.busy and time.monotonic() < deadline:
+        window.update()
+        time.sleep(0.02)
+    assert not interface.busy, "Packaged GUI did not finish in time"
+    window.update()
+
+
+def recovery_lifecycle(lab, owner, gui):
+    """Real core, packaged window: a direct apply needs review, stays locked, and is released by evidence."""
+    app, window, interface = gui
+    repo = lab / "recovery" / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "--template=", "-b", "recovery-lab")
+    git(repo, "config", "core.autocrlf", "false")
+    (repo / "bin").write_bytes(b"first\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "Base")
+    snap, work, mission = (lab / "recovery" / name for name in ("snapshot.zip", "work", "mission.zip"))
+    cli(owner, "snapshot", repo, snap)
+    cli(owner, "unpack", snap, work)
+    (work / "bin").write_bytes(b"second\n")
+    cli(owner, "mission", snap, work, "Recovery lab", mission)
+    with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+        interface.select()
+    window.update()
+    actions = [b for b in interface.buttons if b.cget("text") in (
+        "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate")]
+    assert len(actions) == 4 and all(b.instate(["!disabled"]) for b in actions)
+    # The verification record cannot be written, so the apply ends as REVIEW_REQUIRED. Nothing else
+    # is left behind in the recovery slot, which is what a later recovery has to work with.
+    with patch.object(app.bridge, "finish_recovery", return_value=app.bridge.Readiness.REVIEW_REQUIRED), \
+            patch.object(app.filedialog, "askopenfilename", return_value=str(mission)):
+        interface.receive()
+        wait_for(gui)
+    assert "REVIEW_REQUIRED" in interface.clip and interface.lifecycle == "review", interface.clip
+    assert interface.recovery_locked and interface.recovery_shown
+    assert all(b.instate(["disabled"]) for b in actions)
+    assert interface.copy_commit.instate(["disabled"]) and interface.commit_message == ""
+    assert (repo / "bin").read_bytes() == b"second\n"
+    # A fresh window after restart must still detect the durable on-disk recovery slot and stay locked.
+    restarted_window = app.tk.Tk()
+    try:
+        restarted = app.App(restarted_window)
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            restarted.select()
+        restarted_window.update()
+        assert restarted.recovery_locked and restarted.recovery_shown
+        restarted_actions = [b for b in restarted.buttons if b.cget("text") in (
+            "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate")]
+        assert all(b.instate(["disabled"]) for b in restarted_actions)
+        if restarted.poll_job is not None:
+            restarted_window.after_cancel(restarted.poll_job)
+    finally:
+        restarted_window.destroy()
+    # The core cannot prove the original state, so recovery is incomplete and the lock stays.
+    interface.recovery_button.invoke()
+    wait_for(gui)
+    assert interface.recovery_locked and interface.recovery_shown
+    assert all(b.instate(["disabled"]) for b in actions)
+    assert interface.lifecycle in ("review", "recovery"), interface.lifecycle
+    # The Owner discards the changes in GitHub Desktop. Only now can recovery be proven complete.
+    git(repo, "reset", "--hard", "-q")
+    assert (repo / "bin").read_bytes() == b"first\n"
+    interface.recovery_button.invoke()
+    wait_for(gui)
+    assert not interface.recovery_locked and not interface.recovery_shown, interface.clip
+    assert all(b.instate(["!disabled"]) for b in actions)
+    # Packaged write-ahead external-effect durability: hard-killed subprocess leaves in_flight record;
+    # fresh packaged App converts it to unknown, blocks literal & $ref retries from clone_b, and reconciles cleanly.
+    stable_dir = Path(app.__file__).resolve().parent
+    clone_a = lab / "ext-clone-a"
+    clone_b = lab / "ext-clone-b"
+    other = lab / "ext-other"
+    for target_repo, origin_url in (
+            (clone_a, "https://github.com/Owner/Repo.git"),
+            (clone_b, "git@github.com:Owner/Repo.git"),
+            (other, "https://github.com/Owner/Other.git")):
+        target_repo.mkdir(parents=True, exist_ok=True)
+        git(target_repo, "init", "-q", "--template=", "-b", "stage/ABC-STG-001")
+        git(target_repo, "remote", "add", "origin", origin_url)
+    sentinel = lab / "ext-remote-pr.done"
+    child_code = (
+        "import os, sys, tkinter as tk\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        f"sys.path.insert(0, {str(stable_dir)!r})\n"
+        "os.environ['LLM_BRIDGE_STATE_DIR'] = sys.argv[1]\n"
+        "import app\n"
+        "repo = Path(sys.argv[2])\n"
+        "sentinel = Path(sys.argv[3])\n"
+        "w = tk.Tk()\n"
+        "ui = app.App(w)\n"
+        "ui.repo = repo\n"
+        "ui.refresh_context()\n"
+        "c = SimpleNamespace(name='c1', op='git.candidate', args={'mission': 'm.zip'})\n"
+        "p = SimpleNamespace(name='pr1', op='github.write', args={'stage_id': {'$ref': 'c1.output.stage_id'}, 'base': 'main'})\n"
+        "req = SimpleNamespace(steps=(c, p), effects=(c, p))\n"
+        "approval = app.ExchangeApproval('qual-tok', id(req), frozenset({'c1', 'pr1'}))\n"
+        "ui._approvals['qual-tok'] = approval\n"
+        "def boom(*_a):\n"
+        "    st = app.load_external_effects()\n"
+        "    assert st.healthy and len(st.effects) == 2 and all(e.status == 'in_flight' for e in st.effects)\n"
+        "    sentinel.write_text('PR_CREATED', encoding='utf-8')\n"
+        "    print('READY', flush=True)\n"
+        "    sys.stdin.read()\n"
+        "ui.launch(boom, req, repo, repo.parent, frozenset({'c1', 'pr1'}), action='Run Exchange', approval=approval)\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, os.environ["LLM_BRIDGE_STATE_DIR"], str(clone_a), str(sentinel)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "READY", proc.stderr.read()
+        assert sentinel.is_file()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
+    class FakeStep:
+        def __init__(self, name, op, args):
+            self.name, self.op, self.args = name, op, args
+
+    class FakeReq:
+        def __init__(self, steps):
+            self.steps = steps
+
+    literal_pr = FakeReq([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
+    chained_pr = FakeReq([
+        FakeStep("c1", "git.candidate", {"mission": "m.zip"}),
+        FakeStep("pr1", "github.write", {"stage_id": {"$ref": "c1.output.stage_id"}, "base": "main"}),
+    ])
+    w_ext = app.tk.Tk()
+    try:
+        ext_restarted = app.App(w_ext)
+        w_ext.update()
+        assert ext_restarted.external_shown and len(ext_restarted.external_store.effects) == 2
+        assert all(e.status == "unknown" for e in ext_restarted.external_store.effects)
+        assert all(app.INTERRUPTED_NOTE in e.guidance for e in ext_restarted.external_store.effects)
+        assert app.check_external_retry_block(literal_pr, clone_b, frozenset({"w"})) is not None
+        assert app.check_external_retry_block(chained_pr, clone_b, frozenset({"c1", "pr1"})) is not None
+        assert app.check_external_retry_block(literal_pr, other, frozenset({"w"})) is None
+        pr_eff = next(e for e in ext_restarted.external_store.effects if e.domain == "github_pr")
+        assert ext_restarted.acknowledge_external(pr_eff.effect_id, pr_eff.target)
+        assert [e.domain for e in ext_restarted.external_store.effects] == ["local_git_ref"]
+        cand_eff = ext_restarted.external_store.effects[0]
+        assert ext_restarted.acknowledge_external(cand_eff.effect_id, cand_eff.target)
+        assert not ext_restarted.external_shown
+        if ext_restarted.poll_job is not None:
+            w_ext.after_cancel(ext_restarted.poll_job)
+    finally:
+        w_ext.destroy()
+    print("Packaged GUI recovery: review lock, write-ahead crash recovery, cross-clone and $ref retry blocking verified")
+
+
 def qualify(package, commit, *, use_gui=False):
     with tempfile.TemporaryDirectory() as temp:
         lab = Path(temp).resolve()
@@ -157,7 +326,8 @@ def qualify(package, commit, *, use_gui=False):
             old_head = git(repo, "rev-parse", "HEAD")
             with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("controlled start failure")):
                 report = gui_operation(gui, sync=True)
-            assert "could not confirm" in report and "RuntimeError" in report
+            assert "did not start" in report and "RuntimeError" in report
+            assert "could not confirm the result" not in report
             assert git(repo, "rev-parse", "HEAD") == old_head
             assert read_files(repo) == expected | {"private/local": b"private"}
             (repo / "note").write_bytes(b"local edit")
@@ -261,6 +431,7 @@ def qualify(package, commit, *, use_gui=False):
             print(f"Round {number}: {head} -> {changed_head}; real Git and fresh capture verified")
         candidate_rounds(lab, owner, repo, gui)
         if gui:
+            recovery_lifecycle(lab, owner, gui)
             gui[1].destroy()
         assert owner.read_bytes() == original_tool
         with package.open("rb") as stream:

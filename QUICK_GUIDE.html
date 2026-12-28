@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Bridge — Quick Guide (60 seconds) / راهنمای سریع</title>
+<style>
+  /* Offline by design: no external fonts, scripts, images or links. Colors keep WCAG 2.2 AA:
+     text pairs >= 4.5:1, borders of boxes and controls and the focus ring >= 3:1. */
+  :root {
+    --bg: #ffffff; --text: #1b1b1b; --muted: #4a4a4a; --head: #0a2a55; --line: #5f6368; --focus: #0b57d0;
+    --btn: #0b3d91; --btn-text: #ffffff; --th-bg: #e8eef9;
+    --ok-bg: #e3f3e6; --ok-text: #0b3d17; --ok-line: #1e6b30;
+    --info-bg: #e1ecfa; --info-text: #0a2a55; --info-line: #2a5aa6;
+    --warn-bg: #fff1c9; --warn-text: #4d3300; --warn-line: #8a5a00;
+    --bad-bg: #fbd9d7; --bad-text: #6e0a0a; --bad-line: #9b1c1c;
+    --act-bg: #e6dcf7; --act-text: #2a0e5c; --act-line: #6b45b5;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.6; font-size: 1rem;
+         font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif; }
+  .lang[lang="fa"] { font-family: "Vazirmatn", "Vazir", "Segoe UI", Tahoma, "Noto Naskh Arabic", Arial, sans-serif; }
+  .wrap { max-width: 56rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+  .toggle { display: flex; gap: .5rem; justify-content: flex-end; padding: .5rem 0; }
+  .toggle[hidden] { display: none; }
+  button { font: inherit; padding: .4rem 1rem; color: var(--btn); background: var(--bg);
+           border: 2px solid var(--btn); border-radius: .4rem; cursor: pointer; }
+  button[aria-pressed="true"] { color: var(--btn-text); background: var(--btn); }
+  button:focus-visible, .scroll:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  h1 { color: var(--head); font-size: 1.6rem; margin: .5rem 0 1rem; }
+  h2 { color: var(--head); font-size: 1.2rem; margin: 1.8rem 0 .5rem; border-bottom: 2px solid var(--line); padding-bottom: .2rem; }
+  p, li, dd { max-width: 46rem; }
+  .muted { color: var(--muted); }
+  .box { border: 2px solid var(--line); border-radius: .5rem; padding: .6rem .9rem; margin: .8rem 0; }
+  .ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-line); }
+  .info { background: var(--info-bg); color: var(--info-text); border-color: var(--info-line); }
+  .warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-line); }
+  .bad { background: var(--bad-bg); color: var(--bad-text); border-color: var(--bad-line); }
+  .act { background: var(--act-bg); color: var(--act-text); border-color: var(--act-line); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 34rem; }
+  th, td { border: 1px solid var(--line); padding: .45rem .6rem; text-align: start; vertical-align: top; }
+  th { background: var(--th-bg); color: var(--head); }
+  .tag { display: inline-block; padding: 0 .5rem; border: 1px solid var(--line); border-radius: .75rem; font-weight: 600; white-space: nowrap; }
+  dt { font-weight: 700; color: var(--head); margin-top: .8rem; }
+  dd { margin: 0 0 0 0; margin-inline-start: 1.2rem; }
+  code, bdi.latin { font-family: Consolas, "Cascadia Mono", monospace; }
+  ol:lang(fa) { list-style-type: persian; }
+  .lang.off { display: none; }
+</style>
+<noscript><style>.lang.off { display: block; }</style></noscript>
+</head>
+<body>
+<div class="wrap">
+  <div class="toggle" id="toggle" role="group" aria-label="Language / زبان" hidden>
+    <button type="button" id="b-en" aria-pressed="true">English</button>
+    <button type="button" id="b-fa" aria-pressed="false">فارسی</button>
+  </div>
+
+  <main>
+  <!-- ===================================================== ENGLISH -->
+  <section class="lang" id="en" lang="en" dir="ltr">
+    <h1>LLM Bridge — Quick Guide (60 seconds)</h1>
+
+    <h2>1. Why LLM Bridge exists, and why it asks for a repository</h2>
+    <p>Your specialist (an AI assistant or a remote person) cannot open your GitHub repository. LLM Bridge moves project files between your computer and the specialist as ZIP files, and it checks everything before it changes anything.</p>
+    <p>It asks for your <strong>repository</strong> (the project folder that contains <code>.git</code>) because it must read the branch and the exact commit and files. That is how it proves that a returned mission matches your project, and refuses a stale or unsafe one. Nothing is uploaded. Bridge never commits or pushes on its own: you review and commit in GitHub Desktop. The one exception is an Exchange step that you explicitly allow.</p>
+
+    <h2>2. The workflow in 3 steps</h2>
+    <ol>
+      <li><strong>Select repository</strong> — choose your project folder. The window shows its branch.</li>
+      <li><strong>Capture for specialist</strong> — saves a Snapshot ZIP outside your repository. Send it to your specialist with your request.</li>
+      <li><strong>Apply mission</strong> — choose the Mission ZIP that comes back. Bridge verifies it. Then review the result in GitHub Desktop and commit. On <code>main</code> or <code>master</code>, Bridge prepares a separate Candidate folder and leaves your checkout unchanged.</li>
+    </ol>
+    <p><strong>Branch and recovery rules:</strong> A Detached HEAD can be read and refreshed, but Sync, Capture, Apply, Prepare Patch Candidate and branch-dependent Exchange steps stay disabled and blocked until you switch to a branch. After a <em>Partial</em>, <em>Review required</em>, <em>Recovery required</em> or unconfirmed result from a local repository action (Apply or Sync), those actions and repository Exchange steps are locked for that repository only—including after restarting Bridge while an unverified recovery slot remains on disk. They unlock when Recover Candidates reports a complete recovery of that same repository. Selecting another repository, pressing Refresh or reading a report never unlocks it. Before any authorized external or remote Exchange step (such as <code>github.write</code>, <code>git.push</code> or <code>git.candidate</code>) starts, Bridge records a write-ahead <code>in_flight</code> entry on disk (using the stable GitHub repository or remote identity for remote steps and the shared Git common directory for local stage refs). If Bridge crashes or ends as <code>UNKNOWN</code>, the next startup converts leftover <code>in_flight</code> entries to <code>UNKNOWN</code> and blocks repeating that target—including from another clone of the same remote—without locking your local checkout: inspect GitHub or <code>origin</code> and use <strong>Reconcile external effects</strong> before retrying (Recover Candidates does not check GitHub or remote pushes). Read-only actions (such as Check Snapshot or read-only Exchange queries) remain available and never lock a repository. A pending <em>Cleanup</em> locks nothing: retry Capture, or use Recover Candidates. While recovery runs, the recovery box stays visible.</p>
+
+    <h2>3. Four words</h2>
+    <dl>
+      <dt>Repo</dt><dd>Your project folder under Git (it contains <code>.git</code>).</dd>
+      <dt>Snapshot ZIP</dt><dd>A copy of your tracked project files that you send to the specialist.</dd>
+      <dt>Mission ZIP</dt><dd>The specialist's proposed changes. Bridge verifies it before it uses it.</dd>
+      <dt>Candidate</dt><dd>A separate folder, outside your repository, that holds the finished changes. Your own checkout stays untouched.</dd>
+    </dl>
+
+    <h2>4. Which buttons touch files, and which only read</h2>
+    <div class="scroll" role="region" tabindex="0" aria-label="Buttons and their effect">
+    <table>
+      <thead><tr><th>Button</th><th>What it does</th><th>Effect</th></tr></thead>
+      <tbody>
+        <tr><td>Select repository, Refresh</td><td>Reads the branch of the folder. Not a live view: it is read when you select, after each operation and when you press Refresh.</td><td><span class="tag ok">Read-only</span></td></tr>
+        <tr><td>Check Snapshot</td><td>Inspects and verifies a Snapshot ZIP. Works before you select a repository.</td><td><span class="tag ok">Read-only</span></td></tr>
+        <tr><td>Copy result, Copy commit message</td><td>Puts text on the clipboard. Copy result copies the technical report only, not the colored summary.</td><td><span class="tag ok">Read-only</span></td></tr>
+        <tr><td>Open capture folder, Open Candidate folder</td><td>Opens a folder. For a Mission Candidate it also records that you own it now.</td><td><span class="tag info">Opens a folder</span></td></tr>
+        <tr><td>Capture for specialist</td><td>Writes a ZIP outside your repository.</td><td><span class="tag info">External ZIP only</span></td></tr>
+        <tr><td>Prepare Patch Candidate</td><td>Makes an isolated copy of a Mission ZIP in a separate folder.</td><td><span class="tag info">External folder only</span></td></tr>
+        <tr><td>Apply mission</td><td>On <code>main</code> or <code>master</code>: prepares a Candidate folder. On other branches: changes your checkout. A Stage branch (<code>stage/…</code>) needs an APPLY-KEY.</td><td><span class="tag warn">Can modify checkout</span></td></tr>
+        <tr><td>Sync repository</td><td>Fetches the upstream. A clean branch that is only behind is fast-forwarded. Never pushes.</td><td><span class="tag warn">Can modify checkout</span></td></tr>
+        <tr><td>Run Exchange</td><td>Runs a pasted JSON request or an Exchange ZIP. Asks before every step that commits, pushes or creates a Draft pull request.</td><td><span class="tag act">Asks permission per effect</span></td></tr>
+        <tr><td>Recover Candidates</td><td>Checks interrupted work and finishes it only where Bridge's records prove that this is safe. Otherwise it reports and keeps every file.</td><td><span class="tag act">Recovery / cleanup</span></td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h2>5. If an error or a recovery state appears</h2>
+    <p class="muted">A colored summary of two lines appears above the technical report. Read the two lines first.</p>
+    <div class="box warn"><strong>Rejected</strong> — Bridge stopped safely before it changed your files. Commit or stash your changes in GitHub Desktop, switch to the right branch, or capture a fresh snapshot and ask for a new mission. Then try again.</div>
+    <div class="box bad"><strong>Partial</strong> — restoration could not be verified. Leave your checkout and its private backup in place. Click <strong>Copy result</strong> and send it to your specialist before you commit or retry. Then use <strong>Recover Candidates</strong>.</div>
+    <div class="box warn"><strong>Review required</strong> — Bridge could not verify recovery. The suggested commit message is withheld. Keep your checkout and backup, send <strong>Copy result</strong> to your specialist, then use <strong>Recover Candidates</strong>.</div>
+    <div class="box act"><strong>Recovery required / Cleanup pending</strong> — finish it before your next commit or capture. Close other tools that use the repository, then click <strong>Recover Candidates</strong>. The button appears on the first tab (Main Workflow) when it is needed.</div>
+    <div class="box info"><strong>Could not confirm the result</strong> — keep your checkout, send <strong>Copy result</strong> to your specialist, and do not retry yet.</div>
+  </section>
+
+  <!-- ===================================================== PERSIAN -->
+  <section class="lang off" id="fa" lang="fa" dir="rtl">
+    <h1>راهنمای سریع <bdi dir="ltr" class="latin">LLM Bridge</bdi> (۶۰ ثانیه)</h1>
+
+    <h2>۱. چرا <bdi dir="ltr" class="latin">LLM Bridge</bdi> وجود دارد و چرا مخزن می‌خواهد؟</h2>
+    <p>متخصص شما (یک دستیار هوش مصنوعی یا یک فرد از راه دور) به مخزن <bdi dir="ltr" class="latin">GitHub</bdi> شما دسترسی ندارد. <bdi dir="ltr" class="latin">LLM Bridge</bdi> فایل‌های پروژه را به‌صورت فایل ZIP بین رایانهٔ شما و متخصص جابه‌جا می‌کند و پیش از هر تغییر، همه‌چیز را بررسی می‌کند.</p>
+    <p>برنامه <strong>مخزن</strong> شما را می‌خواهد (پوشهٔ پروژه‌ای که <bdi dir="ltr" class="latin">.git</bdi> دارد)، چون باید شاخه (<bdi dir="ltr" class="latin">branch</bdi>) و کامیت و فایل‌های دقیق را بخواند. با این کار ثابت می‌کند که <bdi dir="ltr" class="latin">Mission</bdi> برگشتی با پروژهٔ شما می‌خواند، و بستهٔ کهنه یا ناامن را رد می‌کند. چیزی آپلود نمی‌شود. <bdi dir="ltr" class="latin">Bridge</bdi> هرگز خودش کامیت یا <bdi dir="ltr" class="latin">push</bdi> نمی‌کند: شما در <bdi dir="ltr" class="latin">GitHub Desktop</bdi> بررسی و کامیت می‌کنید. تنها استثنا، مرحله‌ای از <bdi dir="ltr" class="latin">Exchange</bdi> است که خودتان صریحاً اجازه بدهید.</p>
+
+    <h2>۲. روند کار در ۳ گام</h2>
+    <ol>
+      <li><strong><bdi dir="ltr" class="latin">Select repository</bdi></strong> — پوشهٔ پروژه را انتخاب کنید. پنجره شاخهٔ آن را نشان می‌دهد.</li>
+      <li><strong><bdi dir="ltr" class="latin">Capture for specialist</bdi></strong> — یک <bdi dir="ltr" class="latin">Snapshot ZIP</bdi> بیرون از مخزن ذخیره می‌کند. آن را همراه درخواستتان برای متخصص بفرستید.</li>
+      <li><strong><bdi dir="ltr" class="latin">Apply mission</bdi></strong> — <bdi dir="ltr" class="latin">Mission ZIP</bdi> برگشتی را انتخاب کنید. <bdi dir="ltr" class="latin">Bridge</bdi> آن را بررسی می‌کند. سپس نتیجه را در <bdi dir="ltr" class="latin">GitHub Desktop</bdi> ببینید و کامیت کنید. روی <bdi dir="ltr" class="latin">main</bdi> یا <bdi dir="ltr" class="latin">master</bdi>، برنامه یک پوشهٔ <bdi dir="ltr" class="latin">Candidate</bdi> جدا می‌سازد و <bdi dir="ltr" class="latin">checkout</bdi> شما دست‌نخورده می‌ماند.</li>
+    </ol>
+    <p><strong>قواعد شاخه و بازیابی:</strong> وضعیت <bdi dir="ltr" class="latin">Detached HEAD</bdi> قابل خواندن و تازه‌سازی است، اما تا جابه‌جایی به یک شاخه، عملیات <bdi dir="ltr" class="latin">Sync</bdi>، <bdi dir="ltr" class="latin">Capture</bdi>، <bdi dir="ltr" class="latin">Apply</bdi>، <bdi dir="ltr" class="latin">Prepare Patch Candidate</bdi> و مراحل وابسته به شاخهٔ <bdi dir="ltr" class="latin">Run Exchange</bdi> غیرفعال و مسدود می‌مانند. پس از نتیجهٔ <bdi dir="ltr" class="latin">Partial</bdi>، <bdi dir="ltr" class="latin">Review required</bdi>، <bdi dir="ltr" class="latin">Recovery required</bdi> یا نتیجهٔ تأییدنشده در یک عملیات محلی (<bdi dir="ltr" class="latin">Apply</bdi> یا <bdi dir="ltr" class="latin">Sync</bdi>)، این عملیات و مراحل وابسته به مخزنِ <bdi dir="ltr" class="latin">Run Exchange</bdi> فقط برای همان مخزن قفل می‌شوند—حتی پس از راه‌اندازی دوبارهٔ <bdi dir="ltr" class="latin">Bridge</bdi> تا وقتی پروندهٔ بازیابیِ تأییدنشده روی دیسک باقی است. وقتی <bdi dir="ltr" class="latin">Recover Candidates</bdi> بازیابی کامل <em>همان</em> مخزن را گزارش کند قفل باز می‌شود. انتخاب مخزن دیگر، زدن <bdi dir="ltr" class="latin">Refresh</bdi> یا خواندن گزارش قفل را باز نمی‌کند. پیش از شروع هر مرحلهٔ مجاز بیرونی یا دوردست در <bdi dir="ltr" class="latin">Run Exchange</bdi> (مانند <bdi dir="ltr" class="latin">github.write</bdi>، <bdi dir="ltr" class="latin">git.push</bdi> یا <bdi dir="ltr" class="latin">git.candidate</bdi>)، <bdi dir="ltr" class="latin">Bridge</bdi> یک رکورد پیش‌ازاجرا (<bdi dir="ltr" class="latin">in_flight</bdi>) با شناسهٔ پایدار مخزن <bdi dir="ltr" class="latin">GitHub</bdi> یا <bdi dir="ltr" class="latin">origin</bdi> روی دیسک ثبت می‌کند (و برای ارجاعات محلی از مسیر مشترک <bdi dir="ltr" class="latin">Git</bdi> استفاده می‌کند). اگر برنامه ناگهان بسته شود یا نتیجه <bdi dir="ltr" class="latin">UNKNOWN</bdi> شود، در اجرای بعدی رکورد <bdi dir="ltr" class="latin">in_flight</bdi> به <bdi dir="ltr" class="latin">UNKNOWN</bdi> تبدیل شده و تکرار همان هدف—حتی از یک کلون دیگرِ همان مخزن دوردست—مسدود می‌شود بدون آنکه <bdi dir="ltr" class="latin">checkout</bdi> محلی شما قفل شود: پیش از تلاش دوباره، <bdi dir="ltr" class="latin">GitHub</bdi> یا <bdi dir="ltr" class="latin">origin</bdi> را بررسی کنید و از <strong><bdi dir="ltr" class="latin">Reconcile external effects</bdi></strong> استفاده کنید (<bdi dir="ltr" class="latin">Recover Candidates</bdi> وضعیت <bdi dir="ltr" class="latin">GitHub</bdi> یا <bdi dir="ltr" class="latin">push</bdi> دوردست را بررسی نمی‌کند). عملیات فقط‌خواندنی (مانند <bdi dir="ltr" class="latin">Check Snapshot</bdi> یا خواندن‌های <bdi dir="ltr" class="latin">Exchange</bdi>) همواره در دسترس می‌مانند و هرگز مخزن را قفل نمی‌کنند. <bdi dir="ltr" class="latin">Cleanup</bdi> در انتظار هیچ‌چیز را قفل نمی‌کند: <bdi dir="ltr" class="latin">Capture</bdi> را دوباره بزنید یا از <bdi dir="ltr" class="latin">Recover Candidates</bdi> استفاده کنید. تا زمانی که بازیابی اجرا می‌شود، جعبهٔ بازیابی دیده می‌ماند.</p>
+
+    <h2>۳. چهار واژه</h2>
+    <dl>
+      <dt><bdi dir="ltr" class="latin">Repo</bdi></dt><dd>پوشهٔ پروژهٔ شما زیر <bdi dir="ltr" class="latin">Git</bdi> (دارای <bdi dir="ltr" class="latin">.git</bdi>).</dd>
+      <dt><bdi dir="ltr" class="latin">Snapshot ZIP</bdi></dt><dd>نسخه‌ای از فایل‌های ردیابی‌شدهٔ پروژه که برای متخصص می‌فرستید.</dd>
+      <dt><bdi dir="ltr" class="latin">Mission ZIP</bdi></dt><dd>تغییرات پیشنهادی متخصص. <bdi dir="ltr" class="latin">Bridge</bdi> پیش از استفاده آن را بررسی می‌کند.</dd>
+      <dt><bdi dir="ltr" class="latin">Candidate</bdi></dt><dd>پوشه‌ای جدا و بیرون از مخزن شما که تغییرات تمام‌شده را نگه می‌دارد. <bdi dir="ltr" class="latin">checkout</bdi> خودتان دست‌نخورده می‌ماند.</dd>
+    </dl>
+
+    <h2>۴. کدام دکمه‌ها فایل را تغییر می‌دهند و کدام فقط می‌خوانند</h2>
+    <div class="scroll" role="region" tabindex="0" aria-label="دکمه‌ها و اثر آن‌ها">
+    <table>
+      <thead><tr><th>دکمه</th><th>کار</th><th>اثر</th></tr></thead>
+      <tbody>
+        <tr><td><bdi dir="ltr" class="latin">Select repository, Refresh</bdi></td><td>شاخهٔ پوشه را می‌خواند. نمایش زنده نیست: هنگام انتخاب، پس از هر عملیات و با زدن <bdi dir="ltr" class="latin">Refresh</bdi> خوانده می‌شود.</td><td><span class="tag ok">فقط‌خواندنی</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Check Snapshot</bdi></td><td>یک <bdi dir="ltr" class="latin">Snapshot ZIP</bdi> را بررسی و تأیید می‌کند. پیش از انتخاب مخزن هم کار می‌کند.</td><td><span class="tag ok">فقط‌خواندنی</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Copy result, Copy commit message</bdi></td><td>متن را در کلیپ‌بورد می‌گذارد. <bdi dir="ltr" class="latin">Copy result</bdi> فقط گزارش فنی را کپی می‌کند، نه خلاصهٔ رنگی بالا را.</td><td><span class="tag ok">فقط‌خواندنی</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Open capture folder, Open Candidate folder</bdi></td><td>یک پوشه را باز می‌کند. برای <bdi dir="ltr" class="latin">Mission Candidate</bdi> ثبت هم می‌کند که از این پس مالک آن شما هستید.</td><td><span class="tag info">باز کردن پوشه</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Capture for specialist</bdi></td><td>یک ZIP بیرون از مخزن می‌نویسد.</td><td><span class="tag info">فقط ZIP بیرونی</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Prepare Patch Candidate</bdi></td><td>یک نسخهٔ مجزا از <bdi dir="ltr" class="latin">Mission ZIP</bdi> را در پوشه‌ای جدا می‌سازد.</td><td><span class="tag info">فقط پوشهٔ بیرونی</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Apply mission</bdi></td><td>روی <bdi dir="ltr" class="latin">main</bdi> یا <bdi dir="ltr" class="latin">master</bdi>: پوشهٔ <bdi dir="ltr" class="latin">Candidate</bdi> می‌سازد. روی شاخه‌های دیگر: <bdi dir="ltr" class="latin">checkout</bdi> شما را تغییر می‌دهد. شاخهٔ <bdi dir="ltr" class="latin">stage/…</bdi> به <bdi dir="ltr" class="latin">APPLY-KEY</bdi> نیاز دارد.</td><td><span class="tag warn">ممکن است checkout را تغییر دهد</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Sync repository</bdi></td><td><bdi dir="ltr" class="latin">upstream</bdi> را <bdi dir="ltr" class="latin">fetch</bdi> می‌کند. شاخهٔ تمیزی که فقط عقب است با <bdi dir="ltr" class="latin">fast-forward</bdi> جلو می‌رود. هرگز <bdi dir="ltr" class="latin">push</bdi> نمی‌کند.</td><td><span class="tag warn">ممکن است checkout را تغییر دهد</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Run Exchange</bdi></td><td>یک درخواست <bdi dir="ltr" class="latin">JSON</bdi> یا یک <bdi dir="ltr" class="latin">Exchange ZIP</bdi> را اجرا می‌کند. پیش از هر مرحله‌ای که کامیت، <bdi dir="ltr" class="latin">push</bdi> یا <bdi dir="ltr" class="latin">Draft pull request</bdi> می‌سازد، اجازه می‌پرسد.</td><td><span class="tag act">برای هر اثر اجازه می‌پرسد</span></td></tr>
+        <tr><td><bdi dir="ltr" class="latin">Recover Candidates</bdi></td><td>کار نیمه‌تمام را بررسی می‌کند و فقط جایی که سوابق <bdi dir="ltr" class="latin">Bridge</bdi> امن بودنش را ثابت کند تمام می‌کند؛ وگرنه گزارش می‌دهد و همهٔ فایل‌ها را نگه می‌دارد.</td><td><span class="tag act">بازیابی / پاکسازی</span></td></tr>
+      </tbody>
+    </table>
+    </div>
+
+    <h2>۵. اگر خطا یا حالت بازیابی دیدید</h2>
+    <p class="muted">بالای گزارش فنی یک خلاصهٔ رنگی دو‌خطی می‌آید. نخست همان دو خط را بخوانید.</p>
+    <div class="box warn"><strong><bdi dir="ltr" class="latin">Rejected</bdi></strong> — <bdi dir="ltr" class="latin">Bridge</bdi> پیش از تغییر فایل‌های شما، امن متوقف شد. تغییراتتان را در <bdi dir="ltr" class="latin">GitHub Desktop</bdi> کامیت یا <bdi dir="ltr" class="latin">stash</bdi> کنید، به شاخهٔ درست بروید، یا <bdi dir="ltr" class="latin">Snapshot</bdi> تازه بگیرید و <bdi dir="ltr" class="latin">Mission</bdi> جدید بخواهید. سپس دوباره تلاش کنید.</div>
+    <div class="box bad"><strong><bdi dir="ltr" class="latin">Partial</bdi></strong> — بازگردانی تأیید نشد. <bdi dir="ltr" class="latin">checkout</bdi> و پشتیبان خصوصی آن را همان‌جا نگه دارید. پیش از کامیت یا تلاش دوباره، روی <strong><bdi dir="ltr" class="latin">Copy result</bdi></strong> بزنید و آن را برای متخصص بفرستید. سپس از <strong><bdi dir="ltr" class="latin">Recover Candidates</bdi></strong> استفاده کنید.</div>
+    <div class="box warn"><strong><bdi dir="ltr" class="latin">Review required</bdi></strong> — <bdi dir="ltr" class="latin">Bridge</bdi> نتوانست بازیابی را تأیید کند. پیام پیشنهادی کامیت عمداً داده نمی‌شود. <bdi dir="ltr" class="latin">checkout</bdi> و پشتیبان را نگه دارید، <strong><bdi dir="ltr" class="latin">Copy result</bdi></strong> را برای متخصص بفرستید، سپس از <strong><bdi dir="ltr" class="latin">Recover Candidates</bdi></strong> استفاده کنید.</div>
+    <div class="box act"><strong><bdi dir="ltr" class="latin">Recovery required / Cleanup pending</bdi></strong> — پیش از کامیت یا <bdi dir="ltr" class="latin">Capture</bdi> بعدی باید تمام شود. ابزارهای دیگری را که مخزن را استفاده می‌کنند ببندید و روی <strong><bdi dir="ltr" class="latin">Recover Candidates</bdi></strong> بزنید. هر وقت لازم باشد، این دکمه در تب اول (<bdi dir="ltr" class="latin">Main Workflow</bdi>) ظاهر می‌شود.</div>
+    <div class="box info"><strong><bdi dir="ltr" class="latin">Could not confirm the result</bdi></strong> — <bdi dir="ltr" class="latin">checkout</bdi> را نگه دارید، <strong><bdi dir="ltr" class="latin">Copy result</bdi></strong> را برای متخصص بفرستید و هنوز دوباره تلاش نکنید.</div>
+  </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  var en = document.getElementById('en'), fa = document.getElementById('fa');
+  var bEn = document.getElementById('b-en'), bFa = document.getElementById('b-fa');
+  function choose(lang) {
+    var persian = lang === 'fa';
+    fa.classList.toggle('off', !persian);
+    en.classList.toggle('off', persian);
+    document.documentElement.lang = persian ? 'fa' : 'en';
+    document.documentElement.dir = persian ? 'rtl' : 'ltr';
+    bFa.setAttribute('aria-pressed', persian ? 'true' : 'false');
+    bEn.setAttribute('aria-pressed', persian ? 'false' : 'true');
+    try { localStorage.setItem('llm-bridge-guide-language', lang); } catch (error) { /* file:// may refuse */ }
+  }
+  var saved = null;
+  try { saved = localStorage.getItem('llm-bridge-guide-language'); } catch (error) { saved = null; }
+  var guess = (navigator.language || '').slice(0, 2) === 'fa' ? 'fa' : 'en';
+  document.getElementById('toggle').hidden = false;
+  bEn.addEventListener('click', function () { choose('en'); });
+  bFa.addEventListener('click', function () { choose('fa'); });
+  choose(saved === 'fa' || saved === 'en' ? saved : guess);
+})();
+</script>
+</body>
+</html>
