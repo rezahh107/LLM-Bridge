@@ -193,33 +193,96 @@ def recovery_lifecycle(lab, owner, gui):
     wait_for(gui)
     assert not interface.recovery_locked and not interface.recovery_shown, interface.clip
     assert all(b.instate(["!disabled"]) for b in actions)
-    # Packaged external-effect durability: github.write UNKNOWN blocks retry across restart without locking local repo.
+    # Packaged write-ahead external-effect durability: hard-killed subprocess leaves in_flight record;
+    # fresh packaged App converts it to unknown, blocks literal & $ref retries from clone_b, and reconciles cleanly.
+    stable_dir = Path(app.__file__).resolve().parent
+    clone_a = lab / "ext-clone-a"
+    clone_b = lab / "ext-clone-b"
+    other = lab / "ext-other"
+    for target_repo, origin_url in (
+            (clone_a, "https://github.com/Owner/Repo.git"),
+            (clone_b, "git@github.com:Owner/Repo.git"),
+            (other, "https://github.com/Owner/Other.git")):
+        target_repo.mkdir(parents=True, exist_ok=True)
+        git(target_repo, "init", "-q", "--template=", "-b", "stage/ABC-STG-001")
+        git(target_repo, "remote", "add", "origin", origin_url)
+    sentinel = lab / "ext-remote-pr.done"
+    child_code = (
+        "import os, sys, tkinter as tk\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        f"sys.path.insert(0, {str(stable_dir)!r})\n"
+        "os.environ['LLM_BRIDGE_STATE_DIR'] = sys.argv[1]\n"
+        "import app\n"
+        "repo = Path(sys.argv[2])\n"
+        "sentinel = Path(sys.argv[3])\n"
+        "w = tk.Tk()\n"
+        "ui = app.App(w)\n"
+        "ui.repo = repo\n"
+        "ui.refresh_context()\n"
+        "c = SimpleNamespace(name='c1', op='git.candidate', args={'mission': 'm.zip'})\n"
+        "p = SimpleNamespace(name='pr1', op='github.write', args={'stage_id': {'$ref': 'c1.output.stage_id'}, 'base': 'main'})\n"
+        "req = SimpleNamespace(steps=(c, p), effects=(c, p))\n"
+        "approval = app.ExchangeApproval('qual-tok', id(req), frozenset({'c1', 'pr1'}))\n"
+        "ui._approvals['qual-tok'] = approval\n"
+        "def boom(*_a):\n"
+        "    st = app.load_external_effects()\n"
+        "    assert st.healthy and len(st.effects) == 2 and all(e.status == 'in_flight' for e in st.effects)\n"
+        "    sentinel.write_text('PR_CREATED', encoding='utf-8')\n"
+        "    print('READY', flush=True)\n"
+        "    sys.stdin.read()\n"
+        "ui.launch(boom, req, repo, repo.parent, frozenset({'c1', 'pr1'}), action='Run Exchange', approval=approval)\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, os.environ["LLM_BRIDGE_STATE_DIR"], str(clone_a), str(sentinel)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line = proc.stdout.readline().strip()
+        assert line == "READY", proc.stderr.read()
+        assert sentinel.is_file()
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
     class FakeStep:
         def __init__(self, name, op, args):
             self.name, self.op, self.args = name, op, args
+
     class FakeReq:
         def __init__(self, steps):
             self.steps = steps
-    gw_req = FakeReq([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
-    gw_report = "Exchange FAILED. The answer was NOT saved.\n\n- w · github.write · UNKNOWN\n  GITHUB_TIMEOUT"
-    interface.launch(lambda *a: (gw_report, "", None), gw_req, repo, lab / "recovery", frozenset({"w"}), action="Run Exchange")
-    wait_for(gui)
-    assert interface.lifecycle == "review" and interface.external_shown and not interface.recovery_locked
-    assert all(b.instate(["!disabled"]) for b in actions)
+
+    literal_pr = FakeReq([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
+    chained_pr = FakeReq([
+        FakeStep("c1", "git.candidate", {"mission": "m.zip"}),
+        FakeStep("pr1", "github.write", {"stage_id": {"$ref": "c1.output.stage_id"}, "base": "main"}),
+    ])
     w_ext = app.tk.Tk()
     try:
         ext_restarted = app.App(w_ext)
         w_ext.update()
-        assert ext_restarted.external_shown and len(ext_restarted.external_store.effects) == 1
-        eff = ext_restarted.external_store.effects[0]
-        assert app.check_external_retry_block(gw_req, repo, frozenset({"w"})) is not None
-        assert ext_restarted.acknowledge_external(eff.effect_id, eff.target)
+        assert ext_restarted.external_shown and len(ext_restarted.external_store.effects) == 2
+        assert all(e.status == "unknown" for e in ext_restarted.external_store.effects)
+        assert all(app.INTERRUPTED_NOTE in e.guidance for e in ext_restarted.external_store.effects)
+        assert app.check_external_retry_block(literal_pr, clone_b, frozenset({"w"})) is not None
+        assert app.check_external_retry_block(chained_pr, clone_b, frozenset({"c1", "pr1"})) is not None
+        assert app.check_external_retry_block(literal_pr, other, frozenset({"w"})) is None
+        pr_eff = next(e for e in ext_restarted.external_store.effects if e.domain == "github_pr")
+        assert ext_restarted.acknowledge_external(pr_eff.effect_id, pr_eff.target)
+        assert [e.domain for e in ext_restarted.external_store.effects] == ["local_git_ref"]
+        cand_eff = ext_restarted.external_store.effects[0]
+        assert ext_restarted.acknowledge_external(cand_eff.effect_id, cand_eff.target)
         assert not ext_restarted.external_shown
         if ext_restarted.poll_job is not None:
             w_ext.after_cancel(ext_restarted.poll_job)
     finally:
         w_ext.destroy()
-    print("Packaged GUI recovery: review lock and durable external-effect reconciliation verified across restart")
+    print("Packaged GUI recovery: review lock, write-ahead crash recovery, cross-clone and $ref retry blocking verified")
 
 
 def qualify(package, commit, *, use_gui=False):

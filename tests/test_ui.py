@@ -1,9 +1,11 @@
 """The v0.6.0 Owner window: repository context, tabs, result summary, recovery access, guide."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -55,11 +57,74 @@ def contrast(first, second):
     return (high + 0.05) / (low + 0.05)
 
 
-def fake_repo(root, head, name="project"):
+def fake_repo(root, head, name="project", origin=None):
     path = Path(root) / name
-    (path / ".git").mkdir(parents=True)
-    (path / ".git" / "HEAD").write_text(head + "\n", encoding="utf-8")
+    git_dir = path / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text(head + "\n", encoding="utf-8")
+    if origin is not None:
+        (git_dir / "objects").mkdir(exist_ok=True)
+        (git_dir / "refs").mkdir(exist_ok=True)
+        (git_dir / "config").write_text(
+            f"[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {origin}\n",
+            encoding="utf-8",
+        )
     return path
+
+
+def approve_exchange(interface, req, allowed):
+    """Mint a real single-use ExchangeApproval through Owner authorization."""
+    allowed_set = frozenset(allowed)
+    def prompt(_win, description):
+        first = description.splitlines()[0]
+        return any(f"Step {sid}:" in first for sid in allowed_set)
+    fake_mod = SimpleNamespace(approval_text=lambda step: f"Step {step.name}: {step.op}",
+                               quote_triggers=lambda s: s, OPERATIONS={})
+    real_cm = app.bridge.candidate_module
+    with patch.object(app, "ask_permission", side_effect=prompt), \
+            patch.object(app.bridge, "candidate_module",
+                         side_effect=lambda name: fake_mod if name == "exchange" else real_cm(name)):
+        got, approval = interface.authorize_exchange(req)
+    return got, approval
+
+
+def real_git(cwd, *args):
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
+
+
+def make_step_outcome(step_id, op, status, repo, args=None, error=""):
+    if app.is_effectful_exchange_op(op):
+        domain, scope, target, guidance = app.exchange_step_target(op, args or {}, repo, step_id)
+    else:
+        domain, scope, target, guidance = "read_only", "", "", ""
+    return app.ExchangeStepOutcome(step_id, op, status, domain, target, guidance, scope, error)
+
+
+def exchange_worker(req, repo, report, outcomes):
+    """Worker double returning a structured ExchangeEvidence matching ``outcomes``."""
+    ev = app.ExchangeEvidence(
+        "OK" if all(o.status == "OK" for o in outcomes) else "PARTIAL",
+        tuple(outcomes),
+        app.repo_key(repo),
+    )
+    return lambda *a: (report, "", None, ev)
+
+
+def patch_worker_start(side_effect=None):
+    """Intercept only App's 'bridge-operation' worker thread, leaving GitRuntime pipe threads running."""
+    real_start = threading.Thread.start
+    calls = []
+
+    def guarded(self):
+        if self.name == "bridge-operation":
+            calls.append(self)
+            if side_effect is not None:
+                raise side_effect
+            return None
+        return real_start(self)
+
+    return patch.object(threading.Thread, "start", autospec=True, side_effect=guarded), calls
 
 
 def buttons(widget):
@@ -846,7 +911,7 @@ class AdversarialContract(unittest.TestCase):
         self.assertIsNone(app.job_repo("Check Snapshot", (repo,)))
 
     def test_operation_mutates_repo_separates_local_checkout_from_external_exchange_domains(self):
-        repo = fake_repo(self.root, "ref: refs/heads/work")
+        repo = fake_repo(self.root, "ref: refs/heads/work", origin="https://github.com/Owner/Repo.git")
         class FakeStep:
             def __init__(self, name, op, args=None):
                 self.name, self.op, self.args = name, op, args or {}
@@ -867,8 +932,205 @@ class AdversarialContract(unittest.TestCase):
         # Exchange effects use their own durable domain tracking, not local checkout locks.
         self.assertFalse(app.operation_mutates_repo("Run Exchange", (req, repo, self.root, frozenset({"b", "c", "d"})), repo))
         targets = app.exchange_effect_targets(req, repo, allowed=frozenset({"b", "c", "d"}))
-        self.assertEqual([t[1] for t in targets], ["local_git_ref", "remote_git", "github_pr"])
+        self.assertEqual([t.domain for t in targets], ["local_git_ref", "remote_git", "github_pr"])
+        self.assertEqual(targets[1].scope, "github.com/owner/repo")
+        self.assertEqual(targets[2].scope, "owner/repo")
+        self.assertEqual(targets[2].target, "github.pr:owner/repo:stage/ABC-STG-001->main")
         self.assertEqual(app.exchange_effect_targets(req, repo, allowed=frozenset({"a"})), ())
+
+    def test_url_canonicalization_and_credential_rejection(self):
+        github_variants = (
+            "https://github.com/Owner/Repo.git",
+            "https://github.com/owner/repo",
+            "https://github.com/Owner/Repo/",
+            "https://github.com:443/Owner/Repo.git",
+            "git@github.com:Owner/Repo.git",
+            "ssh://git@github.com/Owner/Repo.git",
+            "ssh://git@github.com:22/owner/repo.git",
+        )
+        for url in github_variants:
+            with self.subTest(url=url):
+                self.assertEqual(app.canonical_github_repo(url), "owner/repo")
+                self.assertEqual(app.canonical_remote_identity(url), "github.com/owner/repo")
+        self.assertEqual(app.canonical_remote_identity("https://gitlab.example.com:443/Team/Proj.git"),
+                         "gitlab.example.com/Team/Proj")
+        self.assertEqual(app.canonical_remote_identity("git@gitlab.example.com:Team/Proj.git"),
+                         "gitlab.example.com/Team/Proj")
+        self.assertEqual(app.canonical_remote_identity("ssh://git@gitlab.example.com:22/Team/Proj.git"),
+                         "gitlab.example.com/Team/Proj")
+        self.assertNotEqual(app.canonical_remote_identity("ssh://git@gitlab.example.com:2222/Team/Proj.git"),
+                            "gitlab.example.com/Team/Proj")
+        bad_urls = (
+            "https://user:pass@github.com/Owner/Repo.git",
+            "https://ghp_secret@github.com/Owner/Repo.git",
+            "https://github.com/Owner/Repo.git?token=secret",
+            "https://github.com/Owner/Repo.git#frag",
+            "http://github.com/Owner/Repo.git",
+            "ssh://user:pass@gitlab.example.com/Team/Proj.git",
+            "user:pass@github.com:Owner/Repo.git",
+            "file:///user@host/repo.git",
+            "",
+        )
+        for bad in bad_urls:
+            with self.subTest(bad=bad):
+                with self.assertRaises(app.TargetIdentityError):
+                    app.canonical_remote_identity(bad)
+                with self.assertRaises(app.TargetIdentityError):
+                    app.canonical_github_repo(bad)
+        # No credential-bearing URL may ever survive into persisted JSON or retry messages.
+        secret_repo = fake_repo(self.root, "ref: refs/heads/work", "secret-repo",
+                                origin="https://user:s3cr3t@github.com/Owner/Repo.git")
+        step = SimpleNamespace(name="w", op="github.write", args={"stage_id": "S1", "base": "main"})
+        req = SimpleNamespace(steps=(step,), effects=(step,))
+        msg = app.check_external_retry_block(req, secret_repo, allowed=frozenset({"w"}))
+        self.assertIsNotNone(msg)
+        self.assertNotIn("s3cr3t", msg)
+
+    def test_v1_schema_migration_and_duplicate_id_rejection(self):
+        store_file = self.root / "state" / "ui-pending-effects.json"
+        store_file.parent.mkdir(parents=True, exist_ok=True)
+        v1_doc = {
+            "schema": "llm-bridge-ui-effects/1",
+            "effects": [
+                {
+                    "effect_id": "eff-legacy", "job_id": 4, "domain": "github_pr",
+                    "op": "github.write", "target": "github.pr:owner/repo:stage/S1->main",
+                    "repo_key": "c:\\old\\path", "status": "unknown",
+                    "created_at": "2026-12-27T00:00:00+00:00", "guidance": "Check PR",
+                },
+            ],
+        }
+        store_file.write_text(json.dumps(v1_doc), encoding="utf-8")
+        loaded = app.load_external_effects(store_file)
+        self.assertTrue(loaded.healthy)
+        self.assertEqual(len(loaded.effects), 1)
+        self.assertEqual(loaded.effects[0].scope, "owner/repo")
+        self.assertEqual(loaded.effects[0].status, "unknown")
+        # Adding a v2 effect preserves the migrated v1 record and upgrades schema to v2.
+        new_eff = app.PendingExternalEffect("eff-new", 5, "remote_git", "git.push",
+                                            "remote.branch:github.com/owner/repo:stage/S2",
+                                            "c:\\new\\path", "2026-12-28T00:00:00+00:00",
+                                            "Check origin", "github.com/owner/repo", "in_flight", "p1")
+        ok, state, err = app.commit_preflight_effects((new_eff,), store_file)
+        self.assertTrue(ok, err)
+        raw = json.loads(store_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw["schema"], app.EXTERNAL_EFFECT_SCHEMA)
+        self.assertEqual({e["effect_id"] for e in raw["effects"]}, {"eff-legacy", "eff-new"})
+        # Duplicate effect_id is rejected as corrupt (fail closed).
+        dup_doc = {"schema": app.EXTERNAL_EFFECT_SCHEMA, "effects": [raw["effects"][0], raw["effects"][0]]}
+        store_file.write_text(json.dumps(dup_doc), encoding="utf-8")
+        self.assertFalse(app.load_external_effects(store_file).healthy)
+
+    def test_hard_process_kill_converts_in_flight_to_unknown_and_blocks_cross_clone(self):
+        state_dir = self.root / "crash-state"
+        store_file = state_dir / "ui-pending-effects.json"
+        sentinel = self.root / "remote-side-effect.done"
+        clone_a = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "clone-a",
+                            origin="https://github.com/Owner/Repo.git")
+        clone_b = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "clone-b",
+                            origin="git@github.com:Owner/Repo.git")
+        other = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "other",
+                          origin="https://github.com/Owner/Other.git")
+        child_code = (
+            "import os, sys, uuid; from pathlib import Path; "
+            f"sys.path.insert(0, {str(ROOT)!r}); "
+            "import app; "
+            "os.environ['LLM_BRIDGE_STATE_DIR'] = sys.argv[1]; "
+            "repo = Path(sys.argv[2]); sentinel = Path(sys.argv[3]); "
+            "domain, scope, target, guidance = app.exchange_step_target('github.write', {'stage_id': 'ABC-STG-001', 'base': 'main'}, repo, 'w'); "
+            "eff = app.PendingExternalEffect('eff-' + uuid.uuid4().hex[:8], 1, domain, 'github.write', target, app.repo_key(repo), '2026-12-28T00:00:00+00:00', guidance, scope, 'in_flight', 'w'); "
+            "ok, _, err = app.commit_preflight_effects((eff,)); "
+            "assert ok, err; "
+            "sentinel.write_text('CREATED_PR', encoding='utf-8'); "
+            "print('READY', flush=True); "
+            "sys.stdin.read()"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(state_dir), str(clone_a), str(sentinel)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            if line != "READY":
+                proc.kill()
+                proc.wait(timeout=10)
+                self.fail(f"Unexpected child output {line!r}: {proc.stderr.read()}")
+            self.assertTrue(sentinel.is_file())
+            mid_state = app.load_external_effects(store_file)
+            self.assertTrue(mid_state.healthy)
+            self.assertEqual(len(mid_state.effects), 1)
+            self.assertEqual(mid_state.effects[0].status, "in_flight")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        # Simulate restart: startup recovery converts leftover in_flight -> unknown.
+        recovered = app.recover_interrupted_external_effects(store_file)
+        self.assertTrue(recovered.healthy)
+        self.assertEqual(len(recovered.effects), 1)
+        eff = recovered.effects[0]
+        self.assertEqual(eff.status, "unknown")
+        self.assertIn("Interrupted before completion", eff.guidance)
+        req = SimpleNamespace(steps=(SimpleNamespace(
+            name="w", op="github.write", args={"stage_id": "ABC-STG-001", "base": "main"}),))
+        # Both Clone A (HTTPS) and Clone B (SSH) are blocked; unrelated repo is NOT blocked.
+        self.assertIsNotNone(app.check_external_retry_block(req, clone_a, frozenset({"w"}), store=recovered))
+        self.assertIsNotNone(app.check_external_retry_block(req, clone_b, frozenset({"w"}), store=recovered))
+        self.assertIsNone(app.check_external_retry_block(req, other, frozenset({"w"}), store=recovered))
+        ok, cleared = app.acknowledge_external_effect(eff.effect_id, eff.target, store_file)
+        self.assertTrue(ok)
+        self.assertEqual(cleared.effects, ())
+
+    def test_cross_clone_and_worktree_real_git_identities(self):
+        bare = self.root / "origin.git"
+        other_bare = self.root / "other-origin.git"
+        seed = self.root / "seed"
+        real_git(self.root, "init", "--bare", "--template=", "-b", "main", str(bare))
+        real_git(self.root, "init", "--bare", "--template=", "-b", "main", str(other_bare))
+        real_git(self.root, "init", "--template=", "-b", "main", str(seed))
+        real_git(seed, "config", "user.email", "t@example.com")
+        real_git(seed, "config", "user.name", "Test")
+        (seed / "f.txt").write_text("hi\n", encoding="utf-8")
+        real_git(seed, "add", "f.txt")
+        real_git(seed, "commit", "-m", "base")
+        real_git(seed, "remote", "add", "origin", str(bare))
+        real_git(seed, "push", "-u", "origin", "main")
+        clone_a = self.root / "clone-a"
+        clone_b = self.root / "clone-b"
+        worktree_a = self.root / "wt-a"
+        real_git(self.root, "clone", str(bare), str(clone_a))
+        real_git(self.root, "clone", str(bare), str(clone_b))
+        real_git(clone_a, "worktree", "add", "-b", "wt-branch", str(worktree_a))
+        other_clone = self.root / "other-clone"
+        real_git(self.root, "clone", str(other_bare), str(other_clone))
+        store_file = self.root / "state" / "ui-pending-effects.json"
+        # 1. git.push on clone_a blocks clone_b (same bare remote) but NOT other_clone.
+        push_req = SimpleNamespace(steps=(SimpleNamespace(
+            name="p", op="git.push", args={"stage_id": "ABC-STG-001"}),))
+        t_push = app.exchange_effect_targets(push_req, clone_a, frozenset({"p"}))[0]
+        eff_push = app.PendingExternalEffect("eff-p", 1, t_push.domain, t_push.op, t_push.target,
+                                             app.repo_key(clone_a), "2026-12-28T00:00:00+00:00",
+                                             t_push.guidance, t_push.scope, "unknown", "p")
+        ok, state, _ = app.commit_preflight_effects((eff_push,), store_file)
+        self.assertTrue(ok)
+        self.assertIsNotNone(app.check_external_retry_block(push_req, clone_b, frozenset({"p"}), store=state))
+        self.assertIsNone(app.check_external_retry_block(push_req, other_clone, frozenset({"p"}), store=state))
+        # 2. git.candidate (local_git_ref) on clone_a shares guard with linked worktree_a, NOT independent clone_b!
+        cand_req = SimpleNamespace(steps=(SimpleNamespace(
+            name="c", op="git.candidate", args={"mission": "M1.zip"}),))
+        t_cand = app.exchange_effect_targets(cand_req, clone_a, frozenset({"c"}))[0]
+        eff_cand = app.PendingExternalEffect("eff-c", 2, t_cand.domain, t_cand.op, t_cand.target,
+                                             app.repo_key(clone_a), "2026-12-28T00:00:00+00:00",
+                                             t_cand.guidance, t_cand.scope, "unknown", "c")
+        ok, state, _ = app.commit_preflight_effects((eff_cand,), store_file)
+        self.assertTrue(ok)
+        self.assertIsNotNone(app.check_external_retry_block(cand_req, worktree_a, frozenset({"c"}), store=state))
+        self.assertIsNone(app.check_external_retry_block(cand_req, clone_b, frozenset({"c"}), store=state))
 
     def test_external_effect_store_handles_missing_corrupt_truncated_and_targeted_ack(self):
         store_file = self.root / "state" / "ui-pending-effects.json"
@@ -1059,35 +1321,37 @@ class AdversarialWindow(Window):
             def effects(self):
                 return [s for s in self.steps if app.is_effectful_exchange_op(s.op)]
 
-        # 1. github.write UNKNOWN with no selected repository: review state, durable, retry blocked.
+        # 1. github.write without a selected repository fails closed (cannot establish stable GitHub identity).
         gw_no_repo = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
-        gw_report = "Exchange FAILED. The answer was NOT saved.\n\n- w · github.write · UNKNOWN\n  GITHUB_TIMEOUT"
-        interface.launch(lambda *a: (gw_report, "", None), gw_no_repo, None, self.root, frozenset({"w"}), action="Run Exchange")
-        self.settle()
-        self.assertEqual(interface.lifecycle, "review")
-        self.assertFalse(interface.recovery_locked)
-        self.assertFalse(interface.recovery_shown)
-        self.assertTrue(interface.external_shown)
-        self.assertEqual(len(interface.external_store.effects), 1)
-        eff_no_repo = interface.external_store.effects[0]
-        self.assertEqual((eff_no_repo.domain, eff_no_repo.op), ("github_pr", "github.write"))
-        # Retry of same target blocked before thread launch.
+        allowed, approval = approve_exchange(interface, gw_no_repo, {"w"})
         with patch.object(app.threading.Thread, "start") as start:
-            interface.launch(interface.exchange_result, gw_no_repo, None, self.root, frozenset({"w"}), action="Run Exchange")
+            interface.launch(interface.exchange_result, gw_no_repo, None, self.root, allowed,
+                             action="Run Exchange", approval=approval)
         start.assert_not_called()
-        self.assertIn("Unresolved external effect", interface.clip)
-        self.assertTrue(interface.acknowledge_external(eff_no_repo.effect_id, eff_no_repo.target))
-        self.assertFalse(interface.external_shown)
+        self.assertIn("stable target identity", interface.clip)
+        self.assertEqual(interface.external_store.effects, ())
 
-        # 2. github.write UNKNOWN with a selected repository: does NOT lock local repo, DOES block retry & survive restart.
-        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "ex-github")
+        # 2. github.write UNKNOWN with a GitHub origin: does NOT lock local repo, DOES block retry & survive restart.
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "ex-github",
+                         origin="https://github.com/Owner/Repo.git")
+        clone_b = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "ex-github-clone-b",
+                            origin="git@github.com:Owner/Repo.git")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
         gw_req = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
-        interface.launch(lambda *a: (gw_report, "", None), gw_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+        gw_report = "Exchange FAILED. The answer was NOT saved.\n\n- w · github.write · UNKNOWN\n  GITHUB_TIMEOUT"
+        allowed, approval = approve_exchange(interface, gw_req, {"w"})
+        interface.launch(
+            exchange_worker(gw_req, repo, gw_report,
+                            [make_step_outcome("w", "github.write", "UNKNOWN", repo, gw_req.steps[0].args, "timeout")]),
+            gw_req, repo, self.root, allowed, action="Run Exchange", approval=approval)
         self.settle()
         self.assertEqual(interface.lifecycle, "review")
         self.assertFalse(interface.locked_for(repo))
         self.assert_repository_actions(True)  # Local checkout actions stay usable!
         self.assertTrue(interface.external_shown)
+        eff = interface.external_store.effects[0]
+        self.assertEqual((eff.domain, eff.scope, eff.status), ("github_pr", "owner/repo", "unknown"))
         # Read-only Exchange remains allowed while github.write is pending.
         ro_req = FakeRequest([FakeStep("r", "github.read", {"what": "pull_requests"})])
         interface.launch(lambda *a: ("Exchange OK. Saved.\n\n- r · github.read · OK", "", None),
@@ -1095,20 +1359,29 @@ class AdversarialWindow(Window):
         self.settle()
         self.assertEqual(interface.lifecycle, "success")
         self.assertTrue(interface.external_shown)
-        # Different PR target is allowed; same PR target is blocked.
+        # Different PR target is allowed; same PR target is blocked on BOTH clone A and clone B.
         gw_other = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-002", "base": "main"})])
         self.assertIsNone(app.check_external_retry_block(gw_other, repo, frozenset({"w"})))
         self.assertIsNotNone(app.check_external_retry_block(gw_req, repo, frozenset({"w"})))
+        self.assertIsNotNone(app.check_external_retry_block(gw_req, clone_b, frozenset({"w"})))
         # 3. git.push UNKNOWN + git.candidate UNKNOWN also record durable targets independently.
         push_req = FakeRequest([FakeStep("p", "git.push", {"stage_id": "ABC-STG-001"})])
         push_report = "Exchange FAILED. The answer was NOT saved.\n\n- p · git.push · UNKNOWN\n  origin unreadable"
-        interface.launch(lambda *a: (push_report, "", None), push_req, repo, self.root, frozenset({"p"}), action="Run Exchange")
+        allowed, approval = approve_exchange(interface, push_req, {"p"})
+        interface.launch(
+            exchange_worker(push_req, repo, push_report,
+                            [make_step_outcome("p", "git.push", "UNKNOWN", repo, push_req.steps[0].args, "unreadable")]),
+            push_req, repo, self.root, allowed, action="Run Exchange", approval=approval)
         self.settle()
         self.assertEqual(interface.lifecycle, "review")
         self.assertFalse(interface.locked_for(repo))
         cand_req = FakeRequest([FakeStep("c", "git.candidate", {"mission": "M1.zip"})])
         cand_report = "Exchange FAILED. The answer was NOT saved.\n\n- c · git.candidate · UNKNOWN\n  interrupted"
-        interface.launch(lambda *a: (cand_report, "", None), cand_req, repo, self.root, frozenset({"c"}), action="Run Exchange")
+        allowed, approval = approve_exchange(interface, cand_req, {"c"})
+        interface.launch(
+            exchange_worker(cand_req, repo, cand_report,
+                            [make_step_outcome("c", "git.candidate", "UNKNOWN", repo, cand_req.steps[0].args, "interrupted")]),
+            cand_req, repo, self.root, allowed, action="Run Exchange", approval=approval)
         self.settle()
         self.assertEqual({e.domain for e in interface.external_store.effects}, {"github_pr", "remote_git", "local_git_ref"})
         # 4. Restart: fresh App instance still sees all 3 pending effects and blocks unsafe retries!
@@ -1118,17 +1391,22 @@ class AdversarialWindow(Window):
             w2.update()
             self.assertTrue(restarted.external_shown)
             self.assertEqual({e.domain for e in restarted.external_store.effects}, {"github_pr", "remote_git", "local_git_ref"})
-            with patch.object(app.threading.Thread, "start") as start:
-                restarted.launch(restarted.exchange_result, gw_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
-                restarted.launch(restarted.exchange_result, push_req, repo, self.root, frozenset({"p"}), action="Run Exchange")
-            start.assert_not_called()
+            a1, ap1 = approve_exchange(restarted, gw_req, {"w"})
+            a2, ap2 = approve_exchange(restarted, push_req, {"p"})
+            patcher, worker_calls = patch_worker_start()
+            with patcher:
+                restarted.launch(restarted.exchange_result, gw_req, clone_b, self.root, a1,
+                                 action="Run Exchange", approval=ap1)
+                restarted.launch(restarted.exchange_result, push_req, clone_b, self.root, a2,
+                                 action="Run Exchange", approval=ap2)
+            self.assertEqual(worker_calls, [])
             # Reconciling github.write leaves git.push and git.candidate pending & blocked.
             pr_eff = next(e for e in restarted.external_store.effects if e.domain == "github_pr")
             self.assertFalse(restarted.acknowledge_external(pr_eff.effect_id, "wrong-target"))
             self.assertTrue(restarted.acknowledge_external(pr_eff.effect_id, pr_eff.target))
             self.assertEqual({e.domain for e in restarted.external_store.effects}, {"remote_git", "local_git_ref"})
-            self.assertIsNone(app.check_external_retry_block(gw_req, repo, frozenset({"w"})))
-            self.assertIsNotNone(app.check_external_retry_block(push_req, repo, frozenset({"p"})))
+            self.assertIsNone(app.check_external_retry_block(gw_req, clone_b, frozenset({"w"})))
+            self.assertIsNotNone(app.check_external_retry_block(push_req, clone_b, frozenset({"p"})))
             for rem in list(restarted.external_store.effects):
                 self.assertTrue(restarted.acknowledge_external(rem.effect_id, rem.target))
             self.assertFalse(restarted.external_shown)
@@ -1145,33 +1423,67 @@ class AdversarialWindow(Window):
         class FakeRequest:
             def __init__(self, steps):
                 self.steps = steps
-        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "ex-clean")
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "ex-clean",
+                         origin="https://github.com/Owner/Repo.git")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
         cases = (
             ("owner_action", FakeRequest([FakeStep("m", "github.manual")]), frozenset(),
-             "Exchange OWNER_ACTION. The answer was saved to x\n\n- m · github.manual · OWNER_ACTION", "success"),
+             "Exchange OWNER_ACTION. The answer was saved to x\n\n- m · github.manual · OWNER_ACTION",
+             [make_step_outcome("m", "github.manual", "OWNER_ACTION", repo)], "success"),
             ("not_authorized", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset(),
-             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · NOT_AUTHORIZED", "rejected"),
+             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · NOT_AUTHORIZED",
+             [make_step_outcome("w", "github.write", "NOT_AUTHORIZED", repo, {"stage_id": "ABC-STG-001"})], "rejected"),
             ("proven_failed", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset({"w"}),
-             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · FAILED\n  NOT_CREATED: HTTP 422", "rejected"),
+             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · FAILED\n  NOT_CREATED: HTTP 422",
+             [make_step_outcome("w", "github.write", "FAILED", repo, {"stage_id": "ABC-STG-001"}, "NOT_CREATED: HTTP 422")], "rejected"),
             ("all_ok", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset({"w"}),
-             "Exchange OK. The answer was saved to x\n\n- w · github.write · OK", "success"),
+             "Exchange OK. The answer was saved to x\n\n- w · github.write · OK",
+             [make_step_outcome("w", "github.write", "OK", repo, {"stage_id": "ABC-STG-001"})], "success"),
             ("mixed_ok_failed", FakeRequest([FakeStep("p", "git.push", {"stage_id": "ABC-STG-001"}),
                                              FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]),
              frozenset({"p", "w"}),
-             "Exchange PARTIAL. The answer was saved to x\n\n- p · git.push · OK\n- w · github.write · FAILED", "rejected"),
+             "Exchange PARTIAL. The answer was saved to x\n\n- p · git.push · OK\n- w · github.write · FAILED",
+             [make_step_outcome("p", "git.push", "OK", repo, {"stage_id": "ABC-STG-001"}),
+              make_step_outcome("w", "github.write", "FAILED", repo, {"stage_id": "ABC-STG-001"}, "NOT_CREATED: HTTP 422")], "rejected"),
+            ("skipped_after_failure", FakeRequest([FakeStep("p", "git.push", {"stage_id": "ABC-STG-001"}),
+                                                   FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]),
+             frozenset({"p", "w"}),
+             "Exchange FAILED. The answer was saved to x\n\n- p · git.push · FAILED\n- w · github.write · SKIPPED",
+             [make_step_outcome("p", "git.push", "FAILED", repo, {"stage_id": "ABC-STG-001"}, "NOT_PUSHED: rejected"),
+              make_step_outcome("w", "github.write", "SKIPPED", repo, {"stage_id": "ABC-STG-001"})], "rejected"),
         )
-        for label, req, allowed, report, expected_state in cases:
+        for label, req, allowed, report, outcomes, expected_state in cases:
             with self.subTest(case=label):
-                interface.launch(lambda *a, r=report: (r, "", None), req, repo, self.root, allowed, action="Run Exchange")
+                approval = None
+                if allowed:
+                    allowed, approval = approve_exchange(interface, req, allowed)
+                interface.launch(exchange_worker(req, repo, report, outcomes),
+                                 req, repo, self.root, allowed, action="Run Exchange", approval=approval)
                 self.settle()
                 self.assertEqual(interface.lifecycle, expected_state)
                 self.assertEqual(interface.external_store.effects, ())
                 self.assertFalse(interface.external_shown)
                 self.assertFalse(interface.locked_for(repo))
+        # git.candidate FAILED mentioning update-ref CANNOT prove no ref was written -> retains unknown!
+        cand_req = FakeRequest([FakeStep("c", "git.candidate", {"mission": "M1.zip"})])
+        allowed, approval = approve_exchange(interface, cand_req, {"c"})
+        interface.launch(
+            exchange_worker(cand_req, repo, "Exchange FAILED.\n- c · git.candidate · FAILED",
+                            [make_step_outcome("c", "git.candidate", "FAILED", repo, {"mission": "M1.zip"},
+                                               "Git update-ref failed under the controlled Runtime.")]),
+            cand_req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertEqual(len(interface.external_store.effects), 1)
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
 
     def test_corrupt_external_store_blocks_effectful_exchange_but_keeps_readonly_and_local_usable(self):
         interface = self.interface
-        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "corrupt-store")
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "corrupt-store",
+                         origin="https://github.com/Owner/Repo.git")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
         store_path = app.external_effects_path()
         store_path.parent.mkdir(parents=True, exist_ok=True)
         store_path.write_bytes(b"{corrupt truncated")
@@ -1186,8 +1498,10 @@ class AdversarialWindow(Window):
             def __init__(self, steps):
                 self.steps = steps
         eff_req = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})])
+        allowed, approval = approve_exchange(interface, eff_req, {"w"})
         with patch.object(app.threading.Thread, "start") as start:
-            interface.launch(interface.exchange_result, eff_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+            interface.launch(interface.exchange_result, eff_req, repo, self.root, allowed,
+                             action="Run Exchange", approval=approval)
         start.assert_not_called()
         self.assertIn("unreadable", interface.clip)
         ro_req = FakeRequest([FakeStep("r", "github.read", {"what": "repository"})])
@@ -1439,7 +1753,10 @@ class AdversarialWindow(Window):
 
     def test_chained_ref_exchange_unknown_resolves_target_and_blocks_ref_retry(self):
         interface = self.interface
-        repo = fake_repo(self.root, "ref: refs/heads/work", "chain-repo")
+        repo = fake_repo(self.root, "ref: refs/heads/work", "chain-repo",
+                         origin="https://github.com/Owner/Repo.git")
+        clone_b = fake_repo(self.root, "ref: refs/heads/work", "chain-clone-b",
+                            origin="git@github.com:Owner/Repo.git")
         with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
             interface.select()
         cand_step = SimpleNamespace(name="c1", op="git.candidate", args={"mission": "m.zip"})
@@ -1456,45 +1773,255 @@ class AdversarialWindow(Window):
         )
         fake_mod = SimpleNamespace(run=lambda *a, **kw: fake_answer,
                                    quote_triggers=lambda s: s, OPERATIONS={})
+        allowed, approval = approve_exchange(interface, chained, {"c1", "pr1"})
         real_cm = app.bridge.candidate_module
         with patch.object(app.bridge, "candidate_module",
                           side_effect=lambda name: fake_mod if name == "exchange" else real_cm(name)):
-            interface.launch(interface.exchange_result, chained, repo, self.root, frozenset({"c1", "pr1"}),
-                             action="Run Exchange")
+            interface.launch(interface.exchange_result, chained, repo, self.root, allowed,
+                             action="Run Exchange", approval=approval)
             self.settle()
+        # c1 was proven OK and cleared; pr1 was refined to stage/S77->main and retained as unknown.
         self.assertEqual(len(interface.external_store.effects), 1)
-        self.assertIn("stage/S77->main", interface.external_store.effects[0].target)
-        # Both literal stage/S77 and chained $ref retries must be blocked.
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
+        self.assertEqual(interface.external_store.effects[0].target, "github.pr:owner/repo:stage/S77->main")
+        # Both literal stage/S77 and chained $ref retries must be blocked even from clone B!
         called = []
         literal_pr = SimpleNamespace(steps=(SimpleNamespace(
             name="p2", op="github.write", args={"stage_id": "S77", "base": "main"}),))
+        a1, ap1 = approve_exchange(interface, literal_pr, {"p2"})
+        a2, ap2 = approve_exchange(interface, chained, {"c1", "pr1"})
         interface.launch(lambda *a: called.append("literal") or ("ok", "", None),
-                         literal_pr, repo, self.root, frozenset({"p2"}), action="Run Exchange")
+                         literal_pr, clone_b, self.root, a1, action="Run Exchange", approval=ap1)
         interface.launch(lambda *a: called.append("ref") or ("ok", "", None),
-                         chained, repo, self.root, frozenset({"c1", "pr1"}), action="Run Exchange")
+                         chained, clone_b, self.root, a2, action="Run Exchange", approval=ap2)
         self.assertEqual(called, [])
 
     def test_external_store_write_failure_fails_closed_in_memory(self):
         interface = self.interface
-        repo = fake_repo(self.root, "ref: refs/heads/work", "disk-fail-repo")
+        repo = fake_repo(self.root, "ref: refs/heads/work", "disk-fail-repo",
+                         origin="https://github.com/Owner/Repo.git")
         with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
             interface.select()
         step = SimpleNamespace(name="pr1", op="github.write", args={"stage_id": "S88", "base": "main"})
         req = SimpleNamespace(steps=(step,), effects=(step,))
-        with patch.object(app, "save_external_effects", side_effect=OSError("disk full")):
-            interface.launch(lambda *a: ("Exchange FAILED.\n- pr1 · github.write · UNKNOWN", "", None),
-                             req, repo, self.root, frozenset({"pr1"}), action="Run Exchange")
-            self.settle()
+        allowed, approval = approve_exchange(interface, req, {"pr1"})
+        called_worker = []
+        # Preflight persistence failure MUST prevent worker Thread.start() and worker execution!
+        patcher, worker_calls = patch_worker_start()
+        with patch.object(app, "save_external_effects", side_effect=OSError("disk full")), patcher:
+            interface.launch(lambda *a: called_worker.append(True) or ("ok", "", None),
+                             req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.assertEqual(worker_calls, [])
+        self.assertEqual(called_worker, [])
         # Refreshing the UI must NOT wipe the in-memory persistence failure.
         interface.refresh_context()
         self.assertFalse(interface.external_store.healthy)
         self.assertTrue(interface.external_shown)
-        called = []
-        interface.launch(lambda *a: called.append(True) or ("ok", "", None),
-                         req, repo, self.root, frozenset({"pr1"}), action="Run Exchange")
-        self.assertEqual(called, [])
+        a2, ap2 = approve_exchange(interface, req, {"pr1"})
+        interface.launch(lambda *a: called_worker.append(True) or ("ok", "", None),
+                         req, repo, self.root, a2, action="Run Exchange", approval=ap2)
+        self.assertEqual(called_worker, [])
         self.assertTrue(interface.reset_corrupt_external())
         self.assertTrue(interface.external_store.healthy)
+
+    def test_write_ahead_ordering_approval_boundary_and_start_failure_cleanup(self):
+        interface = self.interface
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "wa-repo",
+                         origin="https://github.com/Owner/Repo.git")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
+        step = SimpleNamespace(name="w", op="github.write", args={"stage_id": "ABC-STG-001", "base": "main"})
+        req = SimpleNamespace(steps=(step,), effects=(step,))
+        # 1. Direct launch without Owner approval is rejected before preflight or Thread.start().
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.exchange_result, req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+        start.assert_not_called()
+        self.assertEqual(app.load_external_effects().effects, ())
+        # 2. Declined effect is never journaled.
+        allowed, approval = approve_exchange(interface, req, set())
+        self.assertEqual((allowed, approval), (frozenset(), None))
+        interface.launch(lambda *a: ("Exchange FAILED.\n- w · github.write · NOT_AUTHORIZED", "", None),
+                         req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(app.load_external_effects().effects, ())
+        # 3. Worker sees durable 'in_flight' record ALREADY on disk before executing!
+        seen_on_disk = []
+        def inspecting_worker(*_args):
+            disk = app.load_external_effects()
+            seen_on_disk.extend((e.status, e.scope, e.target) for e in disk.effects)
+            ev = app.ExchangeEvidence(
+                "OK", (make_step_outcome("w", "github.write", "OK", repo, step.args),), app.repo_key(repo))
+            return "Exchange OK.\n\n- w · github.write · OK", "", None, ev
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        interface.launch(inspecting_worker, req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(seen_on_disk, [("in_flight", "owner/repo", "github.pr:owner/repo:stage/ABC-STG-001->main")])
+        self.assertEqual(app.load_external_effects().effects, ())
+        # 4. Replayed approval token is rejected.
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(inspecting_worker, req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        start.assert_not_called()
+        # 5. Synchronous worker Thread.start() failure + cleanup success removes preflight record.
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        patcher, worker_calls = patch_worker_start(RuntimeError("no thread"))
+        with patcher:
+            interface.launch(inspecting_worker, req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+            self.settle(10)
+        self.assertEqual(len(worker_calls), 1)
+        self.assertEqual(app.load_external_effects().effects, ())
+        # 6. Synchronous worker Thread.start() failure + cleanup failure retains conservative protection!
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        patcher, worker_calls = patch_worker_start(RuntimeError("no thread"))
+        with patcher, patch.object(
+                app, "remove_job_effects",
+                return_value=(False, app.ExternalStoreState(False, app.load_external_effects().effects, "unlink failed"))):
+            interface.launch(inspecting_worker, req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+            self.settle(10)
+        self.assertEqual(len(worker_calls), 1)
+        self.assertFalse(interface.external_store.healthy)
+        self.assertTrue(interface.external_shown)
+        self.assertTrue(interface.reset_corrupt_external())
+
+    def test_exchange_evidence_trust_boundary_blocks_missing_foreign_and_stale_evidence(self):
+        interface = self.interface
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "ev-repo",
+                         origin="https://github.com/Owner/Repo.git")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
+        step = SimpleNamespace(name="w", op="github.write", args={"stage_id": "ABC-STG-001", "base": "main"})
+        req = SimpleNamespace(steps=(step,), effects=(step,))
+        # 1. Missing ExchangeEvidence with "Exchange OK." text cannot clear write-ahead record!
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        interface.launch(lambda *a: ("Exchange OK.\n\n- w · github.write · OK", "", None),
+                         req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertEqual(len(interface.external_store.effects), 1)
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
+        self.assertTrue(interface.acknowledge_external(interface.external_store.effects[0].effect_id,
+                                                       interface.external_store.effects[0].target))
+        # 2. Foreign job_id cannot clear write-ahead record.
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        bad_ev = app.ExchangeEvidence(
+            "OK", (make_step_outcome("w", "github.write", "OK", repo, step.args),), app.repo_key(repo), job_id=999999)
+        interface.launch(lambda *a: ("Exchange OK.\n\n- w · github.write · OK", "", None, bad_ev),
+                         req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
+        self.assertTrue(interface.acknowledge_external(interface.external_store.effects[0].effect_id,
+                                                       interface.external_store.effects[0].target))
+        # 3. Wrong repo_key cannot clear write-ahead record.
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        wrong_repo_ev = app.ExchangeEvidence(
+            "OK", (make_step_outcome("w", "github.write", "OK", repo, step.args),), "other-repo-key")
+        interface.launch(lambda *a: ("Exchange OK.\n\n- w · github.write · OK", "", None, wrong_repo_ev),
+                         req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
+        self.assertTrue(interface.acknowledge_external(interface.external_store.effects[0].effect_id,
+                                                       interface.external_store.effects[0].target))
+        # 4. Presentation failure after recording UNKNOWN does not weaken durable state.
+        allowed, approval = approve_exchange(interface, req, {"w"})
+        with patch.object(interface, "present", side_effect=RuntimeError("render boom")):
+            interface.launch(
+                exchange_worker(req, repo, "Exchange FAILED.\n- w · github.write · UNKNOWN",
+                                [make_step_outcome("w", "github.write", "UNKNOWN", repo, step.args, "lost")]),
+                req, repo, self.root, allowed, action="Run Exchange", approval=approval)
+            self.settle()
+        self.assertEqual(len(interface.external_store.effects), 1)
+        self.assertEqual(interface.external_store.effects[0].status, "unknown")
+
+    def test_gui_subprocess_kill_during_chained_ref_exchange_blocks_clone_b_on_restart(self):
+        state_dir = self.root / "gui-crash-state"
+        sentinel = self.root / "gui-remote-pr.done"
+        clone_a = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "gui-clone-a",
+                            origin="https://github.com/Owner/Repo.git")
+        clone_b = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "gui-clone-b",
+                            origin="git@github.com:Owner/Repo.git")
+        other = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "gui-other",
+                          origin="https://github.com/Owner/Other.git")
+        child_code = (
+            "import os, sys, tkinter as tk\n"
+            "from pathlib import Path\n"
+            "from types import SimpleNamespace\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "os.environ['LLM_BRIDGE_STATE_DIR'] = sys.argv[1]\n"
+            "import app\n"
+            "repo = Path(sys.argv[2])\n"
+            "sentinel = Path(sys.argv[3])\n"
+            "w = tk.Tk()\n"
+            "ui = app.App(w)\n"
+            "ui.repo = repo\n"
+            "ui.refresh_context()\n"
+            "c = SimpleNamespace(name='c1', op='git.candidate', args={'mission': 'm.zip'})\n"
+            "p = SimpleNamespace(name='pr1', op='github.write', args={'stage_id': {'$ref': 'c1.output.stage_id'}, 'base': 'main'})\n"
+            "req = SimpleNamespace(steps=(c, p), effects=(c, p))\n"
+            "approval = app.ExchangeApproval('tok', id(req), frozenset({'c1', 'pr1'}))\n"
+            "ui._approvals['tok'] = approval\n"
+            "def boom(*_a):\n"
+            "    st = app.load_external_effects()\n"
+            "    assert st.healthy and len(st.effects) == 2 and all(e.status == 'in_flight' for e in st.effects)\n"
+            "    sentinel.write_text('PR_CREATED', encoding='utf-8')\n"
+            "    print('READY', flush=True)\n"
+            "    sys.stdin.read()\n"
+            "ui.launch(boom, req, repo, repo.parent, frozenset({'c1', 'pr1'}), action='Run Exchange', approval=approval)\n"
+            "sys.stdin.read()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(state_dir), str(clone_a), str(sentinel)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            if line != "READY":
+                proc.kill()
+                proc.wait(timeout=10)
+                self.fail(f"Unexpected child output {line!r}: {proc.stderr.read()}")
+            self.assertTrue(sentinel.is_file())
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        # Start a genuinely fresh App window on the same state directory!
+        prev_env = os.environ.get("LLM_BRIDGE_STATE_DIR")
+        os.environ["LLM_BRIDGE_STATE_DIR"] = str(state_dir)
+        w2 = tk.Tk()
+        try:
+            restarted = app.App(w2)
+            w2.update()
+            self.assertTrue(restarted.external_shown)
+            self.assertEqual(len(restarted.external_store.effects), 2)
+            self.assertTrue(all(e.status == "unknown" for e in restarted.external_store.effects))
+            literal_pr = SimpleNamespace(steps=(SimpleNamespace(
+                name="p2", op="github.write", args={"stage_id": "S01", "base": "main"}),))
+            chained = SimpleNamespace(steps=(
+                SimpleNamespace(name="c1", op="git.candidate", args={"mission": "m.zip"}),
+                SimpleNamespace(name="pr1", op="github.write",
+                                args={"stage_id": {"$ref": "c1.output.stage_id"}, "base": "main"}),
+            ))
+            # Both literal S01 and chained $ref retries blocked from clone B; unrelated repo allowed!
+            self.assertIsNotNone(app.check_external_retry_block(literal_pr, clone_b, frozenset({"p2"})))
+            self.assertIsNotNone(app.check_external_retry_block(chained, clone_b, frozenset({"c1", "pr1"})))
+            self.assertIsNone(app.check_external_retry_block(literal_pr, other, frozenset({"p2"})))
+            # Reconciling PR effect leaves git.candidate effect intact.
+            pr_eff = next(e for e in restarted.external_store.effects if e.domain == "github_pr")
+            self.assertTrue(restarted.acknowledge_external(pr_eff.effect_id, pr_eff.target))
+            self.assertEqual([e.domain for e in restarted.external_store.effects], ["local_git_ref"])
+            if restarted.poll_job is not None:
+                w2.after_cancel(restarted.poll_job)
+        finally:
+            w2.destroy()
+            if prev_env is None:
+                os.environ.pop("LLM_BRIDGE_STATE_DIR", None)
+            else:
+                os.environ["LLM_BRIDGE_STATE_DIR"] = prev_env
 
 
 @HAS_TK
