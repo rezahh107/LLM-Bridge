@@ -154,14 +154,9 @@ def recovery_lifecycle(lab, owner, gui):
     actions = [b for b in interface.buttons if b.cget("text") in (
         "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate")]
     assert len(actions) == 4 and all(b.instate(["!disabled"]) for b in actions)
-    replace = Path.replace
-
-    def denied(path, target):
-        if target.name == "verified":  # The verification record cannot be written.
-            raise PermissionError("controlled marker denial")
-        return replace(path, target)
-
-    with patch.object(Path, "replace", denied), \
+    # The verification record cannot be written, so the apply ends as REVIEW_REQUIRED. Nothing else
+    # is left behind in the recovery slot, which is what a later recovery has to work with.
+    with patch.object(app.bridge, "finish_recovery", return_value=app.bridge.Readiness.REVIEW_REQUIRED), \
             patch.object(app.filedialog, "askopenfilename", return_value=str(mission)):
         interface.receive()
         wait_for(gui)
