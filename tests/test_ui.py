@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 try:
     import tkinter as tk
 except ImportError:
@@ -248,9 +249,10 @@ class QuickGuide(unittest.TestCase):
         english = self.html.split('id="en"', 1)[1].split('id="fa"', 1)[0]
         persian = self.html.split('id="fa"', 1)[1]
         for fragment in ("Detached HEAD", "for that repository only", "same repository",
-                         "never unlocks it", "locks nothing"):
+                         "never unlocks it", "locks nothing", "Reconcile external effects", "github.write"):
             self.assertIn(fragment, english, fragment)
-        for fragment in ("Detached HEAD", "Cleanup", "Recover Candidates", "<em>همان</em>"):
+        for fragment in ("Detached HEAD", "Cleanup", "Recover Candidates", "<em>همان</em>",
+                         "Reconcile external effects", "github.write"):
             self.assertIn(fragment, persian, fragment)
 
     def test_colors_keep_wcag_aa(self):
@@ -274,10 +276,14 @@ class Window(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        env = patch.dict(os.environ, {"LLM_BRIDGE_STATE_DIR": str(self.root / "state")})
+        env.start()
+        self.addCleanup(env.stop)
         self.window = tk.Tk()
         self.addCleanup(self.window.destroy)
         self.interface = app.App(self.window)
-        self.addCleanup(lambda: self.window.after_cancel(self.interface.poll_job))
+        self.addCleanup(lambda: self.interface.poll_job is not None
+                        and self.window.after_cancel(self.interface.poll_job))
         self.window.update()
 
     def button(self, label):
@@ -791,12 +797,15 @@ class Results(Window):
 
 
 class AdversarialContract(unittest.TestCase):
-    """Pure contract checks for typed result parsing, mutation scope, repo identity and disk slots."""
+    """Pure contract checks for typed result parsing, effect domains, branch gates, and durable external state."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        env = patch.dict(os.environ, {"LLM_BRIDGE_STATE_DIR": str(self.root / "state")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_parse_result_rejects_malformed_envelopes_and_wrong_types(self):
         repo = fake_repo(self.root, "ref: refs/heads/work")
@@ -836,26 +845,118 @@ class AdversarialContract(unittest.TestCase):
         self.assertIsNone(app.job_repo("Sync repository", ("   ",)))
         self.assertIsNone(app.job_repo("Check Snapshot", (repo,)))
 
-    def test_operation_mutates_repo_distinguishes_mutating_and_read_only_exchanges(self):
+    def test_operation_mutates_repo_separates_local_checkout_from_external_exchange_domains(self):
         repo = fake_repo(self.root, "ref: refs/heads/work")
         class FakeStep:
-            def __init__(self, name, op):
-                self.name, self.op = name, op
+            def __init__(self, name, op, args=None):
+                self.name, self.op, self.args = name, op, args or {}
         class FakeRequest:
             def __init__(self, steps):
                 self.steps = steps
-        ro_req = FakeRequest([FakeStep("a", "git.inspect"), FakeStep("b", "github.write")])
-        mut_req = FakeRequest([FakeStep("a", "git.inspect"), FakeStep("b", "git.candidate")])
+        req = FakeRequest([
+            FakeStep("a", "git.inspect"),
+            FakeStep("b", "git.candidate", {"mission": "M1.zip"}),
+            FakeStep("c", "git.push", {"stage_id": "ABC-STG-001"}),
+            FakeStep("d", "github.write", {"stage_id": "ABC-STG-001", "base": "main"}),
+        ])
         self.assertTrue(app.operation_mutates_repo("Apply mission", (repo, self.root), repo))
         self.assertTrue(app.operation_mutates_repo("Sync repository", (repo,), repo))
         self.assertFalse(app.operation_mutates_repo("Capture for specialist", (repo, self.root), repo))
         self.assertFalse(app.operation_mutates_repo("Prepare Patch Candidate", (repo, self.root), repo))
         self.assertFalse(app.operation_mutates_repo("Check Snapshot", (self.root,), None))
-        self.assertFalse(app.operation_mutates_repo("Run Exchange", (mut_req, None, self.root, frozenset({"b"})), None))
-        self.assertFalse(app.operation_mutates_repo("Run Exchange", (ro_req, repo, self.root, frozenset({"b"})), repo))
-        self.assertFalse(app.operation_mutates_repo("Run Exchange", (mut_req, repo, self.root, frozenset()), repo))
-        self.assertTrue(app.operation_mutates_repo("Run Exchange", (mut_req, repo, self.root, frozenset({"b"})), repo))
-        self.assertTrue(app.operation_mutates_repo("Run Exchange", (object(), repo, self.root, frozenset()), repo))
+        # Exchange effects use their own durable domain tracking, not local checkout locks.
+        self.assertFalse(app.operation_mutates_repo("Run Exchange", (req, repo, self.root, frozenset({"b", "c", "d"})), repo))
+        targets = app.exchange_effect_targets(req, repo, allowed=frozenset({"b", "c", "d"}))
+        self.assertEqual([t[1] for t in targets], ["local_git_ref", "remote_git", "github_pr"])
+        self.assertEqual(app.exchange_effect_targets(req, repo, allowed=frozenset({"a"})), ())
+
+    def test_external_effect_store_handles_missing_corrupt_truncated_and_targeted_ack(self):
+        store_file = self.root / "state" / "ui-pending-effects.json"
+        # Missing file is healthy and empty.
+        missing = app.load_external_effects(store_file)
+        self.assertTrue(missing.healthy)
+        self.assertEqual(missing.effects, ())
+        # Record two independent targets (GitHub PR + remote push).
+        e1 = app.PendingExternalEffect("eff-1", 10, "github_pr", "github.write",
+                                       "github.pr:repoA:stage/ABC-STG-001->main", "repoA",
+                                       "2026-12-28T00:00:00+00:00", "Inspect PR")
+        e2 = app.PendingExternalEffect("eff-2", 11, "remote_git", "git.push",
+                                       "remote.branch:repoA:stage/ABC-STG-001", "repoA",
+                                       "2026-12-28T00:00:01+00:00", "Inspect origin")
+        saved = app.record_external_effects((e1, e2), store_file)
+        self.assertTrue(saved.healthy)
+        self.assertEqual(len(saved.effects), 2)
+        reloaded = app.load_external_effects(store_file)
+        self.assertEqual(reloaded.effects, saved.effects)
+        # Wrong target identity cannot acknowledge an effect.
+        ok, state = app.acknowledge_external_effect("eff-1", "github.pr:repoA:stage/OTHER->main", store_file)
+        self.assertFalse(ok)
+        self.assertEqual(len(state.effects), 2)
+        # Reconciling eff-1 leaves eff-2 pending and durable.
+        ok, state = app.acknowledge_external_effect("eff-1", e1.target, store_file)
+        self.assertTrue(ok)
+        self.assertEqual([e.effect_id for e in state.effects], ["eff-2"])
+        # Corrupt / truncated JSON fails closed (never treated as absence of pending work).
+        store_file.write_bytes(b'{"schema": "llm-bridge-ui-effects/1", "effects": [{"effect_id":')
+        corrupt = app.load_external_effects(store_file)
+        self.assertFalse(corrupt.healthy)
+        # Recording new effects does not silently overwrite a corrupt store.
+        still_corrupt = app.record_external_effects((e1,), store_file)
+        self.assertFalse(still_corrupt.healthy)
+        # Explicit reset restores a healthy empty store.
+        reset = app.reset_corrupt_external_store(store_file)
+        self.assertTrue(reset.healthy)
+        self.assertEqual(reset.effects, ())
+
+    def test_branch_eligibility_policy_covers_all_repository_and_head_states(self):
+        usable_repos = (
+            fake_repo(self.root, "ref: refs/heads/main", "b-main"),
+            fake_repo(self.root, "ref: refs/heads/master", "b-master"),
+            fake_repo(self.root, "ref: refs/heads/work", "b-work"),
+            fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "b-stage"),
+        )
+        for repo in usable_repos:
+            for action in app.REPOSITORY_ACTIONS:
+                self.assertIsNone(app.check_branch_eligibility(action, repo), (repo.name, action))
+        plain = self.root / "b-plain"
+        plain.mkdir()
+        unreadable = fake_repo(self.root, "", "b-unreadable")
+        (unreadable / ".git/HEAD").write_bytes(b"")
+        malformed = fake_repo(self.root, "not-a-ref", "b-malformed")
+        multiline = fake_repo(self.root, "ref: refs/heads/main\nref: refs/heads/other", "b-multi")
+        detached = fake_repo(self.root, HEAD, "b-detached")
+        for bad_repo in (None, plain, unreadable, malformed, multiline, detached):
+            for action in app.REPOSITORY_ACTIONS:
+                self.assertIsNotNone(app.check_branch_eligibility(action, bad_repo), (bad_repo, action))
+        class FakeStep:
+            def __init__(self, op):
+                self.op = op
+        class FakeReq:
+            def __init__(self, ops):
+                self.steps = [FakeStep(op) for op in ops]
+        # Branch-dependent Exchange ops blocked on detached/invalid; GitHub-only allowed on detached & None.
+        self.assertIsNotNone(app.check_branch_eligibility("Run Exchange", detached, FakeReq(["git.inspect"])))
+        self.assertIsNotNone(app.check_branch_eligibility("Run Exchange", detached, FakeReq(["git.push"])))
+        self.assertIsNone(app.check_branch_eligibility("Run Exchange", detached, FakeReq(["github.read"])))
+        self.assertIsNone(app.check_branch_eligibility("Run Exchange", None, FakeReq(["github.read"])))
+        self.assertIsNone(app.check_branch_eligibility("Run Exchange", plain, FakeReq(["bridge.describe", "github.manual"])))
+        self.assertIsNotNone(app.check_branch_eligibility("Run Exchange", plain, FakeReq(["github.write"])))
+
+    def test_classify_result_distinguishes_github_write_unknown_owner_action_and_partial_effects(self):
+        gw = app.classify_result("Run Exchange",
+                                 "Exchange FAILED. The answer was NOT saved.\n\n- c · github.write · UNKNOWN\n  timeout")
+        self.assertEqual(gw.state, "review")
+        self.assertIn("GitHub", gw.line1)
+        self.assertIn("Recover Candidates does not check GitHub", gw.line2)
+        oa = app.classify_result("Run Exchange",
+                                 "Exchange OWNER_ACTION. The answer was saved to x\n\n- m · github.manual · OWNER_ACTION")
+        self.assertEqual(oa.state, "success")
+        self.assertIn("Owner-only manual step", oa.line1)
+        mixed = app.classify_result("Run Exchange",
+                                    "Exchange PARTIAL. The answer was saved to x\n\n"
+                                    "- p · git.push · OK\n- w · github.write · FAILED\n  HTTP 422")
+        self.assertEqual(mixed.state, "rejected")
+        self.assertIn("earlier effectful step succeeded", mixed.line1)
 
     def test_disk_recovery_state_distinguishes_none_cleanup_and_blocked(self):
         repo = fake_repo(self.root, "ref: refs/heads/work", "disk")
@@ -946,31 +1047,244 @@ class AdversarialWindow(Window):
         self.assertTrue(interface.recovery_shown)
         self.assert_repository_actions(True)
 
-    def test_exchange_mutating_unknown_or_uncertain_locks_while_readonly_exchange_does_not(self):
+    def test_exchange_effects_domains_retry_blocking_and_persistence_across_restarts(self):
         interface = self.interface
         class FakeStep:
-            def __init__(self, name, op):
-                self.name, self.op = name, op
+            def __init__(self, name, op, args=None):
+                self.name, self.op, self.args = name, op, args or {}
         class FakeRequest:
             def __init__(self, steps):
                 self.steps = steps
-        repo_ro = self.select("ref: refs/heads/work", "ex-ro")
-        ro_req = FakeRequest([FakeStep("a", "git.inspect")])
-        interface.launch(lambda *a: (app.uncertain_failure(RuntimeError("x")), "", None),
-                         ro_req, repo_ro, self.root, frozenset(), action="Run Exchange")
-        self.settle()
-        self.assertFalse(interface.locked_for(repo_ro))
-        self.assert_repository_actions(True)
+            @property
+            def effects(self):
+                return [s for s in self.steps if app.is_effectful_exchange_op(s.op)]
 
-        repo_mut = self.select("ref: refs/heads/work", "ex-mut")
-        mut_req = FakeRequest([FakeStep("p", "git.push")])
-        unknown_report = "Exchange FAILED. The answer was NOT saved.\n\n- p · git.push · UNKNOWN\n  network lost"
-        interface.launch(lambda *a: (unknown_report, "", None),
-                         mut_req, repo_mut, self.root, frozenset({"p"}), action="Run Exchange")
+        # 1. github.write UNKNOWN with no selected repository: review state, durable, retry blocked.
+        gw_no_repo = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
+        gw_report = "Exchange FAILED. The answer was NOT saved.\n\n- w · github.write · UNKNOWN\n  GITHUB_TIMEOUT"
+        interface.launch(lambda *a: (gw_report, "", None), gw_no_repo, None, self.root, frozenset({"w"}), action="Run Exchange")
         self.settle()
-        self.assertTrue(interface.locked_for(repo_mut))
         self.assertEqual(interface.lifecycle, "review")
-        self.assert_repository_actions(False)
+        self.assertFalse(interface.recovery_locked)
+        self.assertFalse(interface.recovery_shown)
+        self.assertTrue(interface.external_shown)
+        self.assertEqual(len(interface.external_store.effects), 1)
+        eff_no_repo = interface.external_store.effects[0]
+        self.assertEqual((eff_no_repo.domain, eff_no_repo.op), ("github_pr", "github.write"))
+        # Retry of same target blocked before thread launch.
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.exchange_result, gw_no_repo, None, self.root, frozenset({"w"}), action="Run Exchange")
+        start.assert_not_called()
+        self.assertIn("Unresolved external effect", interface.clip)
+        self.assertTrue(interface.acknowledge_external(eff_no_repo.effect_id, eff_no_repo.target))
+        self.assertFalse(interface.external_shown)
+
+        # 2. github.write UNKNOWN with a selected repository: does NOT lock local repo, DOES block retry & survive restart.
+        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "ex-github")
+        gw_req = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
+        interface.launch(lambda *a: (gw_report, "", None), gw_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertFalse(interface.locked_for(repo))
+        self.assert_repository_actions(True)  # Local checkout actions stay usable!
+        self.assertTrue(interface.external_shown)
+        # Read-only Exchange remains allowed while github.write is pending.
+        ro_req = FakeRequest([FakeStep("r", "github.read", {"what": "pull_requests"})])
+        interface.launch(lambda *a: ("Exchange OK. Saved.\n\n- r · github.read · OK", "", None),
+                         ro_req, repo, self.root, frozenset(), action="Run Exchange")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "success")
+        self.assertTrue(interface.external_shown)
+        # Different PR target is allowed; same PR target is blocked.
+        gw_other = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-002", "base": "main"})])
+        self.assertIsNone(app.check_external_retry_block(gw_other, repo, frozenset({"w"})))
+        self.assertIsNotNone(app.check_external_retry_block(gw_req, repo, frozenset({"w"})))
+        # 3. git.push UNKNOWN + git.candidate UNKNOWN also record durable targets independently.
+        push_req = FakeRequest([FakeStep("p", "git.push", {"stage_id": "ABC-STG-001"})])
+        push_report = "Exchange FAILED. The answer was NOT saved.\n\n- p · git.push · UNKNOWN\n  origin unreadable"
+        interface.launch(lambda *a: (push_report, "", None), push_req, repo, self.root, frozenset({"p"}), action="Run Exchange")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertFalse(interface.locked_for(repo))
+        cand_req = FakeRequest([FakeStep("c", "git.candidate", {"mission": "M1.zip"})])
+        cand_report = "Exchange FAILED. The answer was NOT saved.\n\n- c · git.candidate · UNKNOWN\n  interrupted"
+        interface.launch(lambda *a: (cand_report, "", None), cand_req, repo, self.root, frozenset({"c"}), action="Run Exchange")
+        self.settle()
+        self.assertEqual({e.domain for e in interface.external_store.effects}, {"github_pr", "remote_git", "local_git_ref"})
+        # 4. Restart: fresh App instance still sees all 3 pending effects and blocks unsafe retries!
+        w2 = tk.Tk()
+        try:
+            restarted = app.App(w2)
+            w2.update()
+            self.assertTrue(restarted.external_shown)
+            self.assertEqual({e.domain for e in restarted.external_store.effects}, {"github_pr", "remote_git", "local_git_ref"})
+            with patch.object(app.threading.Thread, "start") as start:
+                restarted.launch(restarted.exchange_result, gw_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+                restarted.launch(restarted.exchange_result, push_req, repo, self.root, frozenset({"p"}), action="Run Exchange")
+            start.assert_not_called()
+            # Reconciling github.write leaves git.push and git.candidate pending & blocked.
+            pr_eff = next(e for e in restarted.external_store.effects if e.domain == "github_pr")
+            self.assertFalse(restarted.acknowledge_external(pr_eff.effect_id, "wrong-target"))
+            self.assertTrue(restarted.acknowledge_external(pr_eff.effect_id, pr_eff.target))
+            self.assertEqual({e.domain for e in restarted.external_store.effects}, {"remote_git", "local_git_ref"})
+            self.assertIsNone(app.check_external_retry_block(gw_req, repo, frozenset({"w"})))
+            self.assertIsNotNone(app.check_external_retry_block(push_req, repo, frozenset({"p"})))
+            for rem in list(restarted.external_store.effects):
+                self.assertTrue(restarted.acknowledge_external(rem.effect_id, rem.target))
+            self.assertFalse(restarted.external_shown)
+            if restarted.poll_job is not None:
+                w2.after_cancel(restarted.poll_job)
+        finally:
+            w2.destroy()
+
+    def test_exchange_non_unknown_outcomes_never_record_pending_external_effects(self):
+        interface = self.interface
+        class FakeStep:
+            def __init__(self, name, op, args=None):
+                self.name, self.op, self.args = name, op, args or {}
+        class FakeRequest:
+            def __init__(self, steps):
+                self.steps = steps
+        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "ex-clean")
+        cases = (
+            ("owner_action", FakeRequest([FakeStep("m", "github.manual")]), frozenset(),
+             "Exchange OWNER_ACTION. The answer was saved to x\n\n- m · github.manual · OWNER_ACTION", "success"),
+            ("not_authorized", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset(),
+             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · NOT_AUTHORIZED", "rejected"),
+            ("proven_failed", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset({"w"}),
+             "Exchange FAILED. The answer was saved to x\n\n- w · github.write · FAILED\n  NOT_CREATED: HTTP 422", "rejected"),
+            ("all_ok", FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]), frozenset({"w"}),
+             "Exchange OK. The answer was saved to x\n\n- w · github.write · OK", "success"),
+            ("mixed_ok_failed", FakeRequest([FakeStep("p", "git.push", {"stage_id": "ABC-STG-001"}),
+                                             FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})]),
+             frozenset({"p", "w"}),
+             "Exchange PARTIAL. The answer was saved to x\n\n- p · git.push · OK\n- w · github.write · FAILED", "rejected"),
+        )
+        for label, req, allowed, report, expected_state in cases:
+            with self.subTest(case=label):
+                interface.launch(lambda *a, r=report: (r, "", None), req, repo, self.root, allowed, action="Run Exchange")
+                self.settle()
+                self.assertEqual(interface.lifecycle, expected_state)
+                self.assertEqual(interface.external_store.effects, ())
+                self.assertFalse(interface.external_shown)
+                self.assertFalse(interface.locked_for(repo))
+
+    def test_corrupt_external_store_blocks_effectful_exchange_but_keeps_readonly_and_local_usable(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/stage/ABC-STG-001", "corrupt-store")
+        store_path = app.external_effects_path()
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        store_path.write_bytes(b"{corrupt truncated")
+        interface.refresh_context()
+        self.assertFalse(interface.external_store.healthy)
+        self.assertTrue(interface.external_shown)
+        self.assert_repository_actions(True)
+        class FakeStep:
+            def __init__(self, name, op, args=None):
+                self.name, self.op, self.args = name, op, args or {}
+        class FakeRequest:
+            def __init__(self, steps):
+                self.steps = steps
+        eff_req = FakeRequest([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001"})])
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.exchange_result, eff_req, repo, self.root, frozenset({"w"}), action="Run Exchange")
+        start.assert_not_called()
+        self.assertIn("unreadable", interface.clip)
+        ro_req = FakeRequest([FakeStep("r", "github.read", {"what": "repository"})])
+        interface.launch(lambda *a: ("Exchange OK. Saved.\n\n- r · github.read · OK", "", None),
+                         ro_req, repo, self.root, frozenset(), action="Run Exchange")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "success")
+        self.assertTrue(interface.reset_corrupt_external())
+        self.assertFalse(interface.external_shown)
+
+    def test_direct_method_and_launch_calls_cannot_bypass_branch_eligibility(self):
+        interface = self.interface
+        plain = self.root / "direct-plain"
+        plain.mkdir()
+        unreadable = fake_repo(self.root, "", "direct-unreadable")
+        (unreadable / ".git/HEAD").write_bytes(b"")
+        malformed = fake_repo(self.root, "not-a-branch", "direct-malformed")
+        multiline = fake_repo(self.root, "ref: refs/heads/work\nref: refs/heads/other", "direct-multi")
+        detached = fake_repo(self.root, HEAD, "direct-detached")
+        class FakeStep:
+            def __init__(self, name, op):
+                self.name, self.op = name, op
+        class FakeReq:
+            def __init__(self, ops):
+                self.steps = [FakeStep(f"s{i}", op) for i, op in enumerate(ops)]
+        branch_ex = FakeReq(["git.inspect"])
+        for bad in (detached, plain, unreadable, malformed, multiline):
+            with self.subTest(repo=bad.name):
+                with patch.object(app.filedialog, "askdirectory", return_value=str(bad)):
+                    interface.select()
+                with patch.object(app.threading.Thread, "start") as start, \
+                        patch.object(app.filedialog, "asksaveasfilename") as save_dlg, \
+                        patch.object(app.filedialog, "askopenfilename") as open_dlg:
+                    interface.sync()
+                    interface.capture()
+                    interface.receive()
+                    interface.patch()
+                    interface.use_mission(interface.apply_result, action="Apply mission")
+                    interface.launch(interface.sync_result, bad, action="Sync repository")
+                    interface.launch(interface.capture_result, bad, self.root / "z.zip", action="Capture for specialist")
+                    interface.launch(interface.apply_result, bad, self.root / "m.zip", action="Apply mission")
+                    interface.launch(interface.patch_result, bad, self.root / "m.zip", action="Prepare Patch Candidate")
+                    interface.launch(interface.exchange_result, branch_ex, bad, self.root, frozenset(), action="Run Exchange")
+                start.assert_not_called()
+                save_dlg.assert_not_called()
+                open_dlg.assert_not_called()
+        # Authorized read-only Check Snapshot, GitHub-only Exchange and global recovery remain allowed on Detached HEAD.
+        with patch.object(app.filedialog, "askdirectory", return_value=str(detached)):
+            interface.select()
+        interface.launch(lambda p: ("The Snapshot is complete: 1 files, 0 listed.", "", None),
+                         self.root / "s.zip", action="Check Snapshot")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "success")
+        gh_ex = FakeReq(["github.read"])
+        interface.launch(lambda *a: ("Exchange OK. Saved.\n\n- s0 · github.read · OK", "", None),
+                         gh_ex, detached, self.root, frozenset(), action="Run Exchange")
+        self.settle()
+        self.assertEqual(interface.lifecycle, "success")
+        with self.recovery_double("Nothing needs recovery.", True):
+            self.button("Recover Candidates").invoke()
+            self.settle()
+        self.assertEqual(interface.lifecycle, "success")
+
+    def test_strict_recovery_evidence_requires_exact_active_job_id_and_blocks_replays(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work", "strict-job")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        self.assertTrue(interface.recovery_locked)
+        # 1. Raw tuple carrying RecoveryEvidence with job_id=None cannot release the lock!
+        self.feed(app.RECOVER, "Nothing needs recovery.", evidence=app.RecoveryEvidence(app.repo_key(repo), True, job_id=None))
+        self.assertTrue(interface.recovery_locked)
+        # 2. Evidence delivered with no active job (stray JobResult) cannot release the lock!
+        stray_job = app.JobContext(777, app.RECOVER, repo, app.repo_key(repo), False)
+        interface.results.put(app.JobResult("Nothing needs recovery.", "", None,
+                                            app.RecoveryEvidence(app.repo_key(repo), True, 777),
+                                            stray_job, "returned"))
+        interface.poll()
+        self.assertTrue(interface.recovery_locked)
+        # 3. Real complete recovery releases the lock; replaying that exact JobResult after a new lock fails!
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True):
+            self.recover_now()
+        self.assertFalse(interface.recovery_locked)
+        used_id = interface._next_job_id
+        self.feed("Apply mission", PAYLOADS["partial"])
+        self.assertTrue(interface.recovery_locked)
+        replay_job = app.JobContext(used_id, app.RECOVER, repo, app.repo_key(repo), False)
+        interface.results.put(app.JobResult("Nothing needs recovery.", "", None,
+                                            app.RecoveryEvidence(app.repo_key(repo), True, used_id),
+                                            replay_job, "returned"))
+        interface.poll()
+        self.assertTrue(interface.recovery_locked)
+        # 4. Wrong action carrying RecoveryEvidence raises malformed / never releases lock.
+        interface.launch(lambda p: ("Nothing needs recovery.", "", None,
+                                    app.RecoveryEvidence(app.repo_key(repo), True, interface._next_job_id + 1)),
+                         self.root / "s.zip", action="Check Snapshot")
+        self.settle()
+        self.assertTrue(interface.recovery_locked)
 
     def test_foreign_job_id_and_stale_results_cannot_release_lock_or_corrupt_active_job(self):
         interface, release = self.interface, threading.Event()
@@ -1122,6 +1436,65 @@ class AdversarialWindow(Window):
             self.button("Recover Candidates").invoke()
             self.settle()
         self.assertEqual(seen, [None])
+
+    def test_chained_ref_exchange_unknown_resolves_target_and_blocks_ref_retry(self):
+        interface = self.interface
+        repo = fake_repo(self.root, "ref: refs/heads/work", "chain-repo")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
+        cand_step = SimpleNamespace(name="c1", op="git.candidate", args={"mission": "m.zip"})
+        pr_step = SimpleNamespace(name="pr1", op="github.write",
+                                  args={"stage_id": {"$ref": "c1.output.stage_id"}, "base": "main"})
+        chained = SimpleNamespace(steps=(cand_step, pr_step), effects=(cand_step, pr_step))
+        fake_answer = SimpleNamespace(
+            status="PARTIAL", path=self.root / "ans.zip",
+            text="- c1 · git.candidate · OK\n- pr1 · github.write · UNKNOWN · timeout",
+            results=[
+                {"id": "c1", "op": "git.candidate", "status": "OK", "output": {"stage_id": "S77"}},
+                {"id": "pr1", "op": "github.write", "status": "UNKNOWN", "error": "timeout"},
+            ],
+        )
+        fake_mod = SimpleNamespace(run=lambda *a, **kw: fake_answer,
+                                   quote_triggers=lambda s: s, OPERATIONS={})
+        real_cm = app.bridge.candidate_module
+        with patch.object(app.bridge, "candidate_module",
+                          side_effect=lambda name: fake_mod if name == "exchange" else real_cm(name)):
+            interface.launch(interface.exchange_result, chained, repo, self.root, frozenset({"c1", "pr1"}),
+                             action="Run Exchange")
+            self.settle()
+        self.assertEqual(len(interface.external_store.effects), 1)
+        self.assertIn("stage/S77->main", interface.external_store.effects[0].target)
+        # Both literal stage/S77 and chained $ref retries must be blocked.
+        called = []
+        literal_pr = SimpleNamespace(steps=(SimpleNamespace(
+            name="p2", op="github.write", args={"stage_id": "S77", "base": "main"}),))
+        interface.launch(lambda *a: called.append("literal") or ("ok", "", None),
+                         literal_pr, repo, self.root, frozenset({"p2"}), action="Run Exchange")
+        interface.launch(lambda *a: called.append("ref") or ("ok", "", None),
+                         chained, repo, self.root, frozenset({"c1", "pr1"}), action="Run Exchange")
+        self.assertEqual(called, [])
+
+    def test_external_store_write_failure_fails_closed_in_memory(self):
+        interface = self.interface
+        repo = fake_repo(self.root, "ref: refs/heads/work", "disk-fail-repo")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
+        step = SimpleNamespace(name="pr1", op="github.write", args={"stage_id": "S88", "base": "main"})
+        req = SimpleNamespace(steps=(step,), effects=(step,))
+        with patch.object(app, "save_external_effects", side_effect=OSError("disk full")):
+            interface.launch(lambda *a: ("Exchange FAILED.\n- pr1 · github.write · UNKNOWN", "", None),
+                             req, repo, self.root, frozenset({"pr1"}), action="Run Exchange")
+            self.settle()
+        # Refreshing the UI must NOT wipe the in-memory persistence failure.
+        interface.refresh_context()
+        self.assertFalse(interface.external_store.healthy)
+        self.assertTrue(interface.external_shown)
+        called = []
+        interface.launch(lambda *a: called.append(True) or ("ok", "", None),
+                         req, repo, self.root, frozenset({"pr1"}), action="Run Exchange")
+        self.assertEqual(called, [])
+        self.assertTrue(interface.reset_corrupt_external())
+        self.assertTrue(interface.external_store.healthy)
 
 
 @HAS_TK

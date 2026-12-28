@@ -193,7 +193,33 @@ def recovery_lifecycle(lab, owner, gui):
     wait_for(gui)
     assert not interface.recovery_locked and not interface.recovery_shown, interface.clip
     assert all(b.instate(["!disabled"]) for b in actions)
-    print("Packaged GUI recovery: review lock held through an incomplete recovery and released by complete evidence")
+    # Packaged external-effect durability: github.write UNKNOWN blocks retry across restart without locking local repo.
+    class FakeStep:
+        def __init__(self, name, op, args):
+            self.name, self.op, self.args = name, op, args
+    class FakeReq:
+        def __init__(self, steps):
+            self.steps = steps
+    gw_req = FakeReq([FakeStep("w", "github.write", {"stage_id": "ABC-STG-001", "base": "main"})])
+    gw_report = "Exchange FAILED. The answer was NOT saved.\n\n- w · github.write · UNKNOWN\n  GITHUB_TIMEOUT"
+    interface.launch(lambda *a: (gw_report, "", None), gw_req, repo, lab / "recovery", frozenset({"w"}), action="Run Exchange")
+    wait_for(gui)
+    assert interface.lifecycle == "review" and interface.external_shown and not interface.recovery_locked
+    assert all(b.instate(["!disabled"]) for b in actions)
+    w_ext = app.tk.Tk()
+    try:
+        ext_restarted = app.App(w_ext)
+        w_ext.update()
+        assert ext_restarted.external_shown and len(ext_restarted.external_store.effects) == 1
+        eff = ext_restarted.external_store.effects[0]
+        assert app.check_external_retry_block(gw_req, repo, frozenset({"w"})) is not None
+        assert ext_restarted.acknowledge_external(eff.effect_id, eff.target)
+        assert not ext_restarted.external_shown
+        if ext_restarted.poll_job is not None:
+            w_ext.after_cancel(ext_restarted.poll_job)
+    finally:
+        w_ext.destroy()
+    print("Packaged GUI recovery: review lock and durable external-effect reconciliation verified across restart")
 
 
 def qualify(package, commit, *, use_gui=False):
