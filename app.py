@@ -18,7 +18,7 @@ import webbrowser
 PURPOSE = ("Safely exchange project files between your local Git repository and an "
            "AI/remote specialist who cannot access GitHub.")
 GUIDE = "QUICK_GUIDE.html"
-MIN_SIZE = (820, 520)  # Pixels at 100%. The window scales this by the display scaling.
+MIN_SIZE = (820, 560)  # Pixels at 100%. The window scales this by the display scaling.
 
 # ------------------------------------------------------------------ repository context
 
