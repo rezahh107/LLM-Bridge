@@ -422,6 +422,11 @@ class Results(Window):
         self.assertFalse(interface.recovery_box.winfo_ismapped())
         for name in ("partial", "recovery", "review", "cleanup"):
             with self.subTest(name=name):
+                # Each report is an independent presentation case; clear the prior case's lock.
+                interface.recovery_locked = False
+                interface.recovery_shown = False
+                interface.recovery_box.grid_remove()
+                interface.update_controls()
                 interface.tabs.select(interface.tools_tab)
                 self.feed("Apply mission", PAYLOADS[name])
                 self.assertTrue(interface.recovery_shown)
@@ -434,12 +439,17 @@ class Results(Window):
                 recover.assert_called_once_with()
         for name in ("success", "rejected"):
             with self.subTest(name=name):
+                interface.recovery_locked = False
+                interface.recovery_shown = False
+                interface.recovery_box.grid_remove()
+                interface.update_controls()
                 self.feed("Apply mission", PAYLOADS[name])
                 self.assertFalse(interface.recovery_shown)
                 self.assertFalse(interface.recovery_box.winfo_ismapped())
 
     def test_the_recovery_button_runs_the_same_operation_as_the_tool_tab(self):
         interface = self.interface
+        self.select("ref: refs/heads/work")
         self.feed("Apply mission", PAYLOADS["partial"])
         def recover_result(repo=None):
             return "recovered", "", None, True
@@ -534,6 +544,7 @@ class Results(Window):
         self.assertIn("banner_busy", interface.report.tag_names("1.0"))
         self.assertIn("window cannot be closed until Bridge finishes safely", interface.banner[1])
         self.assertTrue(all(b.instate(["disabled"]) for b in interface.buttons))
+        self.assertTrue(interface.recovery_button.instate(["disabled"]))
         refreshed = interface.repo_state
         interface.refresh()
         self.assertIs(interface.repo_state, refreshed)

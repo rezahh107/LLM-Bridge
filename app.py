@@ -808,7 +808,7 @@ class App:
             # Thread.start failed synchronously: the worker never ran, so no repository
             # operation began. Report a safe rejection, not an uncertain operation result.
             self.results.put((
-                "Rejected: Bridge could not start the operation; no worker was launched, "
+                "Rejected: Bridge operation did not start; no worker was launched, "
                 "so no repository action ran.\n" + bridge.diagnostic(error), "", None))
 
     def poll(self):
