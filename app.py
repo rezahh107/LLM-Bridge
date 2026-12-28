@@ -14,7 +14,19 @@ try:
     from tkinter import font as tkfont
 except ImportError as error:  # Keep non-UI repository and qualification helpers importable.
     tk = None
-    filedialog = messagebox = simpledialog = ttk = tkfont = None
+    filedialog = simpledialog = ttk = tkfont = None
+
+    class _UnavailableMessageBox:
+        @staticmethod
+        def showinfo(*_args, **_kwargs):
+            raise RuntimeError("Tkinter is unavailable; the desktop interface cannot show a dialog.")
+
+        @staticmethod
+        def showerror(*_args, **_kwargs):
+            raise RuntimeError("Tkinter is unavailable; the desktop interface cannot show a dialog.")
+
+    # Keep the dialog namespace patchable by non-GUI process-lifecycle tests.
+    messagebox = _UnavailableMessageBox()
     TK_IMPORT_ERROR = error
 else:
     TK_IMPORT_ERROR = None
