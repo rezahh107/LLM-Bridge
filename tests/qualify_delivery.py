@@ -15,7 +15,7 @@ OPERATIONAL = {"Launch.cmd", "app.py", "bridge.py", "git_runtime.py", "filesyste
                "git_metadata.py", "source_snapshot.py", "verification.py", "mission_candidate.py",
                "patch_candidate.py", "stage_package.py", "stage_lifecycle.py", "exchange.py",
                "github_cli.py", "ci_result.py", "pyproject.toml", "uv.lock",
-               ".python-version", "README.md", "SPECIALIST.md", "LICENSE", "SOURCE.txt"}
+               ".python-version", "README.md", "SPECIALIST.md", "QUICK_GUIDE.html", "LICENSE", "SOURCE.txt"}
 
 
 def archived_files(path):
