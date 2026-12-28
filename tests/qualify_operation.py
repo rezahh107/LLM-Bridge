@@ -161,7 +161,8 @@ def qualify(package, commit, *, use_gui=False):
             old_head = git(repo, "rev-parse", "HEAD")
             with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("controlled start failure")):
                 report = gui_operation(gui, sync=True)
-            assert "could not confirm" in report and "RuntimeError" in report
+            assert "did not start" in report and "RuntimeError" in report
+            assert "could not confirm the result" not in report
             assert git(repo, "rev-parse", "HEAD") == old_head
             assert read_files(repo) == expected | {"private/local": b"private"}
             (repo / "note").write_bytes(b"local edit")

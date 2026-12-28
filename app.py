@@ -8,9 +8,16 @@ import re
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
-from tkinter import font as tkfont
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+    from tkinter import font as tkfont
+except ImportError as error:  # Keep non-UI repository and qualification helpers importable.
+    tk = None
+    filedialog = messagebox = simpledialog = ttk = tkfont = None
+    TK_IMPORT_ERROR = error
+else:
+    TK_IMPORT_ERROR = None
 from typing import NamedTuple
 from uuid import uuid4
 import webbrowser
@@ -31,7 +38,10 @@ class RepoState(NamedTuple):
     color: str
 
 
-USABLE = frozenset({"detached", "protected", "stage", "branch"})
+REPOSITORY_STATES = frozenset({"detached", "protected", "stage", "branch"})
+USABLE = frozenset({"protected", "stage", "branch"})
+REPOSITORY_ACTIONS = frozenset({
+    "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"})
 SAFE_APPLY = "External folder only (safe on main)"
 DIRECT_APPLY = "Can modify checkout"
 
@@ -255,6 +265,7 @@ class App:
         self.candidate = None  # Worker that opens the reported Candidate folder.
         self.lifecycle, self.banner, self.action = "overview", None, ""
         self.recovery_shown = False
+        self.recovery_locked = False
         self.repo_state = inspect_repository(None)
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         self.size_window()
@@ -459,12 +470,17 @@ class App:
     def update_controls(self):
         if self.busy:
             return
-        usable = self.repo_state.kind in USABLE
+        recovery_locked = getattr(self, "recovery_locked", False)
+        repository_selected = self.repo_state.kind in REPOSITORY_STATES
+        usable = self.repo_state.kind in USABLE and not recovery_locked
         for button in self.buttons:
             button.configure(state="disabled" if button in self.needs_repo and not usable else "normal")
-        self.refresh_button.configure(state="normal" if usable else "disabled")
+        self.refresh_button.configure(state="normal" if repository_selected else "disabled")
         self.select_button.configure(default="normal" if usable else "active")
         self.capture_button.configure(default="active" if usable else "normal")
+        if hasattr(self, "recovery_button"):
+            self.recovery_button.configure(
+                state="normal" if self.recovery_shown and not self.busy else "disabled")
 
     def refresh(self):
         if not self.busy:
@@ -472,8 +488,11 @@ class App:
 
     def selection_message(self):
         state = self.repo_state
-        if state.kind not in USABLE:
+        if state.kind not in REPOSITORY_STATES:
             return f"{self.repo.name} was not accepted.\n{state.headline}. {state.note}"
+        if state.kind == "detached":
+            return (f"Selected {self.repo.name} · Detached HEAD\n{self.repo}\n\n{state.note}\n\n"
+                    "Switch to a branch in GitHub Desktop, then press Refresh before using repository actions.")
         return (f"Selected {self.repo.name} · {state.headline}\n{self.repo}\n\n{state.note}\n\n"
                 "Next: Sync repository, Capture for specialist, or Apply mission. Commit or preserve "
                 "existing changes in GitHub Desktop before capture or apply.")
@@ -729,9 +748,12 @@ class App:
 
     @staticmethod
     def recover_result(repo=None):
+        recovery_complete = False
         try:
             with bridge.GitRuntime() as runtime:
-                report = bridge.recover_candidates(runtime=runtime, repo=repo).summary()
+                recovery = bridge.recover_candidates(runtime=runtime, repo=repo)
+                report = recovery.summary()
+                recovery_complete = recovery.complete
         except bridge.Rejected as error:
             report = rejection(error)
         except Exception as error:
@@ -739,7 +761,8 @@ class App:
         else:
             if repo is None:
                 report += "\n\nTo check a Direct Apply too, select its repository and recover again."
-        return f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nRecover Candidates", "", None
+        return (f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nRecover Candidates",
+                "", None, recovery_complete)
 
     def clear_result(self):
         self.output = None
@@ -751,12 +774,25 @@ class App:
     def launch(self, operation, *args):
         if self.busy:
             return  # A second event can arrive before the buttons are disabled.
+        action = action_label(operation)
+        if getattr(self, "recovery_locked", False) and action in REPOSITORY_ACTIONS:
+            self.action = action
+            self.lifecycle = "recovery"
+            self.banner = (
+                "Recovery must finish before repository work can continue.",
+                "Run Recover Candidates and wait for a complete recovery before trying this action.")
+            self.show(
+                "Rejected: Recovery is pending. Complete Recover Candidates before Sync, Capture, "
+                "Apply, or Prepare Patch Candidate.")
+            self.refresh_context()
+            return
         self.busy = True
         self.clear_result()
-        self.action = action_label(operation)
+        self.action = action
         self.lifecycle, self.banner = "busy", busy_lines(self.action)
         self.show("Working… Keep editors and Git operations paused until the result appears.")
-        for button in self.buttons:
+        busy_buttons = self.buttons + ([self.recovery_button] if hasattr(self, "recovery_button") else [])
+        for button in busy_buttons:
             button.configure(state="disabled")
 
         def worker():
@@ -769,24 +805,36 @@ class App:
             # Not a daemon: the interpreter waits for a running change to finish.
             threading.Thread(target=worker, name="bridge-operation", daemon=False).start()
         except Exception as error:
-            # A failed start must not leave the interface permanently busy.
-            self.results.put((uncertain_failure(error), "", None))
+            # Thread.start failed synchronously: the worker never ran, so no repository
+            # operation began. Report a safe rejection, not an uncertain operation result.
+            self.results.put((
+                "Rejected: Bridge could not start the operation; no worker was launched, "
+                "so no repository action ran.\n" + bridge.diagnostic(error), "", None))
 
     def poll(self):
         try:
-            report, self.commit_message, output, *candidate = self.results.get_nowait()
+            report, self.commit_message, output, *extra = self.results.get_nowait()
         except queue.Empty:
             pass
         else:
             self.busy = False
+            recovery_complete = extra[0] if self.action == "Recover Candidates" and extra else None
+            candidate = extra[0] if self.action != "Recover Candidates" and extra else None
             # A copied result must not address anybody in the chat where it is pasted.
             report = bridge.candidate_module("exchange").quote_triggers(report)
             self.clip = report
             try:
                 outcome = classify_result(self.action, report, commit=bool(self.commit_message),
-                                          candidate=bool(candidate and candidate[0] is not None))
+                                          candidate=candidate is not None)
             except Exception:  # A summary problem must never hide the technical report.
                 outcome = Outcome(None, "", "")
+            if self.action == "Recover Candidates":
+                confirmed = recovery_complete is True and outcome.state == "success"
+                if getattr(self, "recovery_locked", False) and self.repo is None:
+                    confirmed = False  # Global recovery cannot confirm a repository-specific Direct Apply.
+                self.recovery_locked = not confirmed
+            elif outcome.state in RECOVERY_STATES:
+                self.recovery_locked = True
             self.lifecycle = outcome.state
             self.banner = (outcome.line1, outcome.line2) if outcome.state else None
             self.show(report)
@@ -795,11 +843,11 @@ class App:
             if output is not None:
                 self.output = output
                 self.folder.configure(state="normal")
-            if candidate and candidate[0] is not None:
-                self.candidate = candidate[0]
+            if candidate is not None:
+                self.candidate = candidate
                 self.open_candidate.configure(state="normal")
             self.copy.configure(state="normal")
-            self.refresh_context()  # Also re-enables the buttons that the repository allows.
+            self.refresh_context()  # Also applies the repository and recovery gates.
         self.poll_job = self.window.after(100, self.poll)
 
     def show(self, text):
@@ -842,10 +890,13 @@ class App:
                       "muted")
 
     def surface_recovery(self, state):
-        """Offer Recover Candidates in the first tab as soon as a result needs recovery."""
-        wanted = state in RECOVERY_STATES
+        """Keep recovery visible and repository actions locked until recovery is confirmed complete."""
+        if state in RECOVERY_STATES:
+            self.recovery_locked = True
+        wanted = state in RECOVERY_STATES or getattr(self, "recovery_locked", False)
         if wanted:
-            self.recovery_text.configure(text=RECOVERY_NOTES[state])
+            note = RECOVERY_NOTES.get(state, RECOVERY_NOTES["recovery"])
+            self.recovery_text.configure(text=note)
             self.recovery_box.grid()
             self.tabs.select(self.main_tab)
         else:
@@ -1042,6 +1093,9 @@ def acquire_instance():
 
 
 def main():
+    if tk is None:
+        print(f"LLM Bridge requires Tkinter for its desktop interface: {TK_IMPORT_ERROR}", file=sys.stderr)
+        return 2
     window = tk.Tk()
     if sys.argv[1:] == ["--smoke"]:
         app = App(window)

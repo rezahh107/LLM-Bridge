@@ -7,7 +7,10 @@ import subprocess
 import tempfile
 import threading
 import time
-import tkinter as tk
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_package", ROOT / "scripts/release_package.py")
 release_package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release_package)
-HAS_TK = unittest.skipUnless(os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
+HAS_TK = unittest.skipUnless(
+    tk is not None and os.environ.get("BRIDGE_TEST_TK") == "1", "requires Tkinter and a Tk display")
 LABELS = ["Select repository", "Sync repository", "Capture for specialist", "Apply mission",
           "Prepare Patch Candidate", "Recover Candidates", "Check Snapshot", "Run Exchange"]
 HEAD = "a" * 40
@@ -339,7 +343,7 @@ class Layout(Window):
                 ("ref: refs/heads/main", "protected", "External folder only (safe on main)", True),
                 ("ref: refs/heads/work", "branch", "Can modify checkout", True),
                 ("ref: refs/heads/stage/ABC-STG-001", "stage", "Can modify checkout", True),
-                (HEAD, "detached", "Can modify checkout", True)):
+                (HEAD, "detached", "Can modify checkout", False)):
             with self.subTest(kind=kind):
                 repo = self.select(head, kind)
                 self.assertEqual(interface.repo_state.kind, kind)
@@ -348,7 +352,7 @@ class Layout(Window):
                 self.assertEqual(interface.capture_impact.cget("text"), "Impact: External ZIP only")
                 self.assertEqual(interface.note.cget("text"), interface.repo_state.note)
                 for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
-                    self.assertTrue(self.button(label).instate(["!disabled"]), label)
+                    self.assertEqual(self.button(label).instate(["!disabled"]), enabled, label)
                 self.assertTrue(interface.refresh_button.instate(["!disabled"]))
                 self.assertIn(interface.repo_state.headline, self.shown())
         plain = self.root / "plain"
@@ -438,7 +442,7 @@ class Results(Window):
         interface = self.interface
         self.feed("Apply mission", PAYLOADS["partial"])
         def recover_result(repo=None):
-            return "recovered", "", None
+            return "recovered", "", None, True
 
         with patch.object(app.App, "recover_result", staticmethod(recover_result)):
             interface.recovery_button.invoke()
@@ -450,13 +454,80 @@ class Results(Window):
                 self.window.update()
                 time.sleep(0.02)
         self.assertEqual(interface.clip, "recovered")
+        self.assertFalse(interface.recovery_locked)
+        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
+            self.assertTrue(self.button(label).instate(["!disabled"]), label)
+
+    def test_recovery_failure_keeps_repository_actions_locked_until_a_complete_retry(self):
+        interface = self.interface
+        self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
+            self.assertTrue(self.button(label).instate(["disabled"]), label)
+        self.assertTrue(interface.refresh_button.instate(["!disabled"]))
+        self.assertTrue(interface.recovery_button.instate(["!disabled"]))
+
+        def incomplete(repo=None):
+            return "Recovery is not complete. A Candidate still needs review.", "", None, False
+
+        with patch.object(app.App, "recover_result", staticmethod(incomplete)):
+            interface.recovery_button.invoke()
+            deadline = time.monotonic() + 30
+            while interface.busy and time.monotonic() < deadline:
+                self.window.update()
+                time.sleep(0.02)
+        self.assertTrue(interface.recovery_locked)
+        self.assertTrue(interface.recovery_shown)
+        self.assertTrue(interface.recovery_button.instate(["!disabled"]))
+        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
+            self.assertTrue(self.button(label).instate(["disabled"]), label)
+
+        def complete(repo=None):
+            return "Nothing needs recovery. No Candidate is recorded.", "", None, True
+
+        with patch.object(app.App, "recover_result", staticmethod(complete)):
+            interface.recovery_button.invoke()
+            deadline = time.monotonic() + 30
+            while interface.busy and time.monotonic() < deadline:
+                self.window.update()
+                time.sleep(0.02)
+        self.assertFalse(interface.recovery_locked)
+        self.assertFalse(interface.recovery_shown)
+        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
+            self.assertTrue(self.button(label).instate(["!disabled"]), label)
+
+    def test_recovery_lock_cannot_be_bypassed_by_calling_a_repository_action(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.sync_result, repo)
+        start.assert_not_called()
+        self.assertFalse(interface.busy)
+        self.assertTrue(interface.recovery_locked)
+        self.assertIn("Rejected: Recovery is pending", interface.technical_report())
+
+    def test_a_synchronous_thread_start_failure_is_a_safe_rejection(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work")
+        with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("controlled start failure")):
+            interface.launch(interface.sync_result, repo)
+            deadline = time.monotonic() + 10
+            while interface.busy and time.monotonic() < deadline:
+                self.window.update()
+                time.sleep(0.01)
+        self.assertFalse(interface.busy)
+        self.assertIn("Rejected:", interface.clip)
+        self.assertIn("did not start", interface.clip)
+        self.assertNotIn("could not confirm the result", interface.clip)
+        self.assertFalse(interface.recovery_locked)
 
     def test_a_busy_operation_shows_the_wait_banner_and_locks_the_buttons(self):
         interface, release = self.interface, threading.Event()
 
         def recover_result():
             release.wait(30)
-            return "done", "", None
+            return "done", "", None, True
 
         interface.launch(recover_result)
         self.window.update()
