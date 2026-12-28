@@ -514,6 +514,12 @@ class Results(Window):
         with patch.object(app.threading.Thread, "start") as start:
             interface.launch(interface.sync_result, repo)
         start.assert_not_called()
+        with patch.object(app, "ask_exchange") as ask:
+            interface.exchange()
+        ask.assert_not_called()  # A repo-bound Exchange must be gated before approval prompts.
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.exchange_result, object(), repo, self.root, frozenset())
+        start.assert_not_called()
         self.assertFalse(interface.busy)
         self.assertTrue(interface.recovery_locked)
         self.assertIn("Rejected: Recovery is pending", interface.technical_report())

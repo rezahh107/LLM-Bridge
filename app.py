@@ -607,6 +607,9 @@ class App:
 
     def exchange(self):
         """Take a pasted request or a ZIP, and ask about every step that has an effect."""
+        if getattr(self, "recovery_locked", False) and self.repo is not None:
+            self.show_recovery_block("Run Exchange")
+            return
         source = ask_exchange(self.window)
         if source is None:
             return
@@ -784,20 +787,24 @@ class App:
         for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
             button.configure(state="disabled")
 
+    def show_recovery_block(self, action):
+        """Explain and preserve the recovery lock when a repository operation is attempted."""
+        self.action = action
+        self.lifecycle = "recovery"
+        self.banner = (
+            "Recovery must finish before repository work can continue.",
+            "Run Recover Candidates and wait for a complete recovery before trying this action.")
+        self.show(
+            f"Rejected: Recovery is pending. Complete Recover Candidates before {action}.")
+        self.refresh_context()
+
     def launch(self, operation, *args):
         if self.busy:
             return  # A second event can arrive before the buttons are disabled.
         action = action_label(operation)
-        if getattr(self, "recovery_locked", False) and action in REPOSITORY_ACTIONS:
-            self.action = action
-            self.lifecycle = "recovery"
-            self.banner = (
-                "Recovery must finish before repository work can continue.",
-                "Run Recover Candidates and wait for a complete recovery before trying this action.")
-            self.show(
-                "Rejected: Recovery is pending. Complete Recover Candidates before Sync, Capture, "
-                "Apply, or Prepare Patch Candidate.")
-            self.refresh_context()
+        blocked = action in REPOSITORY_ACTIONS or (action == "Run Exchange" and self.repo is not None)
+        if getattr(self, "recovery_locked", False) and blocked:
+            self.show_recovery_block(action)
             return
         self.busy = True
         self.clear_result()
