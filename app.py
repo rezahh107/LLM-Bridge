@@ -1,6 +1,7 @@
 """Owner interface for LLM Bridge."""
 import bridge  # First, because it stops with a clear message when Python is too old.
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 import json
@@ -146,8 +147,11 @@ EXCHANGE_STEP_LINE = re.compile(r"(?m)^- (?P<id>\S+) · (?P<op>[A-Za-z0-9._-]+) 
 EFFECTFUL_EXCHANGE_OPS = frozenset({"git.candidate", "git.push", "github.write"})
 EXCHANGE_BRANCH_OPS = frozenset({"context.capture", "git.inspect", "git.bundle", "git.candidate", "git.push"})
 EXCHANGE_GITHUB_OPS = frozenset({"github.read", "github.download", "github.write", "github.observe"})
-EXTERNAL_EFFECT_SCHEMA = "llm-bridge-ui-effects/1"
+EXTERNAL_EFFECT_SCHEMA_V1 = "llm-bridge-ui-effects/1"
+EXTERNAL_EFFECT_SCHEMA = "llm-bridge-ui-effects/2"
+EXTERNAL_EFFECT_STATUSES = frozenset({"in_flight", "unknown"})
 EXTERNAL_EFFECT_DOMAINS = frozenset({"github_pr", "remote_git", "local_git_ref", "external_exchange"})
+INTERRUPTED_NOTE = "[Interrupted before completion in a previous Bridge session — verify externally before retrying.]"
 ACTIONS = {
     "sync_result": "Sync repository", "capture_result": "Capture for specialist",
     "stage_capture_result": "Capture for specialist", "apply_result": "Apply mission",
@@ -309,6 +313,27 @@ def guide_path():
     return Path(__file__).resolve().with_name(GUIDE)
 
 
+class TargetIdentityError(ValueError):
+    """A stable, credential-free target identity could not be established."""
+
+
+class PreflightTarget(NamedTuple):
+    """Stable external target identity resolved before an effectful Exchange runs."""
+    step_id: str
+    op: str
+    domain: str
+    scope: str
+    target: str
+    guidance: str
+
+
+class ExchangeApproval(NamedTuple):
+    """Single-use proof that the Owner explicitly authorized specific Exchange steps."""
+    token: str
+    request_id: int
+    allowed: frozenset[str]
+
+
 class JobContext(NamedTuple):
     """Immutable execution identity captured when an operation is launched."""
     job_id: int
@@ -316,7 +341,8 @@ class JobContext(NamedTuple):
     repo: Path | None
     repo_key: str | None
     can_mutate_repo: bool
-    exchange_targets: tuple[tuple[str, str, str, str], ...] = ()  # (op, domain, target, guidance)
+    exchange_targets: tuple[PreflightTarget, ...] = ()
+    preflight_effect_ids: tuple[str, ...] = ()
 
 
 class RecoveryEvidence(NamedTuple):
@@ -334,6 +360,8 @@ class ExchangeStepOutcome(NamedTuple):
     domain: str
     target: str
     guidance: str
+    scope: str = ""
+    error: str = ""
 
 
 class ExchangeEvidence(NamedTuple):
@@ -345,7 +373,7 @@ class ExchangeEvidence(NamedTuple):
 
 
 class PendingExternalEffect(NamedTuple):
-    """Durable record of an unconfirmed external, remote or stage-ref side effect."""
+    """Durable record of an in-flight or unconfirmed external, remote or stage-ref side effect."""
     effect_id: str
     job_id: int
     domain: str       # github_pr, remote_git, local_git_ref, external_exchange
@@ -354,6 +382,9 @@ class PendingExternalEffect(NamedTuple):
     repo_key: str | None
     created_at: str
     guidance: str
+    scope: str = ""
+    status: str = "unknown"  # "in_flight" or "unknown"
+    step_id: str = ""
 
 
 class ExternalStoreState(NamedTuple):
@@ -442,33 +473,206 @@ def _is_ref(value):
     return isinstance(value, dict) and "$ref" in value
 
 
-def exchange_step_target(op, args, repo, step_id=""):
-    """Build a canonical, credential-free target identifier and guidance for an effectful step."""
-    scope = repo_key(repo) or "no-repo"
+_GITHUB_PORT_ORIGIN = re.compile(
+    r"(?:https://github\.com(?::443)?/|ssh://git@github\.com(?::22)?/|git@github\.com:)"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+?)(?:\.git)?/?",
+    re.IGNORECASE,
+)
+
+
+def _contains_secret_url_parts(text):
+    if not isinstance(text, str) or not text:
+        return True
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in text):
+        return True
+    if any(ch in text for ch in "\\?#"):
+        return True
+    if re.search(r"://[^/]*@", text) or bridge.may_hold_credentials(text):
+        return True
+    return False
+
+
+def _strip_git_suffix(path):
+    cleaned = path.strip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned.strip("/")
+
+
+def read_origin_urls(repo):
+    """Read configured origin URLs without modifying the repository or acquiring mutation locks."""
+    path = normalize_repo_arg(repo)
+    if path is None:
+        raise TargetIdentityError("Select a Git repository first.")
+    try:
+        git_dir = bridge.git_directory(path)
+        bridge.common_directory(git_dir)
+        with bridge.GitRuntime() as runtime:
+            return bridge.configured_origins(path, runtime=runtime)
+    except TargetIdentityError:
+        raise
+    except Exception as error:
+        raise TargetIdentityError(f"Could not read origin remote: {bridge.diagnostic(error)}") from error
+
+
+def canonical_github_repo(url):
+    """Return canonical lowercase 'owner/repository' for a credential-free github.com origin."""
+    if not isinstance(url, str) or not url.strip():
+        raise TargetIdentityError("Origin URL is missing.")
+    # Allow git@github.com: / ssh://git@github.com/ while rejecting user:pass@, ?query, #frag, https://user@.
+    if (any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)
+            or any(ch in url for ch in "\\?#")
+            or bridge.may_hold_credentials(url)
+            or re.search(r"https?://[^/]*@", url, re.IGNORECASE)
+            or re.search(r"ssh://(?!git@)[^/]*@", url, re.IGNORECASE)):
+        raise TargetIdentityError("Origin URL contains credentials or forbidden components.")
+    try:
+        gh_origin = bridge.candidate_module("github_cli")._ORIGIN
+    except Exception:
+        gh_origin = None
+    match = gh_origin.fullmatch(url) if gh_origin is not None else None
+    if match is None:
+        match = _GITHUB_PORT_ORIGIN.fullmatch(url)
+    if match is None:
+        raise TargetIdentityError("Origin is not a credential-free github.com repository.")
+    return _strip_git_suffix(match.group(1)).lower()
+
+
+def canonical_remote_identity(url, repo=None):
+    """Canonical, credential-free identity for a push target remote."""
+    if not isinstance(url, str) or not url.strip():
+        raise TargetIdentityError("Origin remote URL is missing.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url) or any(ch in url for ch in "?#"):
+        raise TargetIdentityError("Origin remote URL contains forbidden control or query characters.")
+    if re.match(r"http://", url, re.IGNORECASE):
+        raise TargetIdentityError("Insecure http:// origin remote is not supported.")
+    if (re.search(r"https?://[^/]*@", url, re.IGNORECASE)
+            or re.search(r"ssh://[^/@:]+:[^/@]+@", url, re.IGNORECASE)
+            or bridge.may_hold_credentials(url)):
+        raise TargetIdentityError("Origin remote URL may contain credentials.")
+    try:
+        slug = canonical_github_repo(url)
+    except TargetIdentityError:
+        pass
+    else:
+        return f"github.com/{slug}"
+    if bridge.network_url(url):
+        https = re.fullmatch(r"https://([^/:]+)(?::(\d+))?/(\S+)", url, re.IGNORECASE)
+        if https:
+            host, port, path = https.group(1).lower(), https.group(2), _strip_git_suffix(https.group(3))
+            if not path:
+                raise TargetIdentityError("Origin remote URL path is empty.")
+            port_part = f":{port}" if port and port != "443" else ""
+            return f"{host}{port_part}/{path}"
+        ssh = re.fullmatch(r"ssh://(?:[a-z0-9._-]+@)?([^/:]+)(?::(\d+))?/(\S+)", url, re.IGNORECASE)
+        if ssh:
+            host, port, path = ssh.group(1).lower(), ssh.group(2), _strip_git_suffix(ssh.group(3))
+            if not path:
+                raise TargetIdentityError("Origin remote URL path is empty.")
+            port_part = f":{port}" if port and port != "22" else ""
+            return f"{host}{port_part}/{path}"
+        scp = re.fullmatch(r"[a-z0-9._][a-z0-9._-]*@([^/:]+):(?!//)([^\s:]+)", url, re.IGNORECASE)
+        if scp:
+            host, path = scp.group(1).lower(), _strip_git_suffix(scp.group(2))
+            if not path:
+                raise TargetIdentityError("Origin remote URL path is empty.")
+            return f"{host}/{path}"
+        raise TargetIdentityError("Could not canonicalize network origin remote.")
+    raw = url
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+        if not raw.lower().startswith("file://"):
+            raise TargetIdentityError("Unsupported origin remote URL scheme.")
+        if "@" in raw:
+            raise TargetIdentityError("Origin remote URL may contain credentials.")
+        raw = raw[7:]
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw):
+            raw = raw[1:]
+    if not raw.strip() or re.search(r"[^/@:\s]+:[^/@:\s]+@", raw):
+        raise TargetIdentityError("Origin remote URL is ambiguous or may contain credentials.")
+    candidate = Path(raw)
+    if not candidate.is_absolute() and repo is not None:
+        candidate = normalize_repo_arg(repo) / raw
+    if not candidate.exists():
+        raise TargetIdentityError("Origin remote is neither a supported network URL nor an existing local remote.")
+    return f"local-remote:{repo_key(candidate)}"
+
+
+def local_git_common_key(repo):
+    """Canonical identity of the shared Git reference store (shared across linked worktrees)."""
+    path = normalize_repo_arg(repo)
+    if path is None:
+        raise TargetIdentityError("Select a Git repository first.")
+    try:
+        git_dir = bridge.git_directory(path)
+        common = bridge.common_directory(git_dir)
+    except Exception as error:
+        raise TargetIdentityError(f"Could not resolve Git common directory: {bridge.diagnostic(error)}") from error
+    return repo_key(common)
+
+
+def resolve_domain_scope(op, repo):
+    """Resolve the stable (domain, scope) pair for an effectful Exchange operation."""
+    if op == "github.write":
+        urls = read_origin_urls(repo)
+        if len(urls) != 1:
+            raise TargetIdentityError("Exactly one credential-free origin remote is required for github.write.")
+        return ("github_pr", canonical_github_repo(urls[0]))
+    if op == "git.push":
+        urls = read_origin_urls(repo)
+        if len(urls) != 1:
+            raise TargetIdentityError("Exactly one credential-free origin remote is required for git.push.")
+        return ("remote_git", canonical_remote_identity(urls[0], repo))
+    if op == "git.candidate":
+        return ("local_git_ref", local_git_common_key(repo))
+    return ("external_exchange", local_git_common_key(repo) if repo is not None else "no-repo")
+
+
+def _sanitize_target_segment(value, fallback):
+    text = str(value or fallback).strip()
+    if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text) or bridge.may_hold_credentials(text):
+        raise TargetIdentityError("Target argument contains forbidden characters or credentials.")
+    return text
+
+
+def exchange_step_target(op, args, repo, step_id="", *, scope_override=None):
+    """Build a canonical, credential-free (domain, scope, target, guidance) tuple for an effectful step."""
+    domain, scope = scope_override if scope_override is not None else resolve_domain_scope(op, repo)
     mapping = args if isinstance(args, dict) else {}
     if op == "github.write":
         raw_stage = mapping.get("stage_id")
-        stage_id = f"$ref:{raw_stage['$ref']}" if _is_ref(raw_stage) else str(raw_stage or step_id or "unknown")
         raw_base = mapping.get("base")
-        base = f"$ref:{raw_base['$ref']}" if _is_ref(raw_base) else str(raw_base or "main")
-        return ("github_pr", f"github.pr:{scope}:stage/{stage_id}->{base}",
-                f"Check GitHub Pull Requests for stage/{stage_id} -> {base} before retrying.")
-    if op == "git.push":
+        stage_part = "$ref" if _is_ref(raw_stage) else f"stage/{_sanitize_target_segment(raw_stage, step_id or 'unknown')}"
+        base_part = "$ref" if _is_ref(raw_base) else _sanitize_target_segment(raw_base, "main")
+        target = f"github.pr:{scope}:{stage_part}->{base_part}"
+        if "$ref" in target:
+            guidance = (f"Check GitHub Pull Requests in {scope} for any newly created stage PR "
+                        f"({stage_part} -> {base_part}) before retrying.")
+        else:
+            guidance = f"Check GitHub Pull Requests in {scope} for {stage_part} -> {base_part} before retrying."
+    elif op == "git.push":
         raw_stage = mapping.get("stage_id")
-        stage_id = f"$ref:{raw_stage['$ref']}" if _is_ref(raw_stage) else str(raw_stage or step_id or "unknown")
-        return ("remote_git", f"remote.branch:{scope}:stage/{stage_id}",
-                f"Check origin branch stage/{stage_id} before pushing again.")
-    if op == "git.candidate":
+        branch_part = "$ref" if _is_ref(raw_stage) else f"stage/{_sanitize_target_segment(raw_stage, step_id or 'unknown')}"
+        target = f"remote.branch:{scope}:{branch_part}"
+        if "$ref" in target:
+            guidance = f"Check remote {scope} for any newly pushed stage branch before pushing again."
+        else:
+            guidance = f"Check remote {scope} branch {branch_part} before pushing again."
+    elif op == "git.candidate":
         raw_mission = mapping.get("mission")
-        mission = f"$ref:{raw_mission['$ref']}" if _is_ref(raw_mission) else str(raw_mission or step_id or "unknown")
-        return ("local_git_ref", f"local.stage_candidate:{scope}:{mission}",
-                f"Check refs/bridge/stage/ in this repository for {mission} before retrying.")
-    return ("external_exchange", f"exchange.{op}:{scope}:{step_id or 'step'}",
-            f"Inspect the external target of {op} before retrying.")
+        mission_part = "$ref" if _is_ref(raw_mission) else _sanitize_target_segment(raw_mission, step_id or "unknown")
+        target = f"local.stage_candidate:{scope}:{mission_part}"
+        guidance = f"Check refs/bridge/stage/ in this repository for {mission_part} before retrying."
+    else:
+        seg = _sanitize_target_segment(step_id, "step")
+        target = f"exchange.{op}:{scope}:{seg}"
+        guidance = f"Inspect the external target of {op} before retrying."
+    if bridge.may_hold_credentials(target) or bridge.may_hold_credentials(guidance):
+        raise TargetIdentityError("Refusing to persist a target containing potential credentials.")
+    return (domain, scope, target, guidance)
 
 
 def exchange_effect_targets(request, repo, allowed=None):
-    """List (op, domain, target, guidance) for effectful steps in ``request`` (optionally filtered by ``allowed``)."""
+    """Resolve PreflightTarget entries for effectful steps in ``request`` (optionally filtered by ``allowed``)."""
     steps = getattr(request, "steps", None)
     if not steps:
         return ()
@@ -480,8 +684,8 @@ def exchange_effect_targets(request, repo, allowed=None):
             continue
         if allowed is not None and name not in allowed:
             continue
-        domain, target, guidance = exchange_step_target(op, getattr(step, "args", None), repo, name)
-        found.append((op, domain, target, guidance))
+        domain, scope, target, guidance = exchange_step_target(op, getattr(step, "args", None), repo, name)
+        found.append(PreflightTarget(str(name), str(op), domain, scope, target, guidance))
     return tuple(found)
 
 
@@ -490,11 +694,28 @@ def external_effects_path():
     return bridge.candidate_module("journal_store").default_state_root() / "ui-pending-effects.json"
 
 
-def _parse_external_effect(raw):
+def _derive_v1_scope(domain, target, rkey):
+    if domain == "github_pr" and target.startswith("github.pr:"):
+        rest = target[len("github.pr:"):]
+        return rest.split(":stage/", 1)[0].split(":$ref", 1)[0] or (rkey or "")
+    if domain == "remote_git" and target.startswith("remote.branch:"):
+        rest = target[len("remote.branch:"):]
+        return rest.split(":stage/", 1)[0].split(":$ref", 1)[0] or (rkey or "")
+    if domain == "local_git_ref" and target.startswith("local.stage_candidate:"):
+        rest = target[len("local.stage_candidate:"):]
+        return rest.rsplit(":", 1)[0] or (rkey or "")
+    return rkey or ""
+
+
+def _parse_external_effect(raw, schema):
     if not isinstance(raw, dict):
         raise ValueError("Pending external effect entry must be an object.")
-    if raw.get("status") != "unknown":
-        raise ValueError("Pending external effect status must be 'unknown'.")
+    status = raw.get("status")
+    if schema == EXTERNAL_EFFECT_SCHEMA_V1:
+        if status != "unknown":
+            raise ValueError("Legacy v1 pending external effect status must be 'unknown'.")
+    elif status not in EXTERNAL_EFFECT_STATUSES:
+        raise ValueError(f"Unsupported pending external effect status: {status!r}.")
     effect_id = raw.get("effect_id")
     job_id = raw.get("job_id")
     domain = raw.get("domain")
@@ -508,15 +729,66 @@ def _parse_external_effect(raw):
             or domain not in EXTERNAL_EFFECT_DOMAINS
             or not isinstance(op, str) or not op.strip()
             or not isinstance(target, str) or not target.strip()
+            or bridge.may_hold_credentials(target)
             or (rkey is not None and not isinstance(rkey, str))
             or not isinstance(created_at, str) or not created_at.strip()
             or not isinstance(guidance, str) or not guidance.strip()):
         raise ValueError("Pending external effect entry has invalid fields.")
-    return PendingExternalEffect(effect_id, job_id, domain, op, target, rkey, created_at, guidance)
+    if schema == EXTERNAL_EFFECT_SCHEMA_V1:
+        scope = _derive_v1_scope(domain, target, rkey)
+        step_id = ""
+    else:
+        scope = raw.get("scope")
+        step_id = raw.get("step_id", "")
+        if not isinstance(scope, str) or not scope.strip() or not isinstance(step_id, str):
+            raise ValueError("Pending external effect entry has invalid scope or step_id.")
+    if not scope:
+        raise ValueError("Pending external effect scope is empty.")
+    return PendingExternalEffect(effect_id, job_id, domain, op, target, rkey, created_at, guidance,
+                                 scope, status, step_id)
+
+
+def _fsync_parent_dir(path):
+    """Best-effort directory metadata durability after atomic replace (POSIX)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path.parent, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _external_store_lock(store_path):
+    """Serialize cross-process mutations to ui-pending-effects.json using an OS file lock."""
+    store_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = store_path.with_suffix(".lock")
+    descriptor = None
+    last_error = None
+    for _ in range(25):
+        try:
+            descriptor = bridge.acquire_lock(lock_path, "External effects store is busy.")
+            break
+        except bridge.Busy as error:
+            last_error = error
+            time.sleep(0.04)
+    if descriptor is None:
+        raise OSError(f"External effects store lock busy: {last_error}")
+    try:
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def load_external_effects(path=None):
-    """Load pending external effects, failing closed if the record exists but is unreadable or corrupt."""
+    """Load pending external effects (v1 or v2), failing closed on unreadable or corrupt records."""
     store_path = Path(path) if path is not None else external_effects_path()
     try:
         raw = store_path.read_bytes()
@@ -526,23 +798,30 @@ def load_external_effects(path=None):
         return ExternalStoreState(False, (), f"Pending external-effects record could not be read. {bridge.diagnostic(error)}")
     try:
         doc = json.loads(raw.decode("utf-8"))
-        if not isinstance(doc, dict) or doc.get("schema") != EXTERNAL_EFFECT_SCHEMA:
-            raise ValueError("Unexpected pending external-effects schema.")
+        if not isinstance(doc, dict):
+            raise ValueError("Pending external-effects root must be a JSON object.")
+        schema = doc.get("schema")
+        if schema not in (EXTERNAL_EFFECT_SCHEMA_V1, EXTERNAL_EFFECT_SCHEMA):
+            raise ValueError(f"Unexpected pending external-effects schema: {schema!r}.")
         entries = doc.get("effects")
         if not isinstance(entries, list):
             raise ValueError("Pending external-effects list is missing.")
-        effects = tuple(_parse_external_effect(item) for item in entries)
+        effects = tuple(_parse_external_effect(item, schema) for item in entries)
+        ids = [item.effect_id for item in effects]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate effect_id in pending external-effects store.")
     except Exception as error:
         return ExternalStoreState(False, (), f"Pending external-effects record is malformed. {bridge.diagnostic(error)}")
     return ExternalStoreState(True, effects, "")
 
 
 def save_external_effects(effects, path=None):
-    """Atomically write pending external effects via temp file + fsync + replace."""
+    """Atomically write v2 pending external effects via unique temp file + fsync + replace."""
     store_path = Path(path) if path is not None else external_effects_path()
     if not effects:
         try:
             store_path.unlink()
+            _fsync_parent_dir(store_path)
             return
         except FileNotFoundError:
             return
@@ -554,20 +833,23 @@ def save_external_effects(effects, path=None):
         "effects": [
             {
                 "effect_id": item.effect_id, "job_id": item.job_id, "domain": item.domain,
-                "op": item.op, "target": item.target, "repo_key": item.repo_key,
-                "status": "unknown", "created_at": item.created_at, "guidance": item.guidance,
+                "scope": item.scope or _derive_v1_scope(item.domain, item.target, item.repo_key),
+                "op": item.op, "step_id": item.step_id, "target": item.target,
+                "repo_key": item.repo_key, "status": item.status if item.status in EXTERNAL_EFFECT_STATUSES else "unknown",
+                "created_at": item.created_at, "guidance": item.guidance,
             }
             for item in effects
         ],
     }
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    temp = store_path.with_name(f"{store_path.name}.{uuid4().hex}.tmp")
+    temp = store_path.with_name(f"{store_path.name}.{os.getpid()}.{uuid4().hex}.tmp")
     try:
         with temp.open("xb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, store_path)
+        _fsync_parent_dir(store_path)
     finally:
         if temp.exists():
             try:
@@ -576,48 +858,204 @@ def save_external_effects(effects, path=None):
                 pass
 
 
+def targets_conflict(pending, candidate_domain, candidate_scope, candidate_target):
+    """True when an unresolved pending effect overlaps a proposed target across clones/worktrees."""
+    if pending.target == candidate_target:
+        return True
+    p_scope = pending.scope or _derive_v1_scope(pending.domain, pending.target, pending.repo_key)
+    if pending.domain == candidate_domain and p_scope == candidate_scope:
+        if "$ref" in pending.target or "$ref" in candidate_target:
+            return True
+    if pending.domain == "external_exchange" and p_scope == candidate_scope:
+        return True
+    return False
+
+
+def commit_preflight_effects(new_effects, path=None):
+    """Atomically record write-ahead 'in_flight' effects under lock before starting a worker."""
+    store_path = Path(path) if path is not None else external_effects_path()
+    if not new_effects:
+        state = load_external_effects(store_path)
+        return state.healthy, state, state.error
+    try:
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return False, current, current.error
+            for eff in new_effects:
+                for pending in current.effects:
+                    if targets_conflict(pending, eff.domain, eff.scope, eff.target):
+                        msg = (f"Unresolved external effect for {pending.target} ({pending.op}, "
+                               f"status={pending.status}, job #{pending.job_id}). {pending.guidance}")
+                        return False, current, msg
+            merged = current.effects + tuple(new_effects)
+            try:
+                save_external_effects(merged, store_path)
+            except OSError as error:
+                err = f"Could not persist write-ahead external effect. {bridge.diagnostic(error)}"
+                return False, ExternalStoreState(False, merged, err), err
+            return True, ExternalStoreState(True, merged, ""), ""
+    except OSError as error:
+        err = f"Could not lock pending external-effects store. {bridge.diagnostic(error)}"
+        return False, ExternalStoreState(False, tuple(new_effects), err), err
+
+
+def remove_job_effects(job_id, effect_ids, path=None):
+    """Remove preflight 'in_flight' records ONLY after synchronous proof that no worker started."""
+    store_path = Path(path) if path is not None else external_effects_path()
+    wanted = set(effect_ids)
+    if not wanted:
+        state = load_external_effects(store_path)
+        return state.healthy, state
+    try:
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return False, current
+            remaining = tuple(
+                item for item in current.effects
+                if not (item.job_id == job_id and item.effect_id in wanted and item.status == "in_flight")
+            )
+            try:
+                save_external_effects(remaining, store_path)
+            except OSError as error:
+                err = f"Could not remove unstarted preflight effect record. {bridge.diagnostic(error)}"
+                return False, ExternalStoreState(False, current.effects, err)
+            return True, ExternalStoreState(True, remaining, "")
+    except OSError as error:
+        err = f"Could not lock pending external-effects store for cleanup. {bridge.diagnostic(error)}"
+        return False, ExternalStoreState(False, load_external_effects(store_path).effects, err)
+
+
+def reconcile_job_effects(job_id, preflight_ids, *, clear_ids=frozenset(), updates=None,
+                          extra_unknowns=(), path=None):
+    """Reconcile one job's preflight records atomically without clearing unrelated records."""
+    store_path = Path(path) if path is not None else external_effects_path()
+    pf_set = set(preflight_ids)
+    clear_set = set(clear_ids)
+    update_map = dict(updates or {})
+    try:
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return False, current
+            result = []
+            for item in current.effects:
+                if item.job_id == job_id and item.effect_id in clear_set:
+                    continue
+                if item.job_id == job_id and item.effect_id in update_map:
+                    result.append(update_map[item.effect_id])
+                elif item.job_id == job_id and item.effect_id in pf_set and item.status == "in_flight":
+                    result.append(item._replace(status="unknown"))
+                else:
+                    result.append(item)
+            existing_ids = {item.effect_id for item in result}
+            for extra in extra_unknowns:
+                if extra.effect_id not in existing_ids:
+                    result.append(extra)
+                    existing_ids.add(extra.effect_id)
+            merged = tuple(result)
+            try:
+                save_external_effects(merged, store_path)
+            except OSError as error:
+                err = f"Could not update pending external-effects record. {bridge.diagnostic(error)}"
+                return False, ExternalStoreState(False, merged, err)
+            return True, ExternalStoreState(True, merged, "")
+    except OSError as error:
+        err = f"Could not lock pending external-effects store. {bridge.diagnostic(error)}"
+        return False, ExternalStoreState(False, load_external_effects(store_path).effects, err)
+
+
+def recover_interrupted_external_effects(path=None):
+    """Convert any leftover 'in_flight' entries from a crashed session into blocking 'unknown' entries."""
+    store_path = Path(path) if path is not None else external_effects_path()
+    if not store_path.exists():
+        return ExternalStoreState(True, (), "")
+    try:
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return current
+            if not any(item.status == "in_flight" for item in current.effects):
+                return current
+            promoted = tuple(
+                item._replace(
+                    status="unknown",
+                    guidance=(item.guidance if INTERRUPTED_NOTE in item.guidance
+                              else f"{item.guidance} {INTERRUPTED_NOTE}"),
+                ) if item.status == "in_flight" else item
+                for item in current.effects
+            )
+            try:
+                save_external_effects(promoted, store_path)
+            except OSError as error:
+                err = f"Could not persist interrupted external-effect promotion. {bridge.diagnostic(error)}"
+                return ExternalStoreState(False, promoted, err)
+            return ExternalStoreState(True, promoted, "")
+    except OSError as error:
+        current = load_external_effects(store_path)
+        return ExternalStoreState(False, current.effects,
+                                  f"Could not lock pending external-effects store on startup. {bridge.diagnostic(error)}")
+
+
 def record_external_effects(new_effects, path=None):
     """Merge and durably persist pending external effects without overwriting a corrupt store."""
+    store_path = Path(path) if path is not None else external_effects_path()
     if not new_effects:
-        return load_external_effects(path)
-    current = load_external_effects(path)
-    if not current.healthy:
-        return current
-    by_target = {(item.domain, item.target): item for item in current.effects}
-    for item in new_effects:
-        by_target[(item.domain, item.target)] = item
-    merged = tuple(by_target.values())
+        return load_external_effects(store_path)
     try:
-        save_external_effects(merged, path)
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return current
+            by_target = {(item.domain, item.target): item for item in current.effects}
+            for item in new_effects:
+                scope = item.scope or _derive_v1_scope(item.domain, item.target, item.repo_key)
+                by_target[(item.domain, item.target)] = item._replace(scope=scope)
+            merged = tuple(by_target.values())
+            try:
+                save_external_effects(merged, store_path)
+            except OSError as error:
+                return ExternalStoreState(False, merged,
+                                          f"Could not persist pending external effect. {bridge.diagnostic(error)}")
+            return ExternalStoreState(True, merged, "")
     except OSError as error:
-        return ExternalStoreState(False, merged, f"Could not persist pending external effect. {bridge.diagnostic(error)}")
-    return ExternalStoreState(True, merged, "")
+        return ExternalStoreState(False, tuple(new_effects),
+                                  f"Could not lock pending external-effects store. {bridge.diagnostic(error)}")
 
 
 def acknowledge_external_effect(effect_id, expected_target, path=None):
     """Clear exactly one pending external effect after explicit Owner verification of its target."""
-    current = load_external_effects(path)
-    if not current.healthy:
-        return False, current
-    matched = [item for item in current.effects if item.effect_id == effect_id and item.target == expected_target]
-    if len(matched) != 1:
-        return False, current
-    remaining = tuple(item for item in current.effects if item.effect_id != effect_id)
+    store_path = Path(path) if path is not None else external_effects_path()
     try:
-        save_external_effects(remaining, path)
+        with _external_store_lock(store_path):
+            current = load_external_effects(store_path)
+            if not current.healthy:
+                return False, current
+            matched = [item for item in current.effects if item.effect_id == effect_id and item.target == expected_target]
+            if len(matched) != 1:
+                return False, current
+            remaining = tuple(item for item in current.effects if item.effect_id != effect_id)
+            try:
+                save_external_effects(remaining, store_path)
+            except OSError as error:
+                return False, ExternalStoreState(False, current.effects,
+                                                 f"Could not update pending external-effects record. {bridge.diagnostic(error)}")
+            return True, ExternalStoreState(True, remaining, "")
     except OSError as error:
-        return False, ExternalStoreState(False, current.effects,
-                                         f"Could not update pending external-effects record. {bridge.diagnostic(error)}")
-    return True, ExternalStoreState(True, remaining, "")
+        return False, ExternalStoreState(False, load_external_effects(store_path).effects,
+                                         f"Could not lock pending external-effects store. {bridge.diagnostic(error)}")
 
 
 def reset_corrupt_external_store(path=None):
     """Explicitly clear a corrupted pending-effects store after the Owner checked external targets."""
     store_path = Path(path) if path is not None else external_effects_path()
     try:
-        save_external_effects((), store_path)
+        with _external_store_lock(store_path):
+            save_external_effects((), store_path)
     except OSError as error:
-        return ExternalStoreState(False, (), f"Could not reset pending external-effects record. {bridge.diagnostic(error)}")
+        return ExternalStoreState(False, (),
+                                  f"Could not reset pending external-effects record. {bridge.diagnostic(error)}")
     return ExternalStoreState(True, (), "")
 
 
@@ -745,26 +1183,45 @@ def check_branch_eligibility(action, repo, request=None):
     return None
 
 
-def check_external_retry_block(request, repo, allowed=None, *, store=None):
+def check_external_retry_block(request, repo, allowed=None, *, store=None, targets=None):
     """Block repeating an effectful Exchange step whose external/remote target is still unresolved."""
-    targets = exchange_effect_targets(request, repo, allowed=allowed)
+    if targets is None:
+        try:
+            targets = exchange_effect_targets(request, repo, allowed=allowed)
+        except TargetIdentityError as error:
+            return (f"Rejected: Cannot establish a safe stable target identity for effectful Exchange "
+                    f"step(s): {error}")
     if not targets:
         return None
     state = store if store is not None else load_external_effects()
     if not state.healthy:
         return (f"Rejected: Cannot run effectful Exchange steps while the pending external-effects record "
                 f"is unreadable ({state.error}). Inspect GitHub/origin and reconcile the record first.")
-    rkey = repo_key(repo)
-    for op, domain, target, _guidance in targets:
-        unresolved_ref = "$ref:" in target
+    for item in targets:
         for pending in state.effects:
-            if (pending.target == target
-                    or (unresolved_ref and pending.domain == domain and pending.repo_key == rkey)
-                    or ("$ref:" in pending.target and pending.domain == domain and pending.repo_key == rkey)
-                    or (pending.domain == "external_exchange" and pending.repo_key == rkey)):
-                return (f"Rejected: Unresolved external effect for {pending.target} ({pending.op}, job "
-                        f"#{pending.job_id}). {pending.guidance} Reconcile it before retrying {op}.")
+            if targets_conflict(pending, item.domain, item.scope, item.target):
+                return (f"Rejected: Unresolved external effect for {pending.target} ({pending.op}, "
+                        f"status={pending.status}, job #{pending.job_id}). {pending.guidance} "
+                        f"Reconcile it before retrying {item.op}.")
     return None
+
+
+def step_failure_proves_no_effect(step):
+    """True only when Core's contract proves an effectful step did not leave an unconfirmed mutation."""
+    if step.status in ("OK", "SKIPPED", "NOT_AUTHORIZED", "OWNER_ACTION"):
+        return True
+    if step.status != "FAILED":
+        return False
+    err = step.error or ""
+    low = err.lower()
+    if "unknown" in low or "could not confirm" in low:
+        return False
+    if step.op in ("github.write", "git.push"):
+        return True
+    if step.op == "git.candidate":
+        # stage_lifecycle.create_candidate wraps update-ref GitRuntimeError as Rejected -> FAILED.
+        return "update-ref" not in low
+    return False
 
 
 def validate_result_fields(action, report, commit, output, extra):
@@ -864,6 +1321,7 @@ class App:
         self.external_store = ExternalStoreState(True, (), "")
         self._external_memory_error = ""
         self._external_memory_effects = ()
+        self._approvals = {}
         self.job_key, self.job_repo = None, None
         self.active_job, self._next_job_id, self.poll_job = None, 0, None
         self.repo_state = inspect_repository(None)
@@ -885,6 +1343,11 @@ class App:
             self.select_button, self.sync_button, self.capture_button, self.apply_button,
             self.patch_button, self.recover_button, self.inspect_button, self.exchange_button]
         self.needs_repo = [self.sync_button, self.capture_button, self.apply_button, self.patch_button]
+        startup_store = recover_interrupted_external_effects()
+        if not startup_store.healthy:
+            self._external_memory_error = startup_store.error
+            self._external_memory_effects = startup_store.effects
+        self.external_store = startup_store
         self.refresh_context()
         self.show_overview()
         self.schedule_poll()
@@ -1150,6 +1613,55 @@ class App:
             return ExternalStoreState(False, getattr(self, "_external_memory_effects", ()) or disk.effects, mem_err)
         return disk
 
+    def _discard_approval(self, approval):
+        if isinstance(approval, ExchangeApproval):
+            self._approvals.pop(approval.token, None)
+
+    def _consume_approval(self, approval, request, allowed_set):
+        if not isinstance(approval, ExchangeApproval):
+            return False
+        stored = self._approvals.pop(approval.token, None)
+        if stored is None:
+            return False
+        return (stored.token == approval.token
+                and stored.request_id == id(request)
+                and stored.allowed == allowed_set)
+
+    def authorize_exchange(self, request):
+        """Run explicit Owner permission prompts and mint a single-use approval bound to ``request``."""
+        module = bridge.candidate_module("exchange")
+        effects = getattr(request, "effects", None)
+        if effects is None:
+            effects = [s for s in (getattr(request, "steps", None) or ()) if is_effectful_exchange_op(s.op)]
+        allowed = frozenset(
+            step.name for step in effects
+            if ask_permission(self.window, module.approval_text(step))
+        )
+        if not allowed:
+            return allowed, None
+        approval = ExchangeApproval(uuid4().hex, id(request), allowed)
+        self._approvals[approval.token] = approval
+        return allowed, approval
+
+    def commit_preflight_effects(self, new_effects):
+        """Durably write 'in_flight' records before launching an effectful worker (fail closed)."""
+        ok, store, err = commit_preflight_effects(new_effects)
+        if not ok and not store.healthy:
+            self._external_memory_error = store.error or err
+            self._external_memory_effects = store.effects
+        self.external_store = store
+        return ok, store, err
+
+    def reconcile_external_job(self, job_id, preflight_ids, *, clear_ids=frozenset(), updates=None,
+                               extra_unknowns=()):
+        ok, store = reconcile_job_effects(job_id, preflight_ids, clear_ids=clear_ids,
+                                          updates=updates, extra_unknowns=extra_unknowns)
+        if not ok and not store.healthy:
+            self._external_memory_error = store.error
+            self._external_memory_effects = store.effects
+        self.external_store = store
+        return ok, store
+
     def persist_external_effects(self, new_effects):
         store = record_external_effects(new_effects)
         if not store.healthy:
@@ -1177,11 +1689,12 @@ class App:
                            "Effectful Exchange steps are blocked until reconciled; read-only actions remain available.")
             elif len(store.effects) == 1:
                 eff = store.effects[0]
-                summary = (f"Unconfirmed {eff.op} ({eff.domain}): {eff.guidance} "
+                prefix = "In-flight" if eff.status == "in_flight" else "Unconfirmed"
+                summary = (f"{prefix} {eff.op} ({eff.domain}): {eff.guidance} "
                            "Repeating that target is blocked until verified; Recover Candidates does not check GitHub or origin.")
             else:
                 ops = ", ".join(sorted({eff.op for eff in store.effects}))
-                summary = (f"{len(store.effects)} unconfirmed external/remote effects ({ops}) require manual "
+                summary = (f"{len(store.effects)} in-flight or unconfirmed external/remote effects ({ops}) require manual "
                            "inspection before retrying those targets. Recover Candidates does not reconcile external targets.")
             self._configure_safe(getattr(self, "external_text", None), text=summary)
             try:
@@ -1427,14 +1940,25 @@ class App:
         if problem := check_branch_eligibility("Run Exchange", self.repo, request):
             self.show_policy_block(problem, "Run Exchange")
             return
-        if problem := check_external_retry_block(request, self.repo, store=self.effective_external_store()):
-            self.show_policy_block(problem, "Run Exchange")
+        store = self.effective_external_store()
+        if not store.healthy and request.effects:
+            self.show_policy_block(
+                f"Rejected: Cannot run effectful Exchange steps while the pending external-effects record "
+                f"is unreadable ({store.error}). Inspect GitHub/origin and reconcile the record first.",
+                "Run Exchange")
             return
-        allowed = frozenset(step.name for step in request.effects
-                            if ask_permission(self.window, module.approval_text(step)))
+        allowed, approval = self.authorize_exchange(request)
+        if allowed:
+            if problem := check_external_retry_block(request, self.repo, allowed=allowed, store=store):
+                self._discard_approval(approval)
+                self.show_policy_block(problem, "Run Exchange")
+                return
         folder = filedialog.askdirectory(title="Save the answer in a folder outside the repository")
         if folder:
-            self.launch(self.exchange_result, request, self.repo, Path(folder), allowed, action="Run Exchange")
+            self.launch(self.exchange_result, request, self.repo, Path(folder), allowed,
+                        action="Run Exchange", approval=approval)
+        else:
+            self._discard_approval(approval)
 
     def recover(self):
         if self.busy:
@@ -1499,16 +2023,10 @@ class App:
             answer = bridge.candidate_module("exchange").run(request, repo, folder, allowed=allowed)
         except bridge.Rejected as error:
             report, folder = rejection(error), None
+            evidence = ExchangeEvidence("REJECTED_BEFORE_EXECUTION", (), repo_key(repo))
         except Exception as error:
             report, folder = uncertain_failure(error), None
-            unknowns = tuple(
-                ExchangeStepOutcome(name, op, "UNKNOWN", domain, target, guidance)
-                for name, step in steps_by_id.items()
-                if name in (allowed or ()) and is_effectful_exchange_op(op := getattr(step, "op", ""))
-                for domain, target, guidance in (exchange_step_target(op, getattr(step, "args", None), repo, name),)
-            )
-            if unknowns:
-                evidence = ExchangeEvidence("UNKNOWN", unknowns, repo_key(repo))
+            evidence = ExchangeEvidence("WORKER_EXCEPTION", (), repo_key(repo))
         else:
             saved = f"The answer was saved to {answer.path}" if answer.path else "The answer was NOT saved."
             report, folder = f"Exchange {answer.status}. {saved}\n\n{answer.text}", folder if answer.path else None
@@ -1518,15 +2036,19 @@ class App:
                 sid = str(entry.get("id", ""))
                 op = str(entry.get("op", ""))
                 status = str(entry.get("status", ""))
+                error_text = str(entry.get("error") or "")
                 if status == "OK" and isinstance(entry.get("output"), dict):
                     prior_outputs[sid] = entry["output"]
                 step = steps_by_id.get(sid)
                 if is_effectful_exchange_op(op):
                     resolved = _resolve_step_args(getattr(step, "args", None), prior_outputs)
-                    domain, target, guidance = exchange_step_target(op, resolved, repo, sid)
+                    try:
+                        domain, scope, target, guidance = exchange_step_target(op, resolved, repo, sid)
+                    except TargetIdentityError:
+                        domain, scope, target, guidance = ("external_exchange", repo_key(repo) or "no-repo", "", "")
                 else:
-                    domain, target, guidance = "read_only", "", ""
-                outcomes.append(ExchangeStepOutcome(sid, op, status, domain, target, guidance))
+                    domain, scope, target, guidance = "read_only", "", "", ""
+                outcomes.append(ExchangeStepOutcome(sid, op, status, domain, target, guidance, scope, error_text))
             evidence = ExchangeEvidence(str(answer.status), tuple(outcomes), repo_key(repo))
         return report, "", folder, evidence
 
@@ -1677,28 +2199,75 @@ class App:
         key = getattr(self, "job_key", None) or repo_key(repo)
         return JobContext(0, action, repo, key, operation_mutates_repo(action, (repo,), repo))
 
-    def launch(self, operation, *args, action=None):
+    def launch(self, operation, *args, action=None, approval=None):
         if self.busy:
+            self._discard_approval(approval)
             return  # A second event can arrive before the buttons are disabled.
         action = action or action_label(operation)
         repo = job_repo(action, args)
         if (action in REPOSITORY_ACTIONS or action == "Run Exchange") and self.locked_for(repo):
+            self._discard_approval(approval)
             self.show_recovery_block(action)  # Whatever reached this point, a lock cannot be bypassed.
             return
         request = args[0] if action == "Run Exchange" and len(args) > 0 else None
-        allowed = args[3] if action == "Run Exchange" and len(args) > 3 else None
+        raw_allowed = args[3] if action == "Run Exchange" and len(args) > 3 else frozenset()
+        allowed_set = frozenset()
+        targets = ()
         if problem := check_branch_eligibility(action, repo, request):
+            self._discard_approval(approval)
             self.show_policy_block(problem, action)
             return
         if action == "Run Exchange" and request is not None:
-            if problem := check_external_retry_block(request, repo, allowed=allowed,
-                                                     store=self.effective_external_store()):
-                self.show_policy_block(problem, action)
+            if not isinstance(raw_allowed, (set, frozenset)):
+                self._discard_approval(approval)
+                self.show_policy_block("Rejected: Invalid Exchange authorization payload.", action)
                 return
+            allowed_set = frozenset(raw_allowed)
+            if allowed_set:
+                if not self._consume_approval(approval, request, allowed_set):
+                    self.show_policy_block(
+                        "Rejected: Effectful Exchange steps require explicit Owner approval.", action)
+                    return
+                store = self.effective_external_store()
+                if not store.healthy:
+                    self.show_policy_block(
+                        f"Rejected: Cannot run effectful Exchange steps while the pending external-effects record "
+                        f"is unreadable ({store.error}). Inspect GitHub/origin and reconcile the record first.",
+                        action)
+                    return
+                try:
+                    targets = exchange_effect_targets(request, repo, allowed=allowed_set)
+                except TargetIdentityError as error:
+                    self.show_policy_block(
+                        f"Rejected: Cannot establish a safe stable target identity for effectful Exchange "
+                        f"step(s): {error}", action)
+                    return
+                if problem := check_external_retry_block(
+                        request, repo, allowed=allowed_set, store=store, targets=targets):
+                    self.show_policy_block(problem, action)
+                    return
+        else:
+            self._discard_approval(approval)
         job_id = getattr(self, "_next_job_id", 0) + 1
         self._next_job_id = job_id
-        targets = exchange_effect_targets(request, repo, allowed=allowed) if action == "Run Exchange" else ()
-        job = JobContext(job_id, action, repo, repo_key(repo), operation_mutates_repo(action, args, repo), targets)
+        preflight_effects = ()
+        if targets:
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            preflight_effects = tuple(
+                PendingExternalEffect(
+                    f"eff-{uuid4().hex[:12]}", job_id, item.domain, item.op, item.target,
+                    repo_key(repo), now, item.guidance, item.scope, "in_flight", item.step_id)
+                for item in targets
+            )
+            ok, _store, err = self.commit_preflight_effects(preflight_effects)
+            if not ok:
+                self.show_policy_block(
+                    f"Rejected: Could not durably record write-ahead pending effect before execution; "
+                    f"no operation was started. {err}", action)
+                return
+        preflight_ids = tuple(item.effect_id for item in preflight_effects)
+        job = JobContext(job_id, action, repo, repo_key(repo), operation_mutates_repo(action, args, repo),
+                         targets, preflight_ids)
         self.busy = True
         self.clear_result()
         self.active_job = job
@@ -1730,10 +2299,19 @@ class App:
             threading.Thread(target=worker, name="bridge-operation", daemon=False).start()
         except Exception as error:
             # Thread.start failed synchronously: the worker never ran, so no repository
-            # operation began. Report a safe rejection, not an uncertain operation result.
+            # operation began. Remove write-ahead records only if durable cleanup succeeds.
+            cleanup_note = ""
+            if preflight_effects:
+                cleaned, store = remove_job_effects(job.job_id, set(preflight_ids))
+                if not cleaned:
+                    self._external_memory_error = store.error
+                    self._external_memory_effects = store.effects
+                    cleanup_note = ("\nWarning: write-ahead cleanup failed, so conservative pending protection "
+                                    f"was retained. {store.error}")
+                self.external_store = store
             self.results.put(JobResult(
                 "Rejected: Bridge operation did not start; no worker was launched, "
-                "so no repository action ran.\n" + bridge.diagnostic(error),
+                "so no repository action ran.\n" + bridge.diagnostic(error) + cleanup_note,
                 "", None, None, job, "not_started"))
 
     def poll(self):
@@ -1757,36 +2335,78 @@ class App:
             break
         self.schedule_poll()
 
-    def _make_pending_effects(self, job, items):
+    def _make_pending_effects(self, job, items, *, status="unknown"):
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        return tuple(
-            PendingExternalEffect(f"eff-{uuid4().hex[:12]}", max(job.job_id, 1), domain, op, target,
-                                  job.repo_key, now, guidance)
-            for op, domain, target, guidance in items
-        )
+        effects = []
+        for entry in items:
+            if isinstance(entry, PreflightTarget):
+                step_id, op, domain, scope, target, guidance = entry
+            else:
+                step_id, op, domain, scope, target, guidance = "", entry[0], entry[1], "", entry[2], entry[3]
+            effects.append(PendingExternalEffect(
+                f"eff-{uuid4().hex[:12]}", max(job.job_id, 1), domain, op, target,
+                job.repo_key, now, guidance, scope, status, step_id))
+        return tuple(effects)
 
-    def _extract_unknown_exchange_effects(self, job, exchange_evidence, report):
-        if isinstance(exchange_evidence, ExchangeEvidence):
-            unknowns = [(s.op, s.domain, s.target, s.guidance) for s in exchange_evidence.steps
-                        if s.status == "UNKNOWN" and is_effectful_exchange_op(s.op)]
-            if unknowns:
-                return self._make_pending_effects(job, unknowns)
-            return ()
-        matched = []
-        targets_by_op = {}
-        for op, domain, target, guidance in job.exchange_targets:
-            targets_by_op.setdefault(op, []).append((op, domain, target, guidance))
-        for match in EXCHANGE_STEP_LINE.finditer(report or ""):
-            op = match["op"]
-            if match["status"] == "UNKNOWN" and is_effectful_exchange_op(op):
-                if targets_by_op.get(op):
-                    matched.append(targets_by_op[op].pop(0))
-                else:
-                    domain, target, guidance = exchange_step_target(op, {}, job.repo, match["id"])
-                    matched.append((op, domain, target, guidance))
-        if not matched and UNCERTAIN_MARKS.search(report or "") and job.exchange_targets:
-            matched = list(job.exchange_targets)
-        return self._make_pending_effects(job, matched) if matched else ()
+    def _reconcile_preflight_exchange(self, job, exchange_evidence, parsed_kind, report):
+        """Reconcile write-ahead Exchange records strictly from trusted job-bound evidence.
+
+        Returns a tuple of ops that remain pending/unknown (empty when all cleared cleanly).
+        """
+        if not job.preflight_effect_ids:
+            return set()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        target_by_id = dict(zip(job.preflight_effect_ids, job.exchange_targets))
+        trusted = (
+            parsed_kind == "returned"
+            and isinstance(exchange_evidence, ExchangeEvidence)
+            and job.job_id > 0
+            and type(exchange_evidence.job_id) is int
+            and exchange_evidence.job_id == job.job_id
+            and exchange_evidence.repo_key == job.repo_key
+            and all(isinstance(step, ExchangeStepOutcome) for step in exchange_evidence.steps)
+        )
+        if not trusted:
+            # Missing, foreign, or worker-error evidence never clears write-ahead records.
+            self.reconcile_external_job(job.job_id, job.preflight_effect_ids, clear_ids=set())
+            return {item.op for item in job.exchange_targets}
+        if exchange_evidence.status == "REJECTED_BEFORE_EXECUTION":
+            self.reconcile_external_job(job.job_id, job.preflight_effect_ids,
+                                        clear_ids=set(job.preflight_effect_ids))
+            return set()
+        report_unknown_ids = {
+            match["id"] for match in EXCHANGE_STEP_LINE.finditer(report or "")
+            if match["status"] == "UNKNOWN"
+        }
+        by_step = {step.step_id: step for step in exchange_evidence.steps}
+        clear_ids = set()
+        updates = {}
+        retained_ops = set()
+        for eff_id, info in target_by_id.items():
+            step_res = by_step.get(info.step_id)
+            if (step_res is not None
+                    and step_res.op == info.op
+                    and step_res.step_id not in report_unknown_ids
+                    and step_failure_proves_no_effect(step_res)):
+                clear_ids.add(eff_id)
+            else:
+                refined_target = info.target
+                refined_guidance = info.guidance
+                if (step_res is not None
+                        and step_res.target
+                        and "$ref" not in step_res.target
+                        and step_res.scope == info.scope):
+                    refined_target = step_res.target
+                    refined_guidance = step_res.guidance or info.guidance
+                updates[eff_id] = PendingExternalEffect(
+                    eff_id, job.job_id, info.domain, info.op, refined_target,
+                    job.repo_key, now, refined_guidance, info.scope, "unknown", info.step_id)
+                retained_ops.add(info.op)
+        ok, _store = self.reconcile_external_job(job.job_id, job.preflight_effect_ids,
+                                                 clear_ids=clear_ids, updates=updates)
+        if not ok:
+            retained_ops |= {item.op for item in job.exchange_targets}
+        return retained_ops
 
     def process_item(self, item, job):
         stage = "parse"
@@ -1799,7 +2419,7 @@ class App:
             evidence = parsed.extra if job.action == RECOVER else None
             exchange_evidence = parsed.extra if job.action == "Run Exchange" else None
             candidate = parsed.extra if job.action in CANDIDATE_ACTIONS else None
-            unknown_external = ()
+            unknown_ops = set()
             if parsed.kind == "not_started":
                 outcome = Outcome(
                     "rejected", "Stopped safely before starting any operation.",
@@ -1814,18 +2434,18 @@ class App:
                     "and use Recover Candidates in the Main Workflow tab.")
                 complete, commit, output, candidate = False, "", None, None
                 self.record_worker_error(job)
-                if job.action == "Run Exchange" and job.exchange_targets:
-                    unknown_external = self._make_pending_effects(job, job.exchange_targets)
-                    self.persist_external_effects(unknown_external)
-                    outcome = external_unknown_outcome({e.op for e in unknown_external})
+                if job.action == "Run Exchange" and job.preflight_effect_ids:
+                    unknown_ops = self._reconcile_preflight_exchange(job, None, "worker_error", parsed.report)
+                    if unknown_ops:
+                        outcome = external_unknown_outcome(unknown_ops)
             else:
                 outcome = classify_result(job.action, parsed.report, commit=bool(parsed.commit),
                                           candidate=candidate is not None)
-                if job.action == "Run Exchange":
-                    unknown_external = self._extract_unknown_exchange_effects(job, exchange_evidence, parsed.report)
-                    if unknown_external:
-                        self.persist_external_effects(unknown_external)
-                        outcome = external_unknown_outcome({e.op for e in unknown_external})
+                if job.action == "Run Exchange" and job.preflight_effect_ids:
+                    unknown_ops = self._reconcile_preflight_exchange(
+                        job, exchange_evidence, parsed.kind, parsed.report)
+                    if unknown_ops:
+                        outcome = external_unknown_outcome(unknown_ops)
                 slot_blocked = job.repo_key is not None and disk_recovery_state(job.repo) == "blocked"
                 # Strict job correlation: job_id MUST be positive int matching this exact active job.
                 complete = (
@@ -1847,7 +2467,7 @@ class App:
                         "send Copy result to your specialist if it repeats.")
                 commit = parsed.commit if outcome.state == "success" else ""
                 output = parsed.output
-                if not unknown_external:
+                if not unknown_ops:
                     self.record_recovery(job, outcome, complete, parsed.report)
             stage = "present"
             self.commit_message = commit
@@ -1860,7 +2480,7 @@ class App:
             if candidate is not None:
                 self.candidate = candidate
                 self.open_candidate.configure(state="normal")
-            if outcome.state in RECOVERY_STATES and not unknown_external:
+            if outcome.state in RECOVERY_STATES and not unknown_ops:
                 try:
                     self.tabs.select(self.main_tab)
                 except Exception:
@@ -1912,7 +2532,9 @@ class App:
             job = self._fallback_job()
         key = job.repo_key
         if stage == "parse":
-            if job.action == "Run Exchange" and job.exchange_targets:
+            if job.action == "Run Exchange" and job.preflight_effect_ids:
+                self.reconcile_external_job(job.job_id, job.preflight_effect_ids, clear_ids=set())
+            elif job.action == "Run Exchange" and job.exchange_targets:
                 self.persist_external_effects(self._make_pending_effects(job, job.exchange_targets))
             blocking = key is not None and (job.can_mutate_repo or disk_recovery_state(job.repo) == "blocked")
             if blocking or (job.action in RECORDED_ACTIONS and job.action != "Run Exchange") or job.action == "":
@@ -2116,7 +2738,8 @@ def ask_reconcile_external(window, interface):
         for eff in store.effects:
             row = ttk.Frame(content, padding=(6, 4), relief="groove", borderwidth=1)
             row.pack(fill="x", pady=3)
-            info = f"{eff.op} [{eff.domain}] · job #{eff.job_id} · {eff.created_at}\nTarget: {eff.target}\n{eff.guidance}"
+            info = (f"{eff.op} [{eff.domain} · {eff.status}] · job #{eff.job_id} · {eff.created_at}\n"
+                    f"Target: {eff.target}\n{eff.guidance}")
             ttk.Label(row, text=info, wraplength=480).pack(side="left", fill="x", expand=True)
             ttk.Button(row, text="Mark verified & clear",
                        command=lambda eid=eff.effect_id, tgt=eff.target: (
