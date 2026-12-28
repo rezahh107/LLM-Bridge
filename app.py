@@ -95,7 +95,8 @@ def inspect_repository(repo):
     if bridge.HEAD.fullmatch(head):
         return RepoState("detached", "Detached HEAD", (
             "Notice: HEAD points to a commit, not to a branch. Switch to a branch in GitHub "
-            "Desktop before you rely on Capture or Apply."), DIRECT_APPLY, "#7a4b00")
+            "Desktop before you rely on Capture or Apply."),
+            "Unavailable until a branch is checked out", "#7a4b00")
     return RepoState("unreadable", "Git HEAD could not be read", (
         "Warning: Bridge cannot tell which branch this is. Check the repository in GitHub "
         "Desktop, then press Refresh. Repository actions stay disabled."),

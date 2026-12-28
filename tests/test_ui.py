@@ -107,8 +107,9 @@ class RepositoryState(unittest.TestCase):
 
     def test_apply_impact_follows_the_branch(self):
         self.assertEqual(self.state("ref: refs/heads/main").impact, "External folder only (safe on main)")
-        for head in ("ref: refs/heads/work", "ref: refs/heads/stage/ABC-STG-001", HEAD):
+        for head in ("ref: refs/heads/work", "ref: refs/heads/stage/ABC-STG-001"):
             self.assertEqual(self.state(head).impact, "Can modify checkout")
+        self.assertEqual(self.state(HEAD).impact, "Unavailable until a branch is checked out")
 
     def test_reading_the_state_takes_no_lock_and_writes_nothing(self):
         repo = fake_repo(self.root, "ref: refs/heads/main", "locked")
@@ -343,7 +344,7 @@ class Layout(Window):
                 ("ref: refs/heads/main", "protected", "External folder only (safe on main)", True),
                 ("ref: refs/heads/work", "branch", "Can modify checkout", True),
                 ("ref: refs/heads/stage/ABC-STG-001", "stage", "Can modify checkout", True),
-                (HEAD, "detached", "Can modify checkout", False)):
+                (HEAD, "detached", "Unavailable until a branch is checked out", False)):
             with self.subTest(kind=kind):
                 repo = self.select(head, kind)
                 self.assertEqual(interface.repo_state.kind, kind)
