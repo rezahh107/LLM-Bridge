@@ -244,6 +244,15 @@ class QuickGuide(unittest.TestCase):
             self.assertIn(f"<dt>{term}</dt>", english)
             self.assertRegex(persian, rf'<dt><bdi dir="ltr" class="latin">{term}</bdi></dt>')
 
+    def test_it_states_the_branch_and_recovery_rules_the_window_enforces(self):
+        english = self.html.split('id="en"', 1)[1].split('id="fa"', 1)[0]
+        persian = self.html.split('id="fa"', 1)[1]
+        for fragment in ("Detached HEAD", "for that repository only", "same repository",
+                         "never unlocks it", "locks nothing"):
+            self.assertIn(fragment, english, fragment)
+        for fragment in ("Detached HEAD", "Cleanup", "Recover Candidates", "<em>همان</em>"):
+            self.assertIn(fragment, persian, fragment)
+
     def test_colors_keep_wcag_aa(self):
         colors = dict(re.findall(r"--([a-z-]+):\s*(#[0-9a-fA-F]{6})", self.html))
         self.assertGreaterEqual(contrast(colors["text"], colors["bg"]), 4.5)

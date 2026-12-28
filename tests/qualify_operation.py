@@ -37,6 +37,9 @@ def start_gui(stable, repo):
     import tkinter as tk
     import app
 
+    # The module under test must be the one that was packaged, with its own Quick Guide.
+    assert Path(app.__file__).resolve().parent == Path(stable).resolve(), app.__file__
+    assert app.guide_path() == Path(stable).resolve() / "QUICK_GUIDE.html" and app.guide_path().is_file()
     window = tk.Tk()
     interface = app.App(window)
     with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
@@ -118,6 +121,69 @@ def candidate_rounds(lab, owner, repo, gui):
     assert "READY_FOR_OWNER_REVIEW" in recovered or "OWNER_OWNED" in recovered, recovered
     print(f"Candidates from main through the packaged {'GUI' if gui else 'CLI'}: "
           "both committed; main and its checkout unchanged")
+
+
+def wait_for(gui, seconds=90):
+    _, window, interface = gui
+    deadline = time.monotonic() + seconds
+    while interface.busy and time.monotonic() < deadline:
+        window.update()
+        time.sleep(0.02)
+    assert not interface.busy, "Packaged GUI did not finish in time"
+    window.update()
+
+
+def recovery_lifecycle(lab, owner, gui):
+    """Real core, packaged window: a direct apply needs review, stays locked, and is released by evidence."""
+    app, window, interface = gui
+    repo = lab / "recovery" / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "--template=", "-b", "recovery-lab")
+    git(repo, "config", "core.autocrlf", "false")
+    (repo / "bin").write_bytes(b"first\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "Base")
+    snap, work, mission = (lab / "recovery" / name for name in ("snapshot.zip", "work", "mission.zip"))
+    cli(owner, "snapshot", repo, snap)
+    cli(owner, "unpack", snap, work)
+    (work / "bin").write_bytes(b"second\n")
+    cli(owner, "mission", snap, work, "Recovery lab", mission)
+    with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+        interface.select()
+    window.update()
+    actions = [b for b in interface.buttons if b.cget("text") in (
+        "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate")]
+    assert len(actions) == 4 and all(b.instate(["!disabled"]) for b in actions)
+    replace = Path.replace
+
+    def denied(path, target):
+        if target.name == "verified":  # The verification record cannot be written.
+            raise PermissionError("controlled marker denial")
+        return replace(path, target)
+
+    with patch.object(Path, "replace", denied), \
+            patch.object(app.filedialog, "askopenfilename", return_value=str(mission)):
+        interface.receive()
+        wait_for(gui)
+    assert "REVIEW_REQUIRED" in interface.clip and interface.lifecycle == "review", interface.clip
+    assert interface.recovery_locked and interface.recovery_shown
+    assert all(b.instate(["disabled"]) for b in actions)
+    assert interface.copy_commit.instate(["disabled"]) and interface.commit_message == ""
+    assert (repo / "bin").read_bytes() == b"second\n"
+    # The core cannot prove the original state, so recovery is incomplete and the lock stays.
+    interface.recovery_button.invoke()
+    wait_for(gui)
+    assert interface.recovery_locked and interface.recovery_shown
+    assert all(b.instate(["disabled"]) for b in actions)
+    assert interface.lifecycle in ("review", "recovery"), interface.lifecycle
+    # The Owner discards the changes in GitHub Desktop. Only now can recovery be proven complete.
+    git(repo, "reset", "--hard", "-q")
+    assert (repo / "bin").read_bytes() == b"first\n"
+    interface.recovery_button.invoke()
+    wait_for(gui)
+    assert not interface.recovery_locked and not interface.recovery_shown, interface.clip
+    assert all(b.instate(["!disabled"]) for b in actions)
+    print("Packaged GUI recovery: review lock held through an incomplete recovery and released by complete evidence")
 
 
 def qualify(package, commit, *, use_gui=False):
@@ -266,6 +332,7 @@ def qualify(package, commit, *, use_gui=False):
             print(f"Round {number}: {head} -> {changed_head}; real Git and fresh capture verified")
         candidate_rounds(lab, owner, repo, gui)
         if gui:
+            recovery_lifecycle(lab, owner, gui)
             gui[1].destroy()
         assert owner.read_bytes() == original_tool
         with package.open("rb") as stream:
