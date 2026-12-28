@@ -23,7 +23,7 @@ spec = importlib.util.spec_from_file_location("release_package", ROOT / "scripts
 release_package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release_package)
 HAS_TK = unittest.skipUnless(
-    tk is not None and os.environ.get("BRIDGE_TEST_TK") == "1", "requires Tkinter and a Tk display")
+    tk is not None and os.environ.get("BRIDGE_TEST_TK") == "1", "requires a Tk display")
 LABELS = ["Select repository", "Sync repository", "Capture for specialist", "Apply mission",
           "Prepare Patch Candidate", "Recover Candidates", "Check Snapshot", "Run Exchange"]
 HEAD = "a" * 40
