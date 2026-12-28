@@ -27,6 +27,7 @@ HAS_TK = unittest.skipUnless(
 LABELS = ["Select repository", "Sync repository", "Capture for specialist", "Apply mission",
           "Prepare Patch Candidate", "Recover Candidates", "Check Snapshot", "Run Exchange"]
 HEAD = "a" * 40
+REPO_BUTTONS = ["Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"]
 
 PAYLOADS = {
     "partial": str(bridge.ApplyFailed("The restoration of bin failed.", restored=False,
@@ -105,6 +106,16 @@ class RepositoryState(unittest.TestCase):
         self.assertEqual(self.state("garbage").kind, "unreadable")
         self.assertNotIn(self.state("garbage").kind, app.USABLE)
 
+    def test_a_head_that_is_not_one_plain_line_is_never_a_branch(self):
+        for head in ("ref: refs/heads/main\nref: refs/heads/other", "ref: refs/heads/ma\tin", "ref: refs/heads/"):
+            with self.subTest(head=head):
+                repo = fake_repo(self.root, "", f"odd{abs(hash(head))}")
+                (repo / ".git/HEAD").write_bytes(head.encode())
+                self.assertEqual(app.inspect_repository(repo).kind, "unreadable")
+        empty = fake_repo(self.root, "", "empty")
+        (empty / ".git/HEAD").write_bytes(b"")
+        self.assertEqual(app.inspect_repository(empty).kind, "unreadable")
+
     def test_apply_impact_follows_the_branch(self):
         self.assertEqual(self.state("ref: refs/heads/main").impact, "External folder only (safe on main)")
         for head in ("ref: refs/heads/work", "ref: refs/heads/stage/ABC-STG-001"):
@@ -162,6 +173,33 @@ class ResultSummary(unittest.TestCase):
                 ("", "something unknown", None)):
             with self.subTest(report=report[:40]):
                 self.assertEqual(app.classify_result(action, report).state, state)
+
+    def test_only_a_direct_apply_that_the_core_refuses_to_continue_locks(self):
+        for report, effect in (
+                (PAYLOADS["partial"], "block"), (PAYLOADS["recovery"], "block"), (PAYLOADS["review"], "block"),
+                (PAYLOADS["cleanup"], "attention"),
+                ("Rejected: RECOVERY_REQUIRED: Bridge recovery is pending in r. Continuation CLEANUP_PENDING.",
+                 "block"),
+                ("Rejected: Bridge recovery is pending in r. Continuation CLEANUP_PENDING. Retry Capture.",
+                 "attention")):
+            with self.subTest(report=report[:50]):
+                state = app.classify_result("Capture for specialist", report).state
+                self.assertEqual(app.recovery_effect("Capture for specialist", state, report), effect)
+        review = "Mission Candidate requires review. Everything is preserved."
+        self.assertEqual(app.recovery_effect("Apply mission", "review", review), "attention")
+        self.assertEqual(app.recovery_effect("Prepare Patch Candidate", "review", PAYLOADS["partial"]), "attention")
+        self.assertEqual(app.recovery_effect("Run Exchange", "partial", PAYLOADS["partial"]), "attention")
+
+    def test_repository_keys_and_the_repository_of_an_operation(self):
+        here = Path(__file__).resolve().parent
+        self.assertIsNone(app.repo_key(None))
+        self.assertEqual(app.repo_key(here), app.repo_key(here / ".." / here.name))
+        self.assertEqual(app.job_repo("Sync repository", (here, "x")), here)
+        self.assertEqual(app.job_repo("Run Exchange", (object(), here, here, frozenset())), here)
+        self.assertEqual(app.job_repo(app.RECOVER, (here,)), here)
+        self.assertIsNone(app.job_repo(app.RECOVER, (None,)))
+        self.assertIsNone(app.job_repo("Check Snapshot", (here,)))
+        self.assertIsNone(app.job_repo("", ("first",)))
 
     def test_banner_colors_keep_the_contrast_floor(self):
         self.assertEqual(set(app.BANNER_COLORS), {"success", "busy", "rejected", "partial", "review", "recovery"})
@@ -244,16 +282,39 @@ class Window(unittest.TestCase):
         self.window.update()
         return repo
 
-    def feed(self, action, report, commit="", candidate=None):
+    def settle(self, seconds=30):
         interface = self.interface
-        interface.action, interface.busy = action, True
-        interface.results.put((report, commit, None, candidate) if candidate else (report, commit, None))
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + seconds
         while interface.busy and time.monotonic() < deadline:  # The window's own poll takes it.
             self.window.update()
             time.sleep(0.01)
         self.assertFalse(interface.busy)
         self.window.update()
+
+    def feed(self, action, report, commit="", candidate=None, evidence=None):
+        """Deliver a finished operation for the selected repository, as launch() would have."""
+        interface = self.interface
+        interface.action, interface.busy = action, True
+        interface.job_repo, interface.job_key = interface.repo, app.repo_key(interface.repo)
+        extra = [item for item in (candidate, evidence) if item is not None]
+        interface.results.put((report, commit, None, *extra))
+        self.settle(10)
+
+    def recovery_double(self, report, complete, wait=None):
+        """Stands in for the recovery worker. Its name is deliberately not the product's."""
+        def whatever(repo=None):
+            if wait is not None:
+                wait.wait(30)
+            return report, "", None, app.RecoveryEvidence(app.repo_key(repo), complete)
+        return patch.object(app.App, "recover_result", staticmethod(whatever))
+
+    def recover_now(self, panel=True):
+        (self.interface.recovery_button if panel else self.button("Recover Candidates")).invoke()
+        self.settle()
+
+    def assert_repository_actions(self, enabled):
+        for label in REPO_BUTTONS:
+            self.assertEqual(self.button(label).instate(["!disabled"]), enabled, label)
 
     def shown(self):
         return self.interface.report.get("1.0", "end")
@@ -391,6 +452,7 @@ class Results(Window):
         interface = self.interface
         for name, state in self.STATES.items():
             with self.subTest(name=name):
+                self.select("ref: refs/heads/work", f"banner-{name}")
                 self.feed("Apply mission", PAYLOADS[name], "Subject" if name == "success" else "")
                 self.assertIn(f"banner_{state}", interface.report.tag_names("1.0"))
                 line1, line2 = interface.banner
@@ -416,18 +478,38 @@ class Results(Window):
             self.assertNotIn(banner, copied)
         self.assertNotEqual(self.shown().strip(), copied.strip())  # Negative control: the widget has more.
 
-    def test_recovery_is_offered_in_the_first_tab_when_a_result_needs_it(self):
+    def test_a_direct_rejection_gets_its_own_summary_and_copy_text(self):
         interface = self.interface
         self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["success"], "Subject")
+        self.assertEqual(interface.lifecycle, "success")
+        with patch.object(app, "ask_exchange", return_value="{"):
+            interface.exchange()
+        self.assertEqual(interface.lifecycle, "rejected")  # Not the success summary of the earlier result.
+        self.assertNotIn("Mission applied", self.shown())
+        self.assertIn("BAD_EXCHANGE", interface.clip)
+        self.assertEqual(interface.technical_report(), interface.clip)
+        self.assertTrue(interface.copy.instate(["!disabled"]))
+
+    def test_no_commit_message_is_offered_while_review_is_required(self):
+        interface = self.interface
+        self.select("ref: refs/heads/work")
+        for name in ("partial", "review"):
+            with self.subTest(name=name):
+                self.feed("Apply mission", PAYLOADS[name], "Subject")
+                self.assertEqual(interface.commit_message, "")
+                self.assertTrue(interface.copy_commit.instate(["disabled"]))
+        self.feed("Apply mission", PAYLOADS["success"], "Subject")
+        self.assertTrue(interface.copy_commit.instate(["!disabled"]))
+
+    def test_recovery_is_offered_in_the_first_tab_when_a_result_needs_it(self):
+        interface = self.interface
+        self.select("ref: refs/heads/work", "start")
         self.assertFalse(interface.recovery_shown)
         self.assertFalse(interface.recovery_box.winfo_ismapped())
-        for name in ("partial", "recovery", "review", "cleanup"):
+        for name, locks in (("partial", True), ("recovery", True), ("review", True), ("cleanup", False)):
             with self.subTest(name=name):
-                # Each report is an independent presentation case; clear the prior case's lock.
-                interface.recovery_locked = False
-                interface.recovery_shown = False
-                interface.recovery_box.grid_remove()
-                interface.update_controls()
+                self.select("ref: refs/heads/work", name)  # Each case has its own repository.
                 interface.tabs.select(interface.tools_tab)
                 self.feed("Apply mission", PAYLOADS[name])
                 self.assertTrue(interface.recovery_shown)
@@ -435,84 +517,189 @@ class Results(Window):
                 self.assertEqual(interface.tabs.select(), str(interface.main_tab))
                 self.assertEqual(interface.recovery_button.cget("text"), "Recover Candidates")
                 self.assertTrue(interface.recovery_button.instate(["!disabled"]))
+                self.assertEqual(interface.recovery_locked, locks)
+                self.assert_repository_actions(not locks)
                 with patch.object(interface, "recover") as recover:
                     interface.recovery_button.invoke()
                 recover.assert_called_once_with()
         for name in ("success", "rejected"):
             with self.subTest(name=name):
-                interface.recovery_locked = False
-                interface.recovery_shown = False
-                interface.recovery_box.grid_remove()
-                interface.update_controls()
+                self.select("ref: refs/heads/work", f"quiet-{name}")
                 self.feed("Apply mission", PAYLOADS[name])
                 self.assertFalse(interface.recovery_shown)
                 self.assertFalse(interface.recovery_box.winfo_ismapped())
+                self.assert_repository_actions(True)
 
-    def test_the_recovery_button_runs_the_same_operation_as_the_tool_tab(self):
+    def test_a_pending_cleanup_never_blocks_the_documented_retry_of_capture(self):
+        # README: after "Cleanup pending", retry Capture. A lock that stopped it would contradict that.
         interface = self.interface
         self.select("ref: refs/heads/work")
-        self.feed("Apply mission", PAYLOADS["partial"])
-        def recover_result(repo=None):
-            return "recovered", "", None, True
+        self.feed("Apply mission", PAYLOADS["cleanup"])
+        self.assertTrue(interface.recovery_shown)
+        self.assertFalse(interface.recovery_locked)
+        self.assert_repository_actions(True)
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.capture_result, interface.repo, self.root / "out.zip")
+        self.assertTrue(start.called)  # It was not refused by a recovery lock.
+        interface.busy = False
 
-        with patch.object(app.App, "recover_result", staticmethod(recover_result)):
+    def test_the_lock_names_one_repository_and_follows_it(self):
+        interface = self.interface
+        first = self.select("ref: refs/heads/work", "first")
+        self.feed("Apply mission", PAYLOADS["review"])
+        self.assertTrue(interface.recovery_locked)
+        self.assert_repository_actions(False)
+        second = self.select("ref: refs/heads/work", "second")  # Another repository has its own state.
+        self.assertFalse(interface.recovery_locked)
+        self.assertFalse(interface.recovery_shown)
+        self.assert_repository_actions(True)
+        with patch.object(app.filedialog, "askdirectory", return_value=str(first)):
+            interface.select()  # Coming back does not clear anything.
+        self.assertTrue(interface.recovery_locked)
+        self.assertTrue(interface.recovery_shown)
+        self.assert_repository_actions(False)
+        self.assertIn("Recovery is still pending", self.shown())
+        self.assertNotEqual(app.repo_key(first), app.repo_key(second))
+
+    def test_refresh_cannot_release_a_lock(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        (repo / ".git/HEAD").write_text("ref: refs/heads/other\n", encoding="utf-8")
+        interface.refresh_button.invoke()
+        self.assertEqual(interface.repo_state.headline, "other")
+        self.assertTrue(interface.recovery_locked)
+        self.assert_repository_actions(False)
+
+    def test_recovery_in_progress_keeps_its_panel_and_the_lock(self):
+        interface, release = self.interface, threading.Event()
+        self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True, wait=release):
             interface.recovery_button.invoke()
+            self.window.update()
             self.assertTrue(interface.busy)
             self.assertEqual(interface.banner[0], "Working: Recover Candidates is in progress.")
-            self.assertFalse(interface.recovery_shown)
-            deadline = time.monotonic() + 30
-            while interface.busy and time.monotonic() < deadline:
-                self.window.update()
-                time.sleep(0.02)
-        self.assertEqual(interface.clip, "recovered")
+            self.assertTrue(interface.recovery_shown)  # The panel explains why the buttons are off.
+            self.assertIn("Recovery is in progress", interface.recovery_text.cget("text"))
+            self.assertTrue(interface.recovery_button.instate(["disabled"]))
+            self.assertTrue(interface.recovery_locked)
+            self.assertTrue(all(b.instate(["disabled"]) for b in interface.buttons))
+            release.set()
+            self.settle()
         self.assertFalse(interface.recovery_locked)
-        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
-            self.assertTrue(self.button(label).instate(["!disabled"]), label)
+        self.assertFalse(interface.recovery_shown)
+        self.assert_repository_actions(True)
+        self.assertEqual(interface.clip, "Nothing needs recovery. No Candidate is recorded.")
 
-    def test_recovery_failure_keeps_repository_actions_locked_until_a_complete_retry(self):
+    def test_an_incomplete_recovery_stays_locked_until_a_complete_retry(self):
         interface = self.interface
         self.select("ref: refs/heads/work")
         self.feed("Apply mission", PAYLOADS["partial"])
-        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
-            self.assertTrue(self.button(label).instate(["disabled"]), label)
-        self.assertTrue(interface.refresh_button.instate(["!disabled"]))
-        self.assertTrue(interface.recovery_button.instate(["!disabled"]))
-
-        def incomplete(repo=None):
-            return "Recovery is not complete. A Candidate still needs review.", "", None, False
-
-        with patch.object(app.App, "recover_result", staticmethod(incomplete)):
-            interface.recovery_button.invoke()
-            deadline = time.monotonic() + 30
-            while interface.busy and time.monotonic() < deadline:
-                self.window.update()
-                time.sleep(0.02)
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", False):
+            self.recover_now()  # A success-sounding report without proof is not a success.
+        self.assertEqual(interface.lifecycle, "recovery")
         self.assertTrue(interface.recovery_locked)
         self.assertTrue(interface.recovery_shown)
         self.assertTrue(interface.recovery_button.instate(["!disabled"]))
-        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
-            self.assertTrue(self.button(label).instate(["disabled"]), label)
-
-        def complete(repo=None):
-            return "Nothing needs recovery. No Candidate is recorded.", "", None, True
-
-        with patch.object(app.App, "recover_result", staticmethod(complete)):
-            interface.recovery_button.invoke()
-            deadline = time.monotonic() + 30
-            while interface.busy and time.monotonic() < deadline:
-                self.window.update()
-                time.sleep(0.02)
+        self.assert_repository_actions(False)
+        with self.recovery_double("Recovery is not complete. A Candidate still needs review.", False):
+            self.recover_now()
+        self.assertTrue(interface.recovery_locked)
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True):
+            self.recover_now()
         self.assertFalse(interface.recovery_locked)
         self.assertFalse(interface.recovery_shown)
-        for label in ("Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate"):
-            self.assertTrue(self.button(label).instate(["!disabled"]), label)
+        self.assert_repository_actions(True)
 
-    def test_recovery_lock_cannot_be_bypassed_by_calling_a_repository_action(self):
+    def test_only_evidence_for_this_repository_releases_its_lock(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["review"])
+
+        def unrelated(key):
+            def whatever(repo=None):
+                return "complete", "", None, app.RecoveryEvidence(key, True)
+            return patch.object(app.App, "recover_result", staticmethod(whatever))
+
+        for key in (None, app.repo_key(self.root / "elsewhere")):
+            with self.subTest(key=key), unrelated(key):
+                self.recover_now()
+                self.assertTrue(interface.recovery_locked)
+        with patch.object(app.App, "recover_result", staticmethod(lambda repo=None: ("complete", "", None, True))):
+            self.recover_now()  # A bare flag is not evidence either.
+        self.assertTrue(interface.recovery_locked)
+        with unrelated(app.repo_key(repo)):
+            self.recover_now()
+        self.assertFalse(interface.recovery_locked)
+
+    def test_a_complete_global_recovery_cannot_prove_a_repository_specific_one(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        interface.repo = None  # Recovery without a repository never looked at the Direct Apply.
+        interface.refresh_context()
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True):
+            self.button("Recover Candidates").invoke()
+            self.settle()
+        interface.repo = repo
+        interface.refresh_context()
+        self.assertTrue(interface.recovery_locked)
+        self.assert_repository_actions(False)
+
+    def test_an_incomplete_recovery_locks_only_where_a_direct_apply_slot_exists(self):
+        interface = self.interface
+        clean = self.select("ref: refs/heads/work", "clean")
+        with self.recovery_double("Recovery is not complete. A Candidate needs review.", False):
+            self.recover_now(panel=False)
+        self.assertTrue(interface.recovery_shown)
+        self.assertFalse(interface.recovery_locked)  # Candidates are not this repository.
+        held = self.select("ref: refs/heads/work", "held")
+        (held / ".git" / "llm-bridge-recovery").mkdir()
+        with self.recovery_double("Recovery is not complete. The Direct Apply needs review.", False):
+            self.recover_now(panel=False)
+        self.assertTrue(interface.recovery_locked)
+        self.assertTrue(app.recovery_slot_present(held))
+        self.assertFalse(app.recovery_slot_present(clean))
+
+    def test_a_failure_while_showing_a_result_never_releases_a_lock(self):
+        interface = self.interface
+        self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        job = interface.poll_job
+        present, calls = interface.present, []
+
+        def failing_once(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError("could not format")
+            return present(*args, **kwargs)
+
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True), \
+                patch.object(interface, "present", failing_once):
+            interface.recovery_button.invoke()
+            self.settle()
+        self.assertTrue(interface.recovery_locked)
+        self.assertFalse(interface.busy)
+        self.assertNotEqual(interface.poll_job, job)  # Polling carried on.
+        self.assertIn("could not confirm the result", interface.clip)
+
+    def test_a_malformed_result_cannot_freeze_the_window(self):
+        interface = self.interface
+        interface.action, interface.busy = "Sync repository", True
+        interface.results.put(("only a report",))
+        self.settle(10)
+        self.assertEqual(interface.lifecycle, "review")
+        self.assertIn("could not confirm the result", interface.clip)
+        self.assertTrue(interface.copy.instate(["!disabled"]))
+
+    def test_the_lock_cannot_be_bypassed_by_calling_a_repository_action(self):
         interface = self.interface
         repo = self.select("ref: refs/heads/work")
         self.feed("Apply mission", PAYLOADS["partial"])
         with patch.object(app.threading.Thread, "start") as start:
             interface.launch(interface.sync_result, repo)
+            interface.launch(interface.sync_result, repo, action="Sync repository")
         start.assert_not_called()
         with patch.object(app, "ask_exchange") as ask:
             interface.exchange()
@@ -523,30 +710,58 @@ class Results(Window):
         self.assertFalse(interface.busy)
         self.assertTrue(interface.recovery_locked)
         self.assertIn("Rejected: Recovery is pending", interface.technical_report())
+        self.assertEqual(interface.technical_report(), interface.clip)
+        with patch.object(app.threading.Thread, "start") as start:
+            interface.launch(interface.inspect_result, self.root, action="Check Snapshot")
+        self.assertTrue(start.called)  # Read-only work is never refused.
+        interface.busy = False
+
+    def test_a_github_only_exchange_without_a_repository_stays_available(self):
+        interface = self.interface
+        self.select("ref: refs/heads/work")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        interface.repo = None
+        interface.refresh_context()
+        self.assertFalse(interface.recovery_locked)
+        with patch.object(app, "ask_exchange", return_value=None) as ask:
+            interface.exchange()
+        ask.assert_called_once()
+        self.assertTrue(self.button("Run Exchange").instate(["!disabled"]))
+
+    def test_a_second_selection_or_refresh_cannot_change_a_running_operation(self):
+        interface, release = self.interface, threading.Event()
+        repo = self.select("ref: refs/heads/work")
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True, wait=release):
+            interface.launch(interface.recover_result, repo, action=app.RECOVER)
+            self.window.update()
+            self.assertTrue(interface.busy)
+            with patch.object(app.filedialog, "askdirectory", return_value=str(self.root)) as ask:
+                interface.select()
+            ask.assert_not_called()
+            self.assertEqual(interface.repo, repo)
+            release.set()
+            self.settle()
 
     def test_a_synchronous_thread_start_failure_is_a_safe_rejection(self):
         interface = self.interface
         repo = self.select("ref: refs/heads/work")
         with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("controlled start failure")):
             interface.launch(interface.sync_result, repo)
-            deadline = time.monotonic() + 10
-            while interface.busy and time.monotonic() < deadline:
-                self.window.update()
-                time.sleep(0.01)
-        self.assertFalse(interface.busy)
+            self.settle(10)
         self.assertIn("Rejected:", interface.clip)
         self.assertIn("did not start", interface.clip)
         self.assertNotIn("could not confirm the result", interface.clip)
         self.assertFalse(interface.recovery_locked)
+        self.assertEqual(interface.lifecycle, "rejected")
 
     def test_a_busy_operation_shows_the_wait_banner_and_locks_the_buttons(self):
         interface, release = self.interface, threading.Event()
 
-        def recover_result():
+        def inspect_result(path):
             release.wait(30)
-            return "done", "", None, True
+            return "done", "", None
 
-        interface.launch(recover_result)
+        interface.launch(inspect_result, self.root)
         self.window.update()
         self.assertIn("banner_busy", interface.report.tag_names("1.0"))
         self.assertIn("window cannot be closed until Bridge finishes safely", interface.banner[1])
@@ -559,11 +774,7 @@ class Results(Window):
             interface.close()
         self.assertTrue(message.called)
         release.set()
-        deadline = time.monotonic() + 30
-        while interface.busy and time.monotonic() < deadline:
-            self.window.update()
-            time.sleep(0.02)
-        self.assertFalse(interface.busy)
+        self.settle()
         self.assertEqual(interface.clip, "done")
 
 

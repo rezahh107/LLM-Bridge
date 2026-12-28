@@ -3,6 +3,7 @@ import bridge  # First, because it stops with a clear message when Python is too
 
 from functools import partial
 from pathlib import Path
+import os
 import queue
 import re
 import sys
@@ -76,9 +77,11 @@ def inspect_repository(repo):
             "Warning: this folder has no readable .git. Select the project's root folder. "
             "Repository actions stay disabled."), "Select a Git repository first", "#9b1c1c")
     try:
-        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        lines = (git_dir / "HEAD").read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
-        head = ""
+        lines = []
+    # Exactly one plain line. Anything else is unreadable, so it can never be taken for a branch.
+    head = lines[0].strip() if len(lines) == 1 and not any(ord(c) < 32 for c in lines[0]) else ""
     prefix = "ref: refs/heads/"
     if head.startswith(prefix) and len(head) > len(prefix):
         name = head[len(prefix):]
@@ -108,6 +111,7 @@ def inspect_repository(repo):
 RESULT_STATES = frozenset({"success", "rejected", "partial", "review", "recovery"})
 BANNER_STATES = RESULT_STATES | {"busy"}
 RECOVERY_STATES = frozenset({"partial", "review", "recovery"})
+RECOVERY_RANK = {"recovery": 1, "review": 2, "partial": 3}
 # Background, text. Every pair keeps a contrast of at least 4.5:1 (checked by the tests).
 BANNER_COLORS = {
     "success": ("#e3f3e6", "#0b3d17"),
@@ -121,7 +125,19 @@ RECOVERY_NOTES = {
     "partial": "Partial result: restoration could not be verified. Copy result first, then check with Recover Candidates.",
     "review": "Manual review required. Copy result for your specialist, then check with Recover Candidates.",
     "recovery": "Recovery or cleanup is pending. Finish it with Recover Candidates before your next commit or capture.",
+    "progress": "Recovery is in progress. Repository actions stay as they were until Bridge reports the result.",
 }
+LOCKED_NOTE = " Repository actions for this repository are locked until Bridge confirms that recovery is complete."
+RECOVER = "Recover Candidates"
+OPEN_CANDIDATE = "Open Candidate folder"
+# The results of these actions can leave something for Recover Candidates to look at.
+DIRECT_ACTIONS = frozenset({"Sync repository", "Capture for specialist", "Apply mission"})
+RECORDED_ACTIONS = frozenset({
+    "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate",
+    "Run Exchange", RECOVER, OPEN_CANDIDATE})
+# Statuses that Bridge itself writes for an unfinished Direct Apply that its core refuses to continue past.
+# A pending cleanup is not among them: its documented way out is to retry Capture, so it never locks.
+DIRECT_BLOCK = re.compile(r"(?m)^PARTIAL:|RECOVERY_REQUIRED|Continuation REVIEW_REQUIRED")
 ACTIONS = {
     "sync_result": "Sync repository", "capture_result": "Capture for specialist",
     "stage_capture_result": "Capture for specialist", "apply_result": "Apply mission",
@@ -266,6 +282,51 @@ def guide_path():
     return Path(__file__).resolve().with_name(GUIDE)
 
 
+class RecoveryEvidence(NamedTuple):
+    """What a finished Recover Candidates run proves, and for which repository (None: none selected)."""
+    repo_key: str | None
+    complete: bool
+
+
+class Pending(NamedTuple):
+    state: str      # partial, review or recovery: the strongest state seen for this key
+    blocking: bool  # Repository actions are locked until a complete recovery names this key
+
+
+def repo_key(repo):
+    """One stable name for a repository, so evidence and locks always meet on the same key."""
+    if repo is None:
+        return None
+    try:
+        return os.path.normcase(str(Path(repo).resolve()))
+    except (OSError, RuntimeError):
+        return os.path.normcase(os.path.abspath(str(repo)))
+
+
+def recovery_slot_present(repo):
+    """Read-only look at the active Direct Apply slot. When it cannot be read, assume it exists."""
+    try:
+        return bridge.file_info(bridge.recovery_path(repo)) is not None
+    except Exception:
+        return True
+
+
+def recovery_effect(action, state, report):
+    """How a result that needs recovery binds its repository: "block" or "attention" (never a lock)."""
+    if state in RECOVERY_STATES and action in DIRECT_ACTIONS and DIRECT_BLOCK.search(report or ""):
+        return "block"
+    return "attention"
+
+
+def job_repo(action, args):
+    """The repository that a launched operation works on, if it works on one."""
+    index = 1 if action == "Run Exchange" else 0
+    if action in REPOSITORY_ACTIONS or action in ("Run Exchange", RECOVER):
+        value = args[index] if len(args) > index else None
+        return value if isinstance(value, Path) else None
+    return None
+
+
 class App:
     def __init__(self, window):
         self.window = window
@@ -278,7 +339,7 @@ class App:
         self.candidate = None  # Worker that opens the reported Candidate folder.
         self.lifecycle, self.banner, self.action = "overview", None, ""
         self.recovery_shown = False
-        self.recovery_locked = False
+        self.job_key, self.job_repo = None, None
         self.repo_state = inspect_repository(None)
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         self.size_window()
@@ -329,7 +390,7 @@ class App:
                                  state="disabled")
         self.folder.pack(side="left", padx=(0, 8))
         self.open_candidate = ttk.Button(footer, text="Open Candidate folder",
-                                         command=lambda: self.launch(self.candidate), state="disabled")
+                                         command=lambda: self.launch(self.candidate, action=OPEN_CANDIDATE), state="disabled")
         self.open_candidate.pack(side="left", padx=(0, 8))
         self.copy = ttk.Button(footer, text="Copy result", command=self.copy_result,
                                state="disabled")
@@ -468,6 +529,53 @@ class App:
 
     # -------------------------------------------------------------- repository context
 
+    # -------------------------------------------------------------- recovery state
+
+    @property
+    def pending(self):
+        """Unfinished recovery by repository key. None is the key of a recovery that names no repository."""
+        return self.__dict__.setdefault("_pending", {})
+
+    def locked_for(self, repo):
+        """Whether Bridge refuses repository actions on this repository until recovery is confirmed."""
+        entry = self.pending.get(repo_key(repo)) if repo is not None else None
+        return entry is not None and entry.blocking
+
+    @property
+    def recovery_locked(self):
+        return self.locked_for(self.repo)
+
+    def hold(self, key, state, blocking):
+        """Record unfinished recovery. A lock is never weakened here; only release() ends one."""
+        old = self.pending.get(key)
+        if old is not None:
+            state = max((old.state, state), key=lambda name: RECOVERY_RANK.get(name, 0))
+        self.pending[key] = Pending(state, blocking or (old is not None and old.blocking))
+
+    def release(self, key):
+        """Only a complete recovery of this repository, as evidence, calls this."""
+        self.pending.pop(key, None)
+        self.pending.pop(None, None)  # A complete run also covers the Candidates that no repository owns.
+
+    def current_pending(self):
+        found = [self.pending[key] for key in {repo_key(self.repo), None} if key in self.pending]
+        return max(found, key=lambda item: (item.blocking, RECOVERY_RANK.get(item.state, 0)), default=None)
+
+    def sync_recovery_view(self):
+        """Show the first-tab recovery box exactly while something is pending for the selected repository."""
+        entry = self.current_pending()
+        if entry is None:
+            self.recovery_box.grid_remove()
+        else:
+            if self.busy and self.action == RECOVER:
+                note = RECOVERY_NOTES["progress"]
+            else:
+                note = RECOVERY_NOTES.get(entry.state, RECOVERY_NOTES["recovery"])
+            self.recovery_text.configure(text=note + (LOCKED_NOTE if entry.blocking else ""))
+            self.recovery_box.grid()
+        self.recovery_shown = entry is not None
+        self.recovery_button.configure(state="normal" if entry is not None and not self.busy else "disabled")
+
     def refresh_context(self):
         """Read the branch again. It is a snapshot of this moment, never a live view."""
         state = self.repo_state = inspect_repository(self.repo)
@@ -479,21 +587,18 @@ class App:
         self.apply_impact.configure(text="Impact: " + state.impact)
         self.checked.set(time.strftime("Read at %H:%M:%S") + " · not live")
         self.update_controls()
+        self.sync_recovery_view()
 
     def update_controls(self):
         if self.busy:
             return
-        recovery_locked = getattr(self, "recovery_locked", False)
         repository_selected = self.repo_state.kind in REPOSITORY_STATES
-        usable = self.repo_state.kind in USABLE and not recovery_locked
+        usable = self.repo_state.kind in USABLE and not self.recovery_locked
         for button in self.buttons:
             button.configure(state="disabled" if button in self.needs_repo and not usable else "normal")
         self.refresh_button.configure(state="normal" if repository_selected else "disabled")
         self.select_button.configure(default="normal" if usable else "active")
         self.capture_button.configure(default="active" if usable else "normal")
-        if hasattr(self, "recovery_button"):
-            self.recovery_button.configure(
-                state="normal" if self.recovery_shown and not self.busy else "disabled")
 
     def refresh(self):
         if not self.busy:
@@ -506,6 +611,10 @@ class App:
         if state.kind == "detached":
             return (f"Selected {self.repo.name} · Detached HEAD\n{self.repo}\n\n{state.note}\n\n"
                     "Switch to a branch in GitHub Desktop, then press Refresh before using repository actions.")
+        if self.recovery_locked:
+            return (f"Selected {self.repo.name} · {state.headline}\n{self.repo}\n\n{state.note}\n\n"
+                    "Recovery is still pending for this repository. Use Recover Candidates before "
+                    "Sync, Capture, Apply or Prepare Patch Candidate.")
         return (f"Selected {self.repo.name} · {state.headline}\n{self.repo}\n\n{state.note}\n\n"
                 "Next: Sync repository, Capture for specialist, or Apply mission. Commit or preserve "
                 "existing changes in GitHub Desktop before capture or apply.")
@@ -532,6 +641,8 @@ class App:
             self.window.destroy()
 
     def select(self):
+        if self.busy:
+            return  # The repository of a running operation must not change under it.
         selected = filedialog.askdirectory(title="Select the Git repository root")
         if selected:
             self.repo = Path(selected)
@@ -544,7 +655,7 @@ class App:
         if self.repo is None:
             self.select()
         if self.repo is not None:
-            self.launch(self.sync_result, self.repo)
+            self.launch(self.sync_result, self.repo, action="Sync repository")
 
     @staticmethod
     def sync_result(repo):
@@ -565,7 +676,7 @@ class App:
         if stage_branch(self.repo):
             folder = filedialog.askdirectory(title="Save the Stage Snapshot in a folder outside the repository")
             if folder:
-                self.launch(self.stage_capture_result, self.repo, Path(folder))
+                self.launch(self.stage_capture_result, self.repo, Path(folder), action="Capture for specialist")
             return
         selected = filedialog.asksaveasfilename(
             title="Save specialist ZIP outside the repository", defaultextension=".zip",
@@ -573,15 +684,15 @@ class App:
             initialfile=f"specialist-{self.repo.name}-{uuid4().hex[:8]}.zip",
         )
         if selected:
-            self.launch(self.capture_result, self.repo, Path(selected))
+            self.launch(self.capture_result, self.repo, Path(selected), action="Capture for specialist")
 
     def receive(self):
-        self.use_mission(self.apply_result, stage=self.stage_apply_result)
+        self.use_mission(self.apply_result, stage=self.stage_apply_result, action="Apply mission")
 
     def patch(self):
-        self.use_mission(self.patch_result)
+        self.use_mission(self.patch_result, action="Prepare Patch Candidate")
 
-    def use_mission(self, operation, stage=None):
+    def use_mission(self, operation, stage=None, action=None):
         if self.repo is None:
             self.select()
         if self.repo is None:
@@ -593,9 +704,9 @@ class App:
             key = simpledialog.askstring("APPLY-KEY", "Paste the APPLY-KEY for this Stage Mission:",
                                          parent=self.window)
             if key:
-                self.launch(stage, self.repo, Path(selected), key)
+                self.launch(stage, self.repo, Path(selected), key, action=action)
             return
-        self.launch(operation, self.repo, Path(selected))
+        self.launch(operation, self.repo, Path(selected), action=action)
 
     def inspect(self):
         selected = filedialog.askopenfilename(
@@ -603,11 +714,12 @@ class App:
             filetypes=[("Snapshot", "*.zip snapshot.json")])
         if selected:
             path = Path(selected)
-            self.launch(self.inspect_result, path.parent if path.name == "snapshot.json" else path)
+            self.launch(self.inspect_result, path.parent if path.name == "snapshot.json" else path,
+                        action="Check Snapshot")
 
     def exchange(self):
         """Take a pasted request or a ZIP, and ask about every step that has an effect."""
-        if getattr(self, "recovery_locked", False) and self.repo is not None:
+        if self.locked_for(self.repo):
             self.show_recovery_block("Run Exchange")
             return
         source = ask_exchange(self.window)
@@ -618,20 +730,20 @@ class App:
             request = module.read_request(source)
         except bridge.Rejected as error:
             self.clear_result()
-            self.show(rejection(error))
+            self.present(rejection(error), "Run Exchange")
             return
         except OSError as error:
             self.clear_result()
-            self.show(f"Rejected: {bridge.diagnostic(error)}")
+            self.present(f"Rejected: {bridge.diagnostic(error)}", "Run Exchange")
             return
         allowed = frozenset(step.name for step in request.effects
                             if ask_permission(self.window, module.approval_text(step)))
         folder = filedialog.askdirectory(title="Save the answer in a folder outside the repository")
         if folder:
-            self.launch(self.exchange_result, request, self.repo, Path(folder), allowed)
+            self.launch(self.exchange_result, request, self.repo, Path(folder), allowed, action="Run Exchange")
 
     def recover(self):
-        self.launch(self.recover_result, self.repo)
+        self.launch(self.recover_result, self.repo, action=RECOVER)
 
     @staticmethod
     def capture_result(repo, output):
@@ -764,12 +876,13 @@ class App:
 
     @staticmethod
     def recover_result(repo=None):
+        """Recover, and report what that proves. Anything unexpected proves nothing."""
         recovery_complete = False
         try:
             with bridge.GitRuntime() as runtime:
                 recovery = bridge.recover_candidates(runtime=runtime, repo=repo)
                 report = recovery.summary()
-                recovery_complete = recovery.complete
+                recovery_complete = recovery.complete is True
         except bridge.Rejected as error:
             report = rejection(error)
         except Exception as error:
@@ -778,7 +891,7 @@ class App:
             if repo is None:
                 report += "\n\nTo check a Direct Apply too, select its repository and recover again."
         return (f"{report}\n\nLLM Bridge {bridge.VERSION}{source_label()}\nRecover Candidates",
-                "", None, recovery_complete)
+                "", None, RecoveryEvidence(repo_key(repo), recovery_complete))
 
     def clear_result(self):
         self.output = None
@@ -787,33 +900,46 @@ class App:
         for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
             button.configure(state="disabled")
 
+    def present(self, report, action, outcome=None):
+        """Show one technical report with its summary, and make Copy result copy exactly that report."""
+        report = bridge.candidate_module("exchange").quote_triggers(report)
+        self.clip = report
+        if outcome is None:
+            try:
+                outcome = classify_result(action, report)
+            except Exception:  # A summary problem must never hide the technical report.
+                outcome = Outcome(None, "", "")
+        self.lifecycle = outcome.state
+        self.banner = (outcome.line1, outcome.line2) if outcome.state else None
+        self.show(report)
+        self.copy.configure(state="normal")
+        return outcome
+
     def show_recovery_block(self, action):
-        """Explain and preserve the recovery lock when a repository operation is attempted."""
-        self.action = action
-        self.lifecycle = "recovery"
-        self.banner = (
-            "Recovery must finish before repository work can continue.",
-            "Run Recover Candidates and wait for a complete recovery before trying this action.")
-        self.show(
-            f"Rejected: Recovery is pending. Complete Recover Candidates before {action}.")
+        """Refuse a repository action while recovery is pending, and say why."""
+        self.clear_result()
+        self.present(
+            f"Rejected: Recovery is pending. Complete Recover Candidates before {action}.", action,
+            Outcome("recovery", "Recovery must finish before repository work can continue.",
+                    "Run Recover Candidates and wait for a complete recovery before trying this action."))
         self.refresh_context()
 
-    def launch(self, operation, *args):
+    def launch(self, operation, *args, action=None):
         if self.busy:
             return  # A second event can arrive before the buttons are disabled.
-        action = action_label(operation)
-        blocked = action in REPOSITORY_ACTIONS or (action == "Run Exchange" and self.repo is not None)
-        if getattr(self, "recovery_locked", False) and blocked:
-            self.show_recovery_block(action)
+        action = action or action_label(operation)
+        repo = job_repo(action, args)
+        if (action in REPOSITORY_ACTIONS or action == "Run Exchange") and self.locked_for(repo):
+            self.show_recovery_block(action)  # Whatever reached this point, a lock cannot be bypassed.
             return
         self.busy = True
         self.clear_result()
-        self.action = action
+        self.action, self.job_repo, self.job_key = action, repo, repo_key(repo)
         self.lifecycle, self.banner = "busy", busy_lines(self.action)
         self.show("Working… Keep editors and Git operations paused until the result appears.")
-        busy_buttons = self.buttons + ([self.recovery_button] if hasattr(self, "recovery_button") else [])
-        for button in busy_buttons:
-            button.configure(state="disabled")
+        for button in [*self.buttons, getattr(self, "recovery_button", None)]:
+            if button is not None:
+                button.configure(state="disabled")
 
         def worker():
             try:
@@ -833,42 +959,78 @@ class App:
 
     def poll(self):
         try:
-            report, self.commit_message, output, *extra = self.results.get_nowait()
+            item = self.results.get_nowait()
         except queue.Empty:
-            pass
-        else:
-            self.busy = False
-            recovery_complete = extra[0] if self.action == "Recover Candidates" and extra else None
-            candidate = extra[0] if self.action != "Recover Candidates" and extra else None
-            # A copied result must not address anybody in the chat where it is pasted.
-            report = bridge.candidate_module("exchange").quote_triggers(report)
-            self.clip = report
+            item = None
+        if item is not None:
             try:
-                outcome = classify_result(self.action, report, commit=bool(self.commit_message),
-                                          candidate=candidate is not None)
-            except Exception:  # A summary problem must never hide the technical report.
-                outcome = Outcome(None, "", "")
-            if self.action == "Recover Candidates":
-                confirmed = recovery_complete is True and outcome.state == "success"
-                if getattr(self, "recovery_locked", False) and self.repo is None:
-                    confirmed = False  # Global recovery cannot confirm a repository-specific Direct Apply.
-                self.recovery_locked = not confirmed
-            elif outcome.state in RECOVERY_STATES:
-                self.recovery_locked = True
-            self.lifecycle = outcome.state
-            self.banner = (outcome.line1, outcome.line2) if outcome.state else None
-            self.show(report)
-            if self.commit_message:
-                self.copy_commit.configure(state="normal")
-            if output is not None:
-                self.output = output
-                self.folder.configure(state="normal")
-            if candidate is not None:
-                self.candidate = candidate
-                self.open_candidate.configure(state="normal")
-            self.copy.configure(state="normal")
-            self.refresh_context()  # Also applies the repository and recovery gates.
+                self.finish(item)
+            except Exception as error:
+                # Presenting a result must never freeze the window, and it must never end a lock.
+                self.finish_failed(error)
         self.poll_job = self.window.after(100, self.poll)
+
+    def finish(self, item):
+        report, commit, output, *extra = item
+        self.busy = False
+        self.commit_message = commit
+        evidence = next((entry for entry in extra if isinstance(entry, RecoveryEvidence)), None)
+        candidate = next((entry for entry in extra if entry is not None
+                          and not isinstance(entry, RecoveryEvidence)), None)
+        try:
+            outcome = classify_result(self.action, report, commit=bool(commit), candidate=candidate is not None)
+        except Exception:
+            outcome = Outcome(None, "", "")
+        complete = (self.action == RECOVER and evidence is not None and evidence.complete is True
+                    and evidence.repo_key == self.job_key)
+        if self.action == RECOVER and not complete and outcome.state in (None, "success"):
+            # The report reads like a success, but nothing proves it. Never show that as one.
+            outcome = Outcome(
+                "recovery", "Recovery could not be confirmed complete.",
+                "Repository actions stay locked where they were. Click Recover Candidates again; "
+                "send Copy result to your specialist if it repeats.")
+        if outcome.state in ("partial", "review"):
+            self.commit_message = ""  # The summary promises that no commit message is offered here.
+        self.record_recovery(outcome, complete, report)  # Only holds: they must survive a failure below.
+        self.present(report, self.action, outcome)
+        if self.commit_message:
+            self.copy_commit.configure(state="normal")
+        if output is not None:
+            self.output = output
+            self.folder.configure(state="normal")
+        if candidate is not None:
+            self.candidate = candidate
+            self.open_candidate.configure(state="normal")
+        if outcome.state in RECOVERY_STATES:
+            self.tabs.select(self.main_tab)
+        if complete:
+            self.release(self.job_key)  # Last, and only after the result was shown without any failure.
+        self.refresh_context()  # Applies the repository and the recovery gates to every control.
+
+    def record_recovery(self, outcome, complete, report):
+        key = self.job_key
+        if self.action == RECOVER:
+            if not complete:
+                blocking = key is not None and recovery_slot_present(self.job_repo)
+                self.hold(key, outcome.state if outcome.state in RECOVERY_STATES else "recovery", blocking)
+        elif self.action in RECORDED_ACTIONS and outcome.state in RECOVERY_STATES:
+            effect = recovery_effect(self.action, outcome.state, report)
+            self.hold(key, outcome.state, effect == "block" and key is not None)
+
+    def finish_failed(self, error):
+        self.busy = False
+        report = uncertain_failure(error)
+        try:
+            self.hold(self.job_key, "review", False)
+            self.present(report, self.action, Outcome(
+                "review", "Bridge could not confirm the result, so a manual review is needed "
+                "(suggested commit message intentionally withheld).",
+                "Keep your checkout and its private backup intact, send Copy result to your specialist, "
+                "and use Recover Candidates in the Main Workflow tab."))
+            self.commit_message = ""
+            self.refresh_context()
+        except Exception:
+            pass  # The window itself is the problem now; polling continues regardless.
 
     def show(self, text):
         report = self.report
@@ -887,7 +1049,7 @@ class App:
             report.insert("end", text, "technical" if state in RESULT_STATES else ())
         report.configure(state="disabled")
         report.yview_moveto(0)
-        self.surface_recovery(state)
+        self.sync_recovery_view()
 
     def show_overview(self):
         self.lifecycle, self.banner = "overview", None
@@ -908,20 +1070,6 @@ class App:
                       "a mission that does not match your project. Before capture or apply, commit or "
                       "preserve existing changes in GitHub Desktop. New here? Click Quick Guide (60s).\n",
                       "muted")
-
-    def surface_recovery(self, state):
-        """Keep recovery visible and repository actions locked until recovery is confirmed complete."""
-        if state in RECOVERY_STATES:
-            self.recovery_locked = True
-        wanted = state in RECOVERY_STATES or getattr(self, "recovery_locked", False)
-        if wanted:
-            note = RECOVERY_NOTES.get(state, RECOVERY_NOTES["recovery"])
-            self.recovery_text.configure(text=note)
-            self.recovery_box.grid()
-            self.tabs.select(self.main_tab)
-        else:
-            self.recovery_box.grid_remove()
-        self.recovery_shown = wanted
 
     def technical_report(self):
         """The text that Copy result copies, without the summary banner."""
