@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import queue
 import re
+import stat
 import sys
 import threading
 import time
@@ -138,6 +139,9 @@ RECORDED_ACTIONS = frozenset({
 # Statuses that Bridge itself writes for an unfinished Direct Apply that its core refuses to continue past.
 # A pending cleanup is not among them: its documented way out is to retry Capture, so it never locks.
 DIRECT_BLOCK = re.compile(r"(?m)^PARTIAL:|RECOVERY_REQUIRED|Continuation REVIEW_REQUIRED")
+UNCERTAIN_MARKS = re.compile(r"could not confirm the result")
+EXCHANGE_UNKNOWN = re.compile(r"(?m)^- .+ · (?:git\.candidate|git\.push) · UNKNOWN\b")
+REPO_MUTATING_EXCHANGE_OPS = frozenset({"git.candidate", "git.push"})
 ACTIONS = {
     "sync_result": "Sync repository", "capture_result": "Capture for specialist",
     "stage_capture_result": "Capture for specialist", "apply_result": "Apply mission",
@@ -146,6 +150,8 @@ ACTIONS = {
     "recover_result": "Recover Candidates", "open_mission_result": "Open Candidate folder",
     "open_patch_result": "Open Candidate folder",
 }
+KNOWN_ACTIONS = frozenset(ACTIONS.values())
+CANDIDATE_ACTIONS = frozenset({"Apply mission", "Prepare Patch Candidate", OPEN_CANDIDATE})
 REVIEW_MARKS = re.compile(r"REVIEW_REQUIRED|requires review|Review required:|stopped as|"
                           r"could not confirm the result")
 CLEANUP_MARKS = re.compile(r"CLEANUP_PENDING|cleanup is pending|recovery or cleanup pending", re.IGNORECASE)
@@ -282,10 +288,34 @@ def guide_path():
     return Path(__file__).resolve().with_name(GUIDE)
 
 
+class JobContext(NamedTuple):
+    """Immutable execution identity captured when an operation is launched."""
+    job_id: int
+    action: str
+    repo: Path | None
+    repo_key: str | None
+    can_mutate_repo: bool
+
+
 class RecoveryEvidence(NamedTuple):
     """What a finished Recover Candidates run proves, and for which repository (None: none selected)."""
     repo_key: str | None
     complete: bool
+    job_id: int | None = None
+
+
+class JobResult(NamedTuple):
+    """Structured result envelope placed on the worker queue (index 0 stays report for callers)."""
+    report: str
+    commit: str
+    output: Path | None
+    extra: object = None
+    job: JobContext | None = None
+    kind: str = "returned"  # returned, not_started, worker_error, malformed
+
+
+class MalformedResult(ValueError):
+    """The worker produced a result that does not satisfy the UI result contract."""
 
 
 class Pending(NamedTuple):
@@ -293,27 +323,75 @@ class Pending(NamedTuple):
     blocking: bool  # Repository actions are locked until a complete recovery names this key
 
 
+def normalize_repo_arg(value):
+    """Accept a Path or non-empty path string so string arguments cannot bypass repo identity."""
+    if value is None:
+        return None
+    if isinstance(value, Path):
+        return value
+    if isinstance(value, (str, os.PathLike)):
+        raw = os.fspath(value)
+        if isinstance(raw, str) and raw.strip():
+            return Path(raw)
+    return None
+
+
 def repo_key(repo):
-    """One stable name for a repository, so evidence and locks always meet on the same key."""
-    if repo is None:
+    """One stable canonical name for a repository, resolving symlinks, junctions and case."""
+    path = normalize_repo_arg(repo)
+    if path is None:
         return None
     try:
-        return os.path.normcase(str(Path(repo).resolve()))
-    except (OSError, RuntimeError):
-        return os.path.normcase(os.path.abspath(str(repo)))
+        return os.path.normcase(os.path.realpath(os.fspath(path)))
+    except (OSError, RuntimeError, ValueError):
+        try:
+            return os.path.normcase(os.path.abspath(os.fspath(path)))
+        except (OSError, ValueError):
+            return os.path.normcase(str(path))
+
+
+def disk_recovery_state(repo):
+    """Read-only inspection of the per-worktree Direct Apply recovery slot.
+
+    Returns "none", "cleanup" (verified marker present), or "blocked" (unverified or unreadable).
+    Takes no lock, writes nothing and starts no Git process.
+    """
+    path = normalize_repo_arg(repo)
+    if path is None:
+        return "none"
+    try:
+        recovery = bridge.recovery_path(path)
+    except Exception:
+        return "none"
+    try:
+        info = bridge.file_info(recovery)
+    except Exception:
+        return "blocked"
+    if info is None:
+        return "none"
+    try:
+        if stat.S_ISDIR(info.st_mode):
+            marker = recovery / "verified"
+            marker_info = bridge.file_info(marker)
+            if (marker_info is not None and stat.S_ISREG(marker_info.st_mode)
+                    and marker_info.st_size == 1 and marker.read_bytes() == b"1"):
+                return "cleanup"
+    except Exception:
+        return "blocked"
+    return "blocked"
 
 
 def recovery_slot_present(repo):
-    """Read-only look at the active Direct Apply slot. When it cannot be read, assume it exists."""
-    try:
-        return bridge.file_info(bridge.recovery_path(repo)) is not None
-    except Exception:
-        return True
+    """Read-only look at whether any Direct Apply recovery slot exists."""
+    return disk_recovery_state(repo) != "none"
 
 
 def recovery_effect(action, state, report):
-    """How a result that needs recovery binds its repository: "block" or "attention" (never a lock)."""
-    if state in RECOVERY_STATES and action in DIRECT_ACTIONS and DIRECT_BLOCK.search(report or ""):
+    """How a result that needs recovery binds its repository: "block" or "attention"."""
+    text = report or ""
+    if state in RECOVERY_STATES and action in DIRECT_ACTIONS and DIRECT_BLOCK.search(text):
+        return "block"
+    if state in RECOVERY_STATES and action in {"Sync repository", "Apply mission"} and UNCERTAIN_MARKS.search(text):
         return "block"
     return "attention"
 
@@ -323,8 +401,94 @@ def job_repo(action, args):
     index = 1 if action == "Run Exchange" else 0
     if action in REPOSITORY_ACTIONS or action in ("Run Exchange", RECOVER):
         value = args[index] if len(args) > index else None
-        return value if isinstance(value, Path) else None
+        return normalize_repo_arg(value)
     return None
+
+
+def operation_mutates_repo(action, args, repo):
+    """Whether an operation can mutate the selected repository if it starts."""
+    if repo is None:
+        return False
+    if action in {"Sync repository", "Apply mission"}:
+        return True
+    if action == "Run Exchange":
+        request = args[0] if len(args) > 0 else None
+        allowed = args[3] if len(args) > 3 else None
+        steps = getattr(request, "steps", None)
+        if steps is None or not isinstance(allowed, (set, frozenset)):
+            return True  # Fail closed when exchange metadata cannot be inspected.
+        return any(getattr(step, "name", None) in allowed
+                   and getattr(step, "op", None) in REPO_MUTATING_EXCHANGE_OPS
+                   for step in steps)
+    return False
+
+
+def validate_result_fields(action, report, commit, output, extra):
+    """Validate result field types and action-specific payload strictly."""
+    if action not in KNOWN_ACTIONS:
+        raise MalformedResult(f"Unknown operation action: {action!r}")
+    if not isinstance(report, str) or not isinstance(commit, str):
+        raise MalformedResult("Report and commit message must be strings.")
+    if output is not None and not isinstance(output, Path):
+        raise MalformedResult("Output folder must be a Path or None.")
+    if action == RECOVER:
+        if extra is not None:
+            if not isinstance(extra, RecoveryEvidence):
+                raise MalformedResult("Recovery result carried invalid evidence.")
+            if type(extra.complete) is not bool:
+                raise MalformedResult("Recovery completion flag must be a bool.")
+            if extra.repo_key is not None and not isinstance(extra.repo_key, str):
+                raise MalformedResult("Recovery evidence repository key must be a string or None.")
+            if extra.job_id is not None and type(extra.job_id) is not int:
+                raise MalformedResult("Recovery evidence job id must be an int or None.")
+    elif action in CANDIDATE_ACTIONS:
+        if extra is not None and not callable(extra):
+            raise MalformedResult("Candidate opener must be callable or None.")
+    else:
+        if extra is not None:
+            raise MalformedResult(f"Unexpected extra payload for {action}.")
+
+
+def parse_result(item, active_job):
+    """Validate a queue item into a typed JobResult bound to the expected job."""
+    if isinstance(item, JobResult):
+        job = item.job or active_job
+        if job is None:
+            raise MalformedResult("Result has no job context.")
+        if active_job is not None and item.job is not None and item.job.job_id != active_job.job_id:
+            raise MalformedResult("Stale result does not match the active operation.")
+        if item.kind == "malformed":
+            raise MalformedResult(item.report or "Worker returned a malformed result.")
+        if item.kind not in ("returned", "not_started", "worker_error"):
+            raise MalformedResult(f"Unknown result kind: {item.kind!r}")
+        if item.kind == "returned":
+            validate_result_fields(job.action, item.report, item.commit, item.output, item.extra)
+        elif not isinstance(item.report, str):
+            raise MalformedResult("Error report must be a string.")
+        return item._replace(job=job)
+    if type(item) is not tuple or not (3 <= len(item) <= 4):
+        raise MalformedResult("Result must be a 3- or 4-element tuple.")
+    if active_job is None:
+        raise MalformedResult("Raw result arrived without an active job.")
+    report, commit, output = item[0], item[1], item[2]
+    extra = item[3] if len(item) == 4 else None
+    validate_result_fields(active_job.action, report, commit, output, extra)
+    return JobResult(report, commit, output, extra, active_job, "returned")
+
+
+def pack_worker_result(raw, job):
+    """Wrap a raw worker return tuple into a validated JobResult bound to ``job``."""
+    if type(raw) is not tuple or not (3 <= len(raw) <= 4):
+        return JobResult("Worker returned a malformed result.", "", None, None, job, "malformed")
+    report, commit, output = raw[0], raw[1], raw[2]
+    extra = raw[3] if len(raw) == 4 else None
+    if job.action == RECOVER and isinstance(extra, RecoveryEvidence) and extra.job_id is None:
+        extra = extra._replace(job_id=job.job_id)
+    try:
+        validate_result_fields(job.action, report, commit, output, extra)
+    except MalformedResult as error:
+        return JobResult(str(error), "", None, None, job, "malformed")
+    return JobResult(report, commit, output, extra, job, "returned")
 
 
 class App:
@@ -340,6 +504,7 @@ class App:
         self.lifecycle, self.banner, self.action = "overview", None, ""
         self.recovery_shown = False
         self.job_key, self.job_repo = None, None
+        self.active_job, self._next_job_id, self.poll_job = None, 0, None
         self.repo_state = inspect_repository(None)
         window.title(f"LLM Bridge {bridge.VERSION}{source_label()}")
         self.size_window()
@@ -360,7 +525,7 @@ class App:
         self.needs_repo = [self.sync_button, self.capture_button, self.apply_button, self.patch_button]
         self.refresh_context()
         self.show_overview()
-        self.poll_job = window.after(100, self.poll)
+        self.schedule_poll()
 
     # -------------------------------------------------------------- layout
 
@@ -538,8 +703,13 @@ class App:
 
     def locked_for(self, repo):
         """Whether Bridge refuses repository actions on this repository until recovery is confirmed."""
-        entry = self.pending.get(repo_key(repo)) if repo is not None else None
-        return entry is not None and entry.blocking
+        path = normalize_repo_arg(repo)
+        if path is None:
+            return False
+        entry = self.pending.get(repo_key(path))
+        if entry is not None and entry.blocking:
+            return True
+        return disk_recovery_state(path) == "blocked"
 
     @property
     def recovery_locked(self):
@@ -559,22 +729,44 @@ class App:
 
     def current_pending(self):
         found = [self.pending[key] for key in {repo_key(self.repo), None} if key in self.pending]
+        disk = disk_recovery_state(self.repo)
+        if disk == "blocked":
+            found.append(Pending("review", True))
+        elif disk == "cleanup":
+            found.append(Pending("recovery", False))
         return max(found, key=lambda item: (item.blocking, RECOVERY_RANK.get(item.state, 0)), default=None)
+
+    @staticmethod
+    def _configure_safe(widget, **options):
+        if widget is None:
+            return
+        try:
+            widget.configure(**options)
+        except Exception:
+            pass
 
     def sync_recovery_view(self):
         """Show the first-tab recovery box exactly while something is pending for the selected repository."""
         entry = self.current_pending()
+        self.recovery_shown = entry is not None
         if entry is None:
-            self.recovery_box.grid_remove()
+            try:
+                self.recovery_box.grid_remove()
+            except Exception:
+                pass
         else:
             if self.busy and self.action == RECOVER:
                 note = RECOVERY_NOTES["progress"]
             else:
                 note = RECOVERY_NOTES.get(entry.state, RECOVERY_NOTES["recovery"])
-            self.recovery_text.configure(text=note + (LOCKED_NOTE if entry.blocking else ""))
-            self.recovery_box.grid()
-        self.recovery_shown = entry is not None
-        self.recovery_button.configure(state="normal" if entry is not None and not self.busy else "disabled")
+            self._configure_safe(self.recovery_text, text=note + (LOCKED_NOTE if entry.blocking else ""))
+            try:
+                self.recovery_box.grid()
+            except Exception:
+                pass
+        self._configure_safe(
+            getattr(self, "recovery_button", None),
+            state="normal" if entry is not None and not self.busy else "disabled")
 
     def refresh_context(self):
         """Read the branch again. It is a snapshot of this moment, never a live view."""
@@ -589,16 +781,26 @@ class App:
         self.update_controls()
         self.sync_recovery_view()
 
+    def safe_refresh_controls(self):
+        """Restore safe button and recovery states even if a display widget fails."""
+        try:
+            self.refresh_context()
+        except Exception:
+            self.repo_state = inspect_repository(self.repo)
+            self.update_controls()
+            self.sync_recovery_view()
+
     def update_controls(self):
         if self.busy:
             return
         repository_selected = self.repo_state.kind in REPOSITORY_STATES
         usable = self.repo_state.kind in USABLE and not self.recovery_locked
         for button in self.buttons:
-            button.configure(state="disabled" if button in self.needs_repo and not usable else "normal")
-        self.refresh_button.configure(state="normal" if repository_selected else "disabled")
-        self.select_button.configure(default="normal" if usable else "active")
-        self.capture_button.configure(default="active" if usable else "normal")
+            self._configure_safe(button, state="disabled" if button in self.needs_repo and not usable else "normal")
+        self._configure_safe(getattr(self, "refresh_button", None),
+                             state="normal" if repository_selected else "disabled")
+        self._configure_safe(getattr(self, "select_button", None), default="normal" if usable else "active")
+        self._configure_safe(getattr(self, "capture_button", None), default="active" if usable else "normal")
 
     def refresh(self):
         if not self.busy:
@@ -652,6 +854,8 @@ class App:
             self.show(self.selection_message())
 
     def sync(self):
+        if self.busy:
+            return
         if self.repo is None:
             self.select()
         if self.repo is not None:
@@ -669,9 +873,14 @@ class App:
         return with_notices(f"{report}\n\nSync · {repo.name}", notices), "", None
 
     def capture(self):
+        if self.busy:
+            return
         if self.repo is None:
             self.select()
         if self.repo is None:
+            return
+        if self.locked_for(self.repo):
+            self.show_recovery_block("Capture for specialist")
             return
         if stage_branch(self.repo):
             folder = filedialog.askdirectory(title="Save the Stage Snapshot in a folder outside the repository")
@@ -693,9 +902,14 @@ class App:
         self.use_mission(self.patch_result, action="Prepare Patch Candidate")
 
     def use_mission(self, operation, stage=None, action=None):
+        if self.busy:
+            return
         if self.repo is None:
             self.select()
         if self.repo is None:
+            return
+        if self.locked_for(self.repo):
+            self.show_recovery_block(action or action_label(operation))
             return
         selected = filedialog.askopenfilename(title="Select mission ZIP", filetypes=[("Mission ZIP", "*.zip")])
         if not selected:
@@ -709,6 +923,8 @@ class App:
         self.launch(operation, self.repo, Path(selected), action=action)
 
     def inspect(self):
+        if self.busy:
+            return
         selected = filedialog.askopenfilename(
             title="Select a Snapshot ZIP, or snapshot.json in an unpacked folder",
             filetypes=[("Snapshot", "*.zip snapshot.json")])
@@ -719,6 +935,8 @@ class App:
 
     def exchange(self):
         """Take a pasted request or a ZIP, and ask about every step that has an effect."""
+        if self.busy:
+            return
         if self.locked_for(self.repo):
             self.show_recovery_block("Run Exchange")
             return
@@ -743,7 +961,10 @@ class App:
             self.launch(self.exchange_result, request, self.repo, Path(folder), allowed, action="Run Exchange")
 
     def recover(self):
-        self.launch(self.recover_result, self.repo, action=RECOVER)
+        if self.busy:
+            return
+        target = self.repo if self.repo is not None and inspect_repository(self.repo).kind != "not_git" else None
+        self.launch(self.recover_result, target, action=RECOVER)
 
     @staticmethod
     def capture_result(repo, output):
@@ -898,7 +1119,7 @@ class App:
         self.clip = self.commit_message = ""
         self.candidate = None
         for button in (self.folder, self.open_candidate, self.copy, self.copy_commit):
-            button.configure(state="disabled")
+            self._configure_safe(button, state="disabled")
 
     def present(self, report, action, outcome=None):
         """Show one technical report with its summary, and make Copy result copy exactly that report."""
@@ -922,7 +1143,37 @@ class App:
             f"Rejected: Recovery is pending. Complete Recover Candidates before {action}.", action,
             Outcome("recovery", "Recovery must finish before repository work can continue.",
                     "Run Recover Candidates and wait for a complete recovery before trying this action."))
-        self.refresh_context()
+        self.safe_refresh_controls()
+
+    def window_alive(self):
+        window = getattr(self, "window", None)
+        if tk is None or window is None:
+            return False
+        try:
+            return bool(window.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def schedule_poll(self):
+        if not self.window_alive():
+            self.poll_job = None
+            return
+        existing = getattr(self, "poll_job", None)
+        if existing is not None:
+            try:
+                self.window.after_cancel(existing)
+            except tk.TclError:
+                pass
+        try:
+            self.poll_job = self.window.after(100, self.poll)
+        except tk.TclError:
+            self.poll_job = None
+
+    def _fallback_job(self):
+        action = getattr(self, "action", "")
+        repo = normalize_repo_arg(getattr(self, "job_repo", None))
+        key = getattr(self, "job_key", None) or repo_key(repo)
+        return JobContext(0, action, repo, key, operation_mutates_repo(action, (repo,), repo))
 
     def launch(self, operation, *args, action=None):
         if self.busy:
@@ -932,20 +1183,33 @@ class App:
         if (action in REPOSITORY_ACTIONS or action == "Run Exchange") and self.locked_for(repo):
             self.show_recovery_block(action)  # Whatever reached this point, a lock cannot be bypassed.
             return
+        job_id = getattr(self, "_next_job_id", 0) + 1
+        self._next_job_id = job_id
+        job = JobContext(job_id, action, repo, repo_key(repo), operation_mutates_repo(action, args, repo))
         self.busy = True
         self.clear_result()
-        self.action, self.job_repo, self.job_key = action, repo, repo_key(repo)
+        self.active_job = job
+        self.action, self.job_repo, self.job_key = job.action, job.repo, job.repo_key
         self.lifecycle, self.banner = "busy", busy_lines(self.action)
         self.show("Working… Keep editors and Git operations paused until the result appears.")
-        for button in [*self.buttons, getattr(self, "recovery_button", None)]:
-            if button is not None:
-                button.configure(state="disabled")
+        for button in [*self.buttons, getattr(self, "refresh_button", None),
+                       getattr(self, "recovery_button", None)]:
+            self._configure_safe(button, state="disabled")
 
         def worker():
             try:
-                self.results.put(operation(*args))
+                raw = operation(*args)
             except BaseException as error:
-                self.results.put((uncertain_failure(error), "", None))
+                self.results.put(JobResult(uncertain_failure(error), "", None, None, job, "worker_error"))
+            else:
+                if job.action in KNOWN_ACTIONS:
+                    self.results.put(pack_worker_result(raw, job))
+                elif type(raw) is tuple and len(raw) >= 3:
+                    extra = raw[3] if len(raw) == 4 else None
+                    self.results.put(JobResult(raw[0], raw[1], raw[2], extra, job, "returned"))
+                else:
+                    self.results.put(JobResult("Worker returned a malformed result.", "", None, None,
+                                               job, "malformed"))
 
         try:
             # Not a daemon: the interpreter waits for a running change to finish.
@@ -953,84 +1217,170 @@ class App:
         except Exception as error:
             # Thread.start failed synchronously: the worker never ran, so no repository
             # operation began. Report a safe rejection, not an uncertain operation result.
-            self.results.put((
+            self.results.put(JobResult(
                 "Rejected: Bridge operation did not start; no worker was launched, "
-                "so no repository action ran.\n" + bridge.diagnostic(error), "", None))
+                "so no repository action ran.\n" + bridge.diagnostic(error),
+                "", None, None, job, "not_started"))
 
     def poll(self):
-        try:
-            item = self.results.get_nowait()
-        except queue.Empty:
-            item = None
-        if item is not None:
+        self.poll_job = None
+        if not self.window_alive():
+            return
+        while True:
             try:
-                self.finish(item)
-            except Exception as error:
-                # Presenting a result must never freeze the window, and it must never end a lock.
-                self.finish_failed(error)
-        self.poll_job = self.window.after(100, self.poll)
+                item = self.results.get_nowait()
+            except queue.Empty:
+                item = None
+            if item is None:
+                break
+            if isinstance(item, JobResult) and item.job is not None:
+                if self.active_job is not None and item.job.job_id != self.active_job.job_id:
+                    continue  # Ignore a stale result from an earlier job; keep waiting for the active one.
+                if self.active_job is None and not self.busy:
+                    continue  # Ignore a stray result when no operation is active.
+            job = self.active_job or self._fallback_job()
+            self.process_item(item, job)
+            break
+        self.schedule_poll()
 
-    def finish(self, item):
-        report, commit, output, *extra = item
-        self.busy = False
-        self.commit_message = commit
-        evidence = next((entry for entry in extra if isinstance(entry, RecoveryEvidence)), None)
-        candidate = next((entry for entry in extra if entry is not None
-                          and not isinstance(entry, RecoveryEvidence)), None)
+    def process_item(self, item, job):
+        stage = "parse"
         try:
-            outcome = classify_result(self.action, report, commit=bool(commit), candidate=candidate is not None)
-        except Exception:
-            outcome = Outcome(None, "", "")
-        complete = (self.action == RECOVER and evidence is not None and evidence.complete is True
-                    and evidence.repo_key == self.job_key)
-        if self.action == RECOVER and not complete and outcome.state in (None, "success"):
-            # The report reads like a success, but nothing proves it. Never show that as one.
-            outcome = Outcome(
-                "recovery", "Recovery could not be confirmed complete.",
-                "Repository actions stay locked where they were. Click Recover Candidates again; "
-                "send Copy result to your specialist if it repeats.")
-        if outcome.state in ("partial", "review"):
-            self.commit_message = ""  # The summary promises that no commit message is offered here.
-        self.record_recovery(outcome, complete, report)  # Only holds: they must survive a failure below.
-        self.present(report, self.action, outcome)
-        if self.commit_message:
-            self.copy_commit.configure(state="normal")
-        if output is not None:
-            self.output = output
-            self.folder.configure(state="normal")
-        if candidate is not None:
-            self.candidate = candidate
-            self.open_candidate.configure(state="normal")
-        if outcome.state in RECOVERY_STATES:
-            self.tabs.select(self.main_tab)
-        if complete:
-            self.release(self.job_key)  # Last, and only after the result was shown without any failure.
-        self.refresh_context()  # Applies the repository and the recovery gates to every control.
+            parsed = parse_result(item, job)
+            job = parsed.job
+            self.busy = False
+            self.active_job = None
+            self.action, self.job_repo, self.job_key = job.action, job.repo, job.repo_key
+            evidence = parsed.extra if job.action == RECOVER else None
+            candidate = parsed.extra if job.action in CANDIDATE_ACTIONS else None
+            if parsed.kind == "not_started":
+                outcome = Outcome(
+                    "rejected", "Stopped safely before starting any operation.",
+                    "No worker ran and no repository files were changed. Review the diagnostic below, "
+                    "then try again.")
+                complete, commit, output, candidate = False, "", None, None
+            elif parsed.kind == "worker_error":
+                outcome = Outcome(
+                    "review", "Bridge could not confirm the result, so a manual review is needed "
+                    "(suggested commit message intentionally withheld).",
+                    "Keep your checkout and its private backup intact, send Copy result to your specialist, "
+                    "and use Recover Candidates in the Main Workflow tab.")
+                complete, commit, output, candidate = False, "", None, None
+                self.record_worker_error(job)
+            else:
+                outcome = classify_result(job.action, parsed.report, commit=bool(parsed.commit),
+                                          candidate=candidate is not None)
+                if (job.action == "Run Exchange" and job.can_mutate_repo
+                        and EXCHANGE_UNKNOWN.search(parsed.report)):
+                    outcome = Outcome(
+                        "review", "An authorized repository step could not be confirmed "
+                        "(suggested commit message intentionally withheld).",
+                        "Keep your checkout intact, send Copy result to your specialist, "
+                        "and use Recover Candidates in the Main Workflow tab.")
+                slot_blocked = job.repo_key is not None and disk_recovery_state(job.repo) == "blocked"
+                complete = (
+                    job.action == RECOVER
+                    and isinstance(evidence, RecoveryEvidence)
+                    and evidence.complete is True
+                    and evidence.repo_key == job.repo_key
+                    and (evidence.job_id is None or evidence.job_id == job.job_id)
+                    and outcome.state == "success"
+                    and not slot_blocked
+                )
+                if job.action == RECOVER and not complete and outcome.state in (None, "success"):
+                    # The report reads like a success, but nothing proves it. Never show that as one.
+                    outcome = Outcome(
+                        "recovery", "Recovery could not be confirmed complete.",
+                        "Repository actions stay locked where they were. Click Recover Candidates again; "
+                        "send Copy result to your specialist if it repeats.")
+                commit = parsed.commit if outcome.state == "success" else ""
+                output = parsed.output
+                self.record_recovery(job, outcome, complete, parsed.report)
+            stage = "present"
+            self.commit_message = commit
+            self.present(parsed.report, job.action, outcome)
+            if self.commit_message:
+                self.copy_commit.configure(state="normal")
+            if output is not None:
+                self.output = output
+                self.folder.configure(state="normal")
+            if candidate is not None:
+                self.candidate = candidate
+                self.open_candidate.configure(state="normal")
+            if outcome.state in RECOVERY_STATES:
+                try:
+                    self.tabs.select(self.main_tab)
+                except Exception:
+                    pass
+            if complete:
+                self.release(job.repo_key)  # Last, and only after the result was shown without any failure.
+            self.safe_refresh_controls()
+        except Exception as error:
+            # Presenting or validating a result must never freeze the window or weaken a lock.
+            self.finish_failed(error, job, stage=stage)
 
-    def record_recovery(self, outcome, complete, report):
-        key = self.job_key
-        if self.action == RECOVER:
+    def record_worker_error(self, job):
+        key = job.repo_key
+        if key is not None and (job.can_mutate_repo or disk_recovery_state(job.repo) == "blocked"):
+            self.hold(key, "review", True)
+        elif job.action == RECOVER or job.action in RECORDED_ACTIONS:
+            self.hold(key, "review", False)
+
+    def record_recovery(self, job, outcome, complete, report):
+        key = job.repo_key
+        if job.action == RECOVER:
             if not complete:
-                blocking = key is not None and recovery_slot_present(self.job_repo)
+                blocking = key is not None and disk_recovery_state(job.repo) == "blocked"
                 self.hold(key, outcome.state if outcome.state in RECOVERY_STATES else "recovery", blocking)
-        elif self.action in RECORDED_ACTIONS and outcome.state in RECOVERY_STATES:
-            effect = recovery_effect(self.action, outcome.state, report)
-            self.hold(key, outcome.state, effect == "block" and key is not None)
+        elif job.action in RECORDED_ACTIONS and outcome.state in RECOVERY_STATES:
+            blocking = False
+            if key is not None:
+                if recovery_effect(job.action, outcome.state, report) == "block":
+                    blocking = True
+                elif job.can_mutate_repo and (UNCERTAIN_MARKS.search(report or "")
+                                              or EXCHANGE_UNKNOWN.search(report or "")):
+                    blocking = True
+                elif disk_recovery_state(job.repo) == "blocked":
+                    blocking = True
+            self.hold(key, outcome.state, blocking)
 
-    def finish_failed(self, error):
+    def finish_failed(self, error, job=None, *, stage="parse"):
+        # Commit safety state first, before any UI widget call that could also fail.
         self.busy = False
+        self.active_job = None
+        self.commit_message = ""
+        self.output = None
+        self.candidate = None
+        if job is None:
+            job = self._fallback_job()
+        key = job.repo_key
+        if stage == "parse":
+            blocking = key is not None and (job.can_mutate_repo or disk_recovery_state(job.repo) == "blocked")
+            if blocking or job.action in RECORDED_ACTIONS or job.action == "":
+                self.hold(key, "review", blocking)
+        else:
+            # The operation's own result was already recorded; keep any existing lock without
+            # releasing it and without falsely locking a clean non-recovery operation.
+            if job.action == RECOVER or job.action in RECORDED_ACTIONS:
+                self.hold(key, "review", False)
+        self.clear_result()
         report = uncertain_failure(error)
+        outcome = Outcome(
+            "review", "Bridge could not confirm the result, so a manual review is needed "
+            "(suggested commit message intentionally withheld).",
+            "Keep your checkout and its private backup intact, send Copy result to your specialist, "
+            "and use Recover Candidates in the Main Workflow tab.")
         try:
-            self.hold(self.job_key, "review", False)
-            self.present(report, self.action, Outcome(
-                "review", "Bridge could not confirm the result, so a manual review is needed "
-                "(suggested commit message intentionally withheld).",
-                "Keep your checkout and its private backup intact, send Copy result to your specialist, "
-                "and use Recover Candidates in the Main Workflow tab."))
-            self.commit_message = ""
-            self.refresh_context()
+            self.present(report, job.action, outcome)
         except Exception:
-            pass  # The window itself is the problem now; polling continues regardless.
+            try:
+                self.clip = bridge.candidate_module("exchange").quote_triggers(report)
+            except Exception:
+                self.clip = report
+            self.lifecycle = "review"
+            self.banner = (outcome.line1, outcome.line2)
+            self._configure_safe(getattr(self, "copy", None), state="normal")
+        self.safe_refresh_controls()
 
     def show(self, text):
         report = self.report
@@ -1117,11 +1467,7 @@ def open_result(candidate_id, action, operation):
 
 def stage_branch(repo):
     """Whether the checkout is on an exact stage branch. Every operation checks it again."""
-    try:
-        head = (bridge.git_directory(repo) / "HEAD").read_text(encoding="utf-8").strip()
-    except (bridge.Rejected, ValueError, OSError):
-        return False
-    return bridge.STAGE_BRANCH.fullmatch(head.removeprefix("ref: refs/heads/")) is not None
+    return inspect_repository(repo).kind == "stage"
 
 
 def snapshot_summary(content):
