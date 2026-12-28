@@ -165,6 +165,21 @@ def recovery_lifecycle(lab, owner, gui):
     assert all(b.instate(["disabled"]) for b in actions)
     assert interface.copy_commit.instate(["disabled"]) and interface.commit_message == ""
     assert (repo / "bin").read_bytes() == b"second\n"
+    # A fresh window after restart must still detect the durable on-disk recovery slot and stay locked.
+    restarted_window = app.tk.Tk()
+    try:
+        restarted = app.App(restarted_window)
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            restarted.select()
+        restarted_window.update()
+        assert restarted.recovery_locked and restarted.recovery_shown
+        restarted_actions = [b for b in restarted.buttons if b.cget("text") in (
+            "Sync repository", "Capture for specialist", "Apply mission", "Prepare Patch Candidate")]
+        assert all(b.instate(["disabled"]) for b in restarted_actions)
+        if restarted.poll_job is not None:
+            restarted_window.after_cancel(restarted.poll_job)
+    finally:
+        restarted_window.destroy()
     # The core cannot prove the original state, so recovery is incomplete and the lock stays.
     interface.recovery_button.invoke()
     wait_for(gui)

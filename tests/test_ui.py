@@ -765,6 +765,7 @@ class Results(Window):
 
     def test_a_busy_operation_shows_the_wait_banner_and_locks_the_buttons(self):
         interface, release = self.interface, threading.Event()
+        self.select("ref: refs/heads/work")
 
         def inspect_result(path):
             release.wait(30)
@@ -775,6 +776,7 @@ class Results(Window):
         self.assertIn("banner_busy", interface.report.tag_names("1.0"))
         self.assertIn("window cannot be closed until Bridge finishes safely", interface.banner[1])
         self.assertTrue(all(b.instate(["disabled"]) for b in interface.buttons))
+        self.assertTrue(interface.refresh_button.instate(["disabled"]))
         self.assertTrue(interface.recovery_button.instate(["disabled"]))
         refreshed = interface.repo_state
         interface.refresh()
@@ -785,6 +787,341 @@ class Results(Window):
         release.set()
         self.settle()
         self.assertEqual(interface.clip, "done")
+        self.assertTrue(interface.refresh_button.instate(["!disabled"]))
+
+
+class AdversarialContract(unittest.TestCase):
+    """Pure contract checks for typed result parsing, mutation scope, repo identity and disk slots."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_parse_result_rejects_malformed_envelopes_and_wrong_types(self):
+        repo = fake_repo(self.root, "ref: refs/heads/work")
+        job = app.JobContext(1, "Apply mission", repo, app.repo_key(repo), True)
+        recover_job = app.JobContext(2, app.RECOVER, repo, app.repo_key(repo), False)
+        sync_job = app.JobContext(3, "Sync repository", repo, app.repo_key(repo), True)
+        bad_cases = (
+            (job, "abc"),
+            (job, None),
+            (job, ("only",)),
+            (job, ("a", "b")),
+            (job, ("a", "b", None, None, "extra")),
+            (job, (123, "", None)),
+            (job, ("ok", 123, None)),
+            (job, ("ok", "", "not-a-path")),
+            (job, ("ok", "", None, 42)),
+            (sync_job, ("ok", "", None, lambda: None)),
+            (recover_job, ("ok", "", None, True)),
+            (recover_job, ("ok", "", None, app.RecoveryEvidence(app.repo_key(repo), "yes"))),
+            (recover_job, ("ok", "", None, app.RecoveryEvidence(123, True))),
+            (recover_job, ("ok", "", None, app.RecoveryEvidence(app.repo_key(repo), True, job_id="bad"))),
+            (app.JobContext(4, "", repo, app.repo_key(repo), True), ("ok", "", None)),
+            (job, app.JobResult("stale", "", None, None, recover_job, "returned")),
+            (job, app.JobResult("broken", "", None, None, job, "malformed")),
+            (job, app.JobResult("bad", "", None, None, job, "unknown_kind")),
+        )
+        for active, payload in bad_cases:
+            with self.subTest(action=active.action, payload=repr(payload)):
+                with self.assertRaises(app.MalformedResult):
+                    app.parse_result(payload, active)
+
+    def test_repo_identity_normalizes_strings_and_relative_paths(self):
+        repo = fake_repo(self.root, "ref: refs/heads/work", "identity")
+        alias = str(repo / ".." / "identity")
+        self.assertEqual(app.repo_key(repo), app.repo_key(alias))
+        self.assertEqual(app.job_repo("Sync repository", (alias,)), Path(alias))
+        self.assertIsNone(app.job_repo("Sync repository", ("   ",)))
+        self.assertIsNone(app.job_repo("Check Snapshot", (repo,)))
+
+    def test_operation_mutates_repo_distinguishes_mutating_and_read_only_exchanges(self):
+        repo = fake_repo(self.root, "ref: refs/heads/work")
+        class FakeStep:
+            def __init__(self, name, op):
+                self.name, self.op = name, op
+        class FakeRequest:
+            def __init__(self, steps):
+                self.steps = steps
+        ro_req = FakeRequest([FakeStep("a", "git.inspect"), FakeStep("b", "github.write")])
+        mut_req = FakeRequest([FakeStep("a", "git.inspect"), FakeStep("b", "git.candidate")])
+        self.assertTrue(app.operation_mutates_repo("Apply mission", (repo, self.root), repo))
+        self.assertTrue(app.operation_mutates_repo("Sync repository", (repo,), repo))
+        self.assertFalse(app.operation_mutates_repo("Capture for specialist", (repo, self.root), repo))
+        self.assertFalse(app.operation_mutates_repo("Prepare Patch Candidate", (repo, self.root), repo))
+        self.assertFalse(app.operation_mutates_repo("Check Snapshot", (self.root,), None))
+        self.assertFalse(app.operation_mutates_repo("Run Exchange", (mut_req, None, self.root, frozenset({"b"})), None))
+        self.assertFalse(app.operation_mutates_repo("Run Exchange", (ro_req, repo, self.root, frozenset({"b"})), repo))
+        self.assertFalse(app.operation_mutates_repo("Run Exchange", (mut_req, repo, self.root, frozenset()), repo))
+        self.assertTrue(app.operation_mutates_repo("Run Exchange", (mut_req, repo, self.root, frozenset({"b"})), repo))
+        self.assertTrue(app.operation_mutates_repo("Run Exchange", (object(), repo, self.root, frozenset()), repo))
+
+    def test_disk_recovery_state_distinguishes_none_cleanup_and_blocked(self):
+        repo = fake_repo(self.root, "ref: refs/heads/work", "disk")
+        self.assertEqual(app.disk_recovery_state(repo), "none")
+        slot = repo / ".git" / "llm-bridge-recovery"
+        slot.mkdir()
+        self.assertEqual(app.disk_recovery_state(repo), "blocked")
+        (slot / "verified").write_bytes(b"1")
+        self.assertEqual(app.disk_recovery_state(repo), "cleanup")
+        (slot / "verified").write_bytes(b"0")
+        self.assertEqual(app.disk_recovery_state(repo), "blocked")
+        self.assertEqual(app.disk_recovery_state(self.root / "not-a-repo"), "none")
+
+    def test_stage_branch_rejects_malformed_head(self):
+        repo = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001", "valid-stage")
+        self.assertTrue(app.stage_branch(repo))
+        bad = fake_repo(self.root, "stage/ABC-STG-001", "bare-stage")
+        self.assertFalse(app.stage_branch(bad))
+        multi = fake_repo(self.root, "ref: refs/heads/stage/ABC-STG-001\nextra", "multi-stage")
+        self.assertFalse(app.stage_branch(multi))
+
+
+@HAS_TK
+class AdversarialWindow(Window):
+    """Adversarial failure-path tests asserting real enforcement, not just warning text."""
+
+    def test_uncertain_and_malformed_mutating_results_lock_only_that_repository(self):
+        interface = self.interface
+        repo_a = self.select("ref: refs/heads/work", "repo-a")
+        repo_b = fake_repo(self.root, "ref: refs/heads/work", "repo-b")
+        # 1. Sync repository returns uncertain_failure -> locks repo_a.
+        with patch.object(app.App, "sync_result", staticmethod(lambda r: (app.uncertain_failure(RuntimeError("io")), "", None))):
+            interface.sync()
+            self.settle()
+        self.assertTrue(interface.recovery_locked)
+        self.assertTrue(interface.locked_for(repo_a))
+        self.assertFalse(interface.locked_for(repo_b))
+        self.assert_repository_actions(False)
+        # Switch to repo_b: unaffected and usable.
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo_b)):
+            interface.select()
+        self.assertFalse(interface.recovery_locked)
+        self.assert_repository_actions(True)
+        # 2. Apply mission worker raises BaseException -> locks repo_b too.
+        def exploding_apply(r, p):
+            raise RuntimeError("mid-apply crash")
+        interface.launch(exploding_apply, repo_b, self.root / "m.zip", action="Apply mission")
+        self.settle()
+        self.assertTrue(interface.recovery_locked)
+        self.assertEqual(interface.lifecycle, "review")
+        self.assert_repository_actions(False)
+        # 3. Malformed return from Apply mission on a third repo locks it.
+        repo_c = self.select("ref: refs/heads/work", "repo-c")
+        interface.launch(lambda r, p: ("bad", 99, None), repo_c, self.root / "m.zip", action="Apply mission")
+        self.settle()
+        self.assertTrue(interface.locked_for(repo_c))
+        self.assert_repository_actions(False)
+        # Recovering repo_b releases repo_b only, never repo_a or repo_c.
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo_b)):
+            interface.select()
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True):
+            self.recover_now()
+        self.assertFalse(interface.locked_for(repo_b))
+        self.assertTrue(interface.locked_for(repo_a))
+        self.assertTrue(interface.locked_for(repo_c))
+
+    def test_read_only_and_candidate_failures_never_lock_the_repository(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work", "clean-ro")
+        # Read-only Check Snapshot malformed result and worker exception never lock repo.
+        interface.launch(lambda p: ("bad",), self.root / "s.zip", action="Check Snapshot")
+        self.settle()
+        self.assertFalse(interface.recovery_locked)
+        self.assertFalse(interface.recovery_shown)
+        self.assert_repository_actions(True)
+        def boom(_path):
+            raise RuntimeError("corrupt zip")
+        interface.launch(boom, self.root / "s.zip", action="Check Snapshot")
+        self.settle()
+        self.assertFalse(interface.recovery_locked)
+        self.assertFalse(interface.recovery_shown)
+        self.assert_repository_actions(True)
+        # Candidate-only Prepare Patch Candidate worker exception shows attention, not a repo lock.
+        interface.launch(lambda r, p: (_ for _ in ()).throw(RuntimeError("candidate io")),
+                         repo, self.root / "m.zip", action="Prepare Patch Candidate")
+        self.settle()
+        self.assertFalse(interface.recovery_locked)
+        self.assertTrue(interface.recovery_shown)
+        self.assert_repository_actions(True)
+
+    def test_exchange_mutating_unknown_or_uncertain_locks_while_readonly_exchange_does_not(self):
+        interface = self.interface
+        class FakeStep:
+            def __init__(self, name, op):
+                self.name, self.op = name, op
+        class FakeRequest:
+            def __init__(self, steps):
+                self.steps = steps
+        repo_ro = self.select("ref: refs/heads/work", "ex-ro")
+        ro_req = FakeRequest([FakeStep("a", "git.inspect")])
+        interface.launch(lambda *a: (app.uncertain_failure(RuntimeError("x")), "", None),
+                         ro_req, repo_ro, self.root, frozenset(), action="Run Exchange")
+        self.settle()
+        self.assertFalse(interface.locked_for(repo_ro))
+        self.assert_repository_actions(True)
+
+        repo_mut = self.select("ref: refs/heads/work", "ex-mut")
+        mut_req = FakeRequest([FakeStep("p", "git.push")])
+        unknown_report = "Exchange FAILED. The answer was NOT saved.\n\n- p · git.push · UNKNOWN\n  network lost"
+        interface.launch(lambda *a: (unknown_report, "", None),
+                         mut_req, repo_mut, self.root, frozenset({"p"}), action="Run Exchange")
+        self.settle()
+        self.assertTrue(interface.locked_for(repo_mut))
+        self.assertEqual(interface.lifecycle, "review")
+        self.assert_repository_actions(False)
+
+    def test_foreign_job_id_and_stale_results_cannot_release_lock_or_corrupt_active_job(self):
+        interface, release = self.interface, threading.Event()
+        repo = self.select("ref: refs/heads/work", "job-id")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        # Evidence carrying a mismatched job_id cannot release the lock.
+        def forged(r=None):
+            return "Nothing needs recovery.", "", None, app.RecoveryEvidence(app.repo_key(r), True, job_id=999999)
+        with patch.object(app.App, "recover_result", staticmethod(forged)):
+            self.recover_now()
+        self.assertTrue(interface.recovery_locked)
+        # Stale JobResult arriving while a new job is running is ignored without clearing busy.
+        with self.recovery_double("Nothing needs recovery. No Candidate is recorded.", True, wait=release):
+            interface.recovery_button.invoke()
+            self.window.update()
+            self.assertTrue(interface.busy)
+            stale_job = app.JobContext(999999, app.RECOVER, repo, app.repo_key(repo), False)
+            interface.results.put(app.JobResult("stale", "", None,
+                                                app.RecoveryEvidence(app.repo_key(repo), True, 999999),
+                                                stale_job, "returned"))
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                self.window.update()
+                time.sleep(0.02)
+            self.assertTrue(interface.busy)
+            self.assertTrue(interface.recovery_locked)
+            release.set()
+            self.settle()
+        self.assertFalse(interface.recovery_locked)
+
+    def test_repeated_present_and_widget_failures_keep_lock_and_safe_controls(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work", "ui-fail")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        # 1. present() fails on BOTH finish() and finish_failed(): lock remains, controls stay sane.
+        with self.recovery_double("Nothing needs recovery.", True), \
+                patch.object(interface, "present", side_effect=RuntimeError("text widget broken")):
+            interface.recovery_button.invoke()
+            self.settle()
+        self.assertTrue(interface.recovery_locked)
+        self.assertFalse(interface.busy)
+        self.assert_repository_actions(False)
+        self.assertTrue(interface.recovery_button.instate(["!disabled"]))
+        self.assertTrue(interface.copy_commit.instate(["disabled"]))
+        self.assertIsNotNone(interface.poll_job)
+        # 2. Failure after partial UI update (copy_commit succeeds, open_candidate fails) clears stale controls.
+        repo_ok = self.select("ref: refs/heads/work", "partial-ui")
+        with patch.object(interface.open_candidate, "configure", side_effect=RuntimeError("button error")):
+            interface.launch(lambda r, p: (PAYLOADS["success"], "Subject", self.root, lambda: ("", "", None)),
+                             repo_ok, self.root / "m.zip", action="Apply mission")
+            self.settle()
+        self.assertEqual(interface.commit_message, "")
+        self.assertIsNone(interface.output)
+        self.assertIsNone(interface.candidate)
+        self.assertTrue(interface.copy_commit.instate(["disabled"]))
+        self.assertTrue(interface.folder.instate(["disabled"]))
+        self.assertFalse(interface.recovery_locked)  # Clean verified op; only UI failed.
+        # 3. refresh_context() failing still enforces update_controls() and sync_recovery_view().
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            interface.select()
+        with patch.object(interface, "refresh_context", side_effect=RuntimeError("label broken")):
+            interface.safe_refresh_controls()
+        self.assertTrue(interface.recovery_locked)
+        self.assert_repository_actions(False)
+        self.assertTrue(interface.recovery_button.instate(["!disabled"]))
+        # 4. tabs.select() failing on Partial keeps report, clip and lock intact.
+        repo_tab = self.select("ref: refs/heads/work", "tab-fail")
+        with patch.object(interface.tabs, "select", side_effect=RuntimeError("tab error")):
+            self.feed("Apply mission", PAYLOADS["partial"])
+        self.assertTrue(interface.locked_for(repo_tab))
+        self.assertIn("PARTIAL:", interface.clip)
+        self.assert_repository_actions(False)
+
+    def test_durable_on_disk_recovery_survives_restart_and_blocks_false_unlock(self):
+        repo = fake_repo(self.root, "ref: refs/heads/work", "restart-blocked")
+        slot = repo / ".git" / "llm-bridge-recovery"
+        slot.mkdir()
+        # Simulate a fresh App instance after restart (empty in-memory pending dict).
+        with patch.object(app.filedialog, "askdirectory", return_value=str(repo)):
+            self.interface.select()
+        self.assertTrue(self.interface.recovery_locked)
+        self.assertTrue(self.interface.recovery_shown)
+        self.assert_repository_actions(False)
+        self.assertIn("Recovery is still pending", self.shown())
+        # Direct callbacks refuse BEFORE opening any file/exchange dialog.
+        with patch.object(app.filedialog, "asksaveasfilename") as save_dlg, \
+                patch.object(app.filedialog, "askopenfilename") as open_dlg, \
+                patch.object(app, "ask_exchange") as ex_dlg:
+            self.interface.capture()
+            self.interface.receive()
+            self.interface.patch()
+            self.interface.exchange()
+        save_dlg.assert_not_called()
+        open_dlg.assert_not_called()
+        ex_dlg.assert_not_called()
+        # Passing a string path cannot bypass the lock either.
+        with patch.object(app.threading.Thread, "start") as start:
+            self.interface.launch(self.interface.sync_result, str(repo), action="Sync repository")
+        start.assert_not_called()
+        # Even a complete=True evidence cannot unlock while the unverified slot remains on disk.
+        with self.recovery_double("Nothing needs recovery.", True):
+            self.recover_now()
+        self.assertTrue(self.interface.recovery_locked)
+        self.assert_repository_actions(False)
+        # Once the slot is actually removed, complete recovery unlocks cleanly.
+        slot.rmdir()
+        with self.recovery_double("Nothing needs recovery.", True):
+            self.recover_now()
+        self.assertFalse(self.interface.recovery_locked)
+        self.assert_repository_actions(True)
+        # Verified cleanup-pending slot on restart surfaces attention without locking Capture.
+        cleanup_repo = fake_repo(self.root, "ref: refs/heads/work", "restart-cleanup")
+        cslot = cleanup_repo / ".git" / "llm-bridge-recovery"
+        cslot.mkdir()
+        (cslot / "verified").write_bytes(b"1")
+        with patch.object(app.filedialog, "askdirectory", return_value=str(cleanup_repo)):
+            self.interface.select()
+        self.assertFalse(self.interface.recovery_locked)
+        self.assertTrue(self.interface.recovery_shown)
+        self.assert_repository_actions(True)
+
+    def test_thread_start_failure_never_weakens_existing_lock_and_destroyed_window_stops_poll(self):
+        interface = self.interface
+        repo = self.select("ref: refs/heads/work", "start-fail")
+        self.feed("Apply mission", PAYLOADS["partial"])
+        with patch.object(app.threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            interface.recovery_button.invoke()
+            self.settle(10)
+        self.assertTrue(interface.recovery_locked)
+        self.assert_repository_actions(False)
+        # Destroying window stops polling cleanly without raising TclError.
+        w2 = tk.Tk()
+        other = app.App(w2)
+        w2.destroy()
+        other.poll()
+        self.assertIsNone(other.poll_job)
+
+    def test_recover_on_non_git_folder_runs_global_candidate_recovery(self):
+        interface = self.interface
+        plain = self.root / "plain-folder"
+        plain.mkdir()
+        with patch.object(app.filedialog, "askdirectory", return_value=str(plain)):
+            interface.select()
+        seen = []
+        def fake_recover(repo=None):
+            seen.append(repo)
+            return "Nothing needs recovery.", "", None, app.RecoveryEvidence(app.repo_key(repo), True)
+        with patch.object(app.App, "recover_result", staticmethod(fake_recover)):
+            self.button("Recover Candidates").invoke()
+            self.settle()
+        self.assertEqual(seen, [None])
 
 
 @HAS_TK
