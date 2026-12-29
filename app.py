@@ -170,6 +170,13 @@ REJECTED_MARKS = re.compile(
     r"The Snapshot could not be read\.|Mission Candidate was not created)")
 EXCHANGE_STATUS = re.compile(r"(?m)^Exchange (\w+)\.")
 REJECTION_GUIDANCE = (
+    (r"(?m)^(?![^\n]*Tracked files differ from the index\. Preserve your changes first\.)"
+     r"(?:Rejected:|Sync blocked:|Capture rejected for [^\n]+?\.)\s+"
+     r"(?:\d+ tracked files? (?:has|have) CRLF line endings in the working tree while the Git index stores LF blobs \("
+     r"|(?:Git \S+ failed\.\s+)?Git's line-ending policy rejects these bytes\.)",
+     "Windows line-ending conversion differs from the repository's .gitattributes rules, so GitHub "
+     "Desktop may show no changes. Share Copy result with your specialist to add .gitattributes rules "
+     "or normalize tracked files to LF, then try again."),
     (r"uncommitted|dirty|Preserve|differ from the index",
      "Commit or stash your changes in GitHub Desktop, then try again."),
     (r"differs|HEAD_MISMATCH|newer|stale|fresh snapshot|matching",

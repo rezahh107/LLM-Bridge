@@ -64,7 +64,63 @@ class GitRuntimeTests(unittest.TestCase):
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("SSH_AUTH_SOCK", env)
         self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_ATTR_NOSYSTEM"], "1")
         self.assertIn("PATH", provenance)
+        self.assertEqual(provenance["GIT_ATTR_NOSYSTEM"], hashlib.sha256(b"1").hexdigest())
+
+    def test_system_gitattributes_isolation_is_enabled_and_recorded(self):
+        source = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root),
+                  "GIT_ATTR_NOSYSTEM": "0"}
+        for profile_name in ("read-only", "sync-fetch"):
+            with self.subTest(profile=profile_name):
+                env, provenance = build_environment(source, PROFILES[profile_name])
+                self.assertEqual(env["GIT_ATTR_NOSYSTEM"], "1")
+                self.assertEqual(provenance["GIT_ATTR_NOSYSTEM"], hashlib.sha256(b"1").hexdigest())
+        record = self.runtime(source).execute(("rev-parse", "HEAD"), cwd=self.repo).record
+        self.assertIn("GIT_ATTR_NOSYSTEM", record.environment_keys)
+        self.assertEqual(
+            dict(record.environment_value_digests)["GIT_ATTR_NOSYSTEM"],
+            hashlib.sha256(b"1").hexdigest(),
+        )
+
+    def test_hostile_user_gitattributes_cannot_leak_into_runtime_hashing(self):
+        host_home = self.root / "host-home"
+        host_xdg = self.root / "host-xdg"
+        for attr_file in (host_xdg / "git/attributes", host_home / ".config/git/attributes"):
+            attr_file.parent.mkdir(parents=True, exist_ok=True)
+            attr_file.write_text("* text=auto eol=lf\n", encoding="utf-8")
+        crlf_bytes = b"fixture\r\n"
+        (self.repo / "tracked.txt").write_bytes(crlf_bytes)
+        lf_oid = hashlib.sha1(b"blob 8\0fixture\n").hexdigest()
+        crlf_oid = hashlib.sha1(f"blob {len(crlf_bytes)}\0".encode() + crlf_bytes).hexdigest()
+        raw_env = dict(os.environ, HOME=str(host_home), XDG_CONFIG_HOME=str(host_xdg),
+                       GIT_ATTR_NOSYSTEM="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        raw_attr = subprocess.run(
+            [GIT, "-C", str(self.repo), "check-attr", "text", "--", "tracked.txt"],
+            env=raw_env, check=True, stdout=subprocess.PIPE, text=True,
+        ).stdout.strip()
+        self.assertEqual(raw_attr, "tracked.txt: text: auto")
+        raw_hash = subprocess.run(
+            [GIT, "-C", str(self.repo), "-c", "core.autocrlf=false", "hash-object", "--stdin-paths"],
+            env=raw_env, input=b"tracked.txt\n", check=True, stdout=subprocess.PIPE,
+        ).stdout.decode().strip()
+        self.assertEqual(raw_hash, lf_oid)
+
+        runtime = self.runtime(raw_env)
+        checked = runtime.execute(("check-attr", "text", "--", "tracked.txt"), cwd=self.repo)
+        self.assertEqual(checked.stdout.decode().strip(), "tracked.txt: text: unspecified")
+        self.assertEqual(
+            dict(checked.record.environment_value_digests)["GIT_ATTR_NOSYSTEM"],
+            hashlib.sha256(b"1").hexdigest(),
+        )
+        self.assertTrue(any(
+            entry.key.lower() == "core.attributesfile" and entry.value == os.devnull
+            and entry.scope == "command"
+            for entry in checked.record.effective_configuration
+        ))
+        hashed = runtime.execute(("hash-object", "--stdin-paths"), cwd=self.repo,
+                                 input_data=b"tracked.txt\n")
+        self.assertEqual(hashed.stdout.decode().strip(), crlf_oid)
 
     def test_runtime_uses_private_home_xdg_temp_and_executable_only_path(self):
         source = dict(os.environ, HOME=str(self.root / "host-home"),

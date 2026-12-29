@@ -572,6 +572,7 @@ def build_environment(source: Mapping[str, str], profile: OperationProfile,
     child.update({
         "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never",
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1",
         "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":",
     })
     controlled = repository.variables()
