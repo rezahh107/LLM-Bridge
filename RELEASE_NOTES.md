@@ -1,6 +1,6 @@
 # LLM Bridge v0.6.0
 
-These notes describe the v0.6.0 release candidate.
+These notes describe v0.6.0.
 
 ## What's new
 
