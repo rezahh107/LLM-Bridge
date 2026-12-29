@@ -2,19 +2,6 @@
 
 Changes are recorded by release version. Only confirmed project changes belong here; unpublished work is not a release.
 
-## [0.5.0] — published on 2026-12-27
-
-- Add **stage branches** with Protocol 3 Extended: Stage Missions with a reproducible ZIP and an APPLY-KEY, canonical Stage Snapshots, a durable record per stage and an identity check of every HEAD. Classic packages are unchanged.
-- Refuse a stage mission before any change if its name, key, bytes, manifest, branch, base, order, paths or ignore rules do not fit. A key without a review cannot change CI files.
-- Report `RECOVERY_REQUIRED` with exact steps if a failed stage mission could not be rolled back. **Recover Candidates** now also closes an interrupted Direct Apply after it has proven that every file is at HEAD again.
-- Add **Run Exchange**: a bounded list of named operations in a ZIP or pasted JSON. Steps can use earlier results, a failure stops only dependent steps, and every step with an effect needs the Owner's permission.
-- Build a Candidate commit of a stage mission without the checkout, push it without force and confirm it by reading `origin`. Create a Draft pull request with the GitHub CLI and read it back. Bridge never merges, tags or releases.
-- Add **Check Snapshot**, which reads Snapshot ZIPs and unpacked folders.
-- Mark a classic Snapshot as `unpushed` if this computer knows of no push of its commit. Bridge does not ask `origin` for it.
-- Look for credentials in every uncompressed part of a Snapshot and in the whole history of a Git bundle. Refuse a stage mission whose manifest looks like it contains one.
-- Replace the CI matrix with one reusable platform workflow and one result per run, `ci-result/2`. The Release workflow now requires the newest complete result of the exact commit and the same package bytes that CI tested.
-- The test runner now rejects unknown, missing and contradictory results and every test process that did not end normally.
-
 ## [0.6.0] — unreleased
 
 ### User-facing changes
@@ -32,6 +19,18 @@ Changes are recorded by release version. Only confirmed project changes belong h
 - Detect tracked working-tree CRLF bytes that differ from LF index blobs even when Git's status/stat cache appears clean; distinguish line-ending-only diagnostics from actual path/index content discrepancies.
 - Expand regression coverage for CRLF handling, stat-cache masking, attribute portability, UI state transitions, recovery, external effects, and packaged delivery.
 
+## [0.5.0] — published on 2026-12-27
+
+- Add **stage branches** with Protocol 3 Extended: Stage Missions with a reproducible ZIP and an APPLY-KEY, canonical Stage Snapshots, a durable record per stage and an identity check of every HEAD. Classic packages are unchanged.
+- Refuse a stage mission before any change if its name, key, bytes, manifest, branch, base, order, paths or ignore rules do not fit. A key without a review cannot change CI files.
+- Report `RECOVERY_REQUIRED` with exact steps if a failed stage mission could not be rolled back. **Recover Candidates** now also closes an interrupted Direct Apply after it has proven that every file is at HEAD again.
+- Add **Run Exchange**: a bounded list of named operations in a ZIP or pasted JSON. Steps can use earlier results, a failure stops only dependent steps, and every step with an effect needs the Owner's permission.
+- Build a Candidate commit of a stage mission without the checkout, push it without force and confirm it by reading `origin`. Create a Draft pull request with the GitHub CLI and read it back. Bridge never merges, tags or releases.
+- Add **Check Snapshot**, which reads Snapshot ZIPs and unpacked folders.
+- Mark a classic Snapshot as `unpushed` if this computer knows of no push of its commit. Bridge does not ask `origin` for it.
+- Look for credentials in every uncompressed part of a Snapshot and in the whole history of a Git bundle. Refuse a stage mission whose manifest looks like it contains one.
+- Replace the CI matrix with one reusable platform workflow and one result per run, `ci-result/2`. The Release workflow now requires the newest complete result of the exact commit and the same package bytes that CI tested.
+- The test runner now rejects unknown, missing and contradictory results and every test process that did not end normally.
 
 ## [0.4.5] — merged on 2026-12-26, no GitHub Release
 
