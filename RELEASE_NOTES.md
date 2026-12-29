@@ -1,38 +1,27 @@
-# LLM Bridge v0.5.0
+# LLM Bridge v0.6.0
 
-These notes describe v0.5.0. GitHub Releases shows whether it is published. The last published version before it is v0.4.4, so these notes also name the changes of v0.4.5.
+These notes describe v0.6.0.
 
 ## What's new
 
-- **Stage branches.** On `stage/<Stage-ID>`, Bridge applies a mission only together with the APPLY-KEY of its review. The next Snapshot says whether your commit is exactly that mission. See the [stage documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/STAGES.md).
-- **Run Exchange.** Paste a JSON request or choose an Exchange ZIP. Bridge runs a short list of named operations and saves the answer. It asks before every step that commits, pushes or creates a Draft pull request. See the [exchange documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/EXCHANGE.md).
-- **Check Snapshot** shows what a Snapshot ZIP or an unpacked Snapshot folder contains.
-- **Clearer recovery.** After an interrupted apply, discard the changes in GitHub Desktop and choose **Recover Candidates**. Bridge checks every file before it continues.
-- **One CI result per run.** A release needs the newest complete result of its exact commit, and the package must have the bytes that CI tested. See the [CI documentation](https://github.com/rezahh107/LLM-Bridge/blob/main/docs/CI.md).
+- **A clearer native workflow.** The Tkinter window has a persistent purpose and repository context area, a two-tab workflow, branch-state guidance, and concise result summaries that keep technical reports available separately.
+- **Offline bilingual guidance.** The operational Windows package includes `QUICK_GUIDE.html` in English and Persian, with no network dependency.
+- **Branch-aware actions.** The interface reports the selected repository's branch state. A detached HEAD can be inspected and refreshed, while operations that require a named branch remain unavailable until one is selected.
+- **Repository-scoped recovery.** Unverified recovery blocks conflicting operations for the affected repository, survives application restarts, and is released only by complete recovery evidence tied to the same repository and active job.
+- **Safer Exchange retries.** Effectful external and remote steps are recorded before execution. Stable target identities and explicit reconciliation prevent an uncertain GitHub, remote Git, or local stage-reference operation from being repeated blindly.
+- **More reliable Git diagnostics.** The controlled runtime isolates system Git attributes. Bridge detects CRLF working-tree bytes that differ from LF index blobs even when status appears clean, and distinguishes line-ending differences from other tracked path/index mismatches.
 
-Bridge still never merges, tags, releases or deletes a branch.
+## Reliability and qualification
 
-## New since v0.4.4, from v0.4.5
+- Expand adversarial regression coverage for recovery lifecycle, repository and branch gating, external-effect persistence, job correlation, UI state transitions, packaged guide delivery, and CRLF/stat-cache behavior.
+- Qualify the packaged application and its UI through the existing cross-platform Verify workflow, including Windows-specific GitHub Desktop, NTFS, and Job Object checks where the runner supports them.
 
-- Applying a mission on `main` or `master` leaves your checkout as it is and prepares a **Mission Candidate** in a separate folder.
-- **Prepare Patch Candidate** creates an independent repository with the finished changes for GitHub Desktop.
-- **Recover Candidates** continues only where Bridge's records prove that this is safe.
-- Only one Bridge operation changes a repository at a time, and only one Bridge window opens.
+## Compatibility and requirements
 
-## Before you update
+- Protocol 3 mission and snapshot formats remain the product's exchange contract.
+- Python 3.12 or newer (within the supported 3.12 series) and Git 2.40.0 or newer are required.
+- Windows operational distribution remains a ZIP package with a SHA-256 checksum file.
 
-- Bridge needs Git 2.40.0 or newer. The Git inside current GitHub Desktop versions is new enough.
-- Steps for GitHub in an exchange need the GitHub CLI and one `gh auth login`. Nothing else needs it.
-- A branch with a name such as `stage/ABC-STG-001` no longer accepts classic missions.
-- Candidates need an NTFS drive on Windows, or ext4, XFS or Btrfs on Linux.
-- Keep editors and other Git tools paused while Bridge works. An edit in the exact moment of a direct Apply can still be lost.
+## Known qualification boundary
 
-## Going back
-
-v0.4.5 opens the classic packages of v0.5.0, but not Stage packages or exchanges. v0.4.4 also rejects packages without a network `origin` and missions for `main` or `master`. Read "Go back to v0.4.5" and "Go back to v0.4.4" in README.md before you delete any data of Bridge.
-
-## Windows package
-
-Download `LLM-Bridge-v0.5.0-Windows.zip` and verify it using `SHA256SUMS.txt`. Extract it separately from your development checkout and double-click `Launch.cmd`. See README.md for the requirements and the Owner workflow.
-
-Open `SOURCE.txt` to identify the exact source commit.
+The hosted Windows qualification does not establish acceptance on every Owner device, Explorer configuration, antivirus product, or signed-in GitHub Desktop installation. The Owner's local download, extraction, launch, and real-repository round remain separate acceptance activities.
