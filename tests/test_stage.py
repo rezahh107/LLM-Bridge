@@ -68,7 +68,7 @@ class Verdicts(StageCase):
             "last_commit_changed_paths", "last_commit_diff_hash", "last_applied", "identity_check", "sync",
             "hashes", "binary_files"})
         self.assertEqual((meta["version"], meta["bridge_version"], meta["repo"], meta["branch"], meta["head"]),
-                         (3, "0.5.0", "repo", "stage/ABC-STG-002", head))
+                         (3, bridge.VERSION, "repo", "stage/ABC-STG-002", head))
         self.assertIsNotNone(datetime.fromisoformat(meta["created_at"]).tzinfo)
         self.assertEqual(meta["parent_heads"], [self.base])
         self.assertEqual(meta["last_commit_changed_paths"], [{"path": "a.txt", "status": "M"}])
