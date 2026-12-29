@@ -2,7 +2,24 @@
 
 Changes are recorded by release version. Only confirmed project changes belong here; unpublished work is not a release.
 
-## [0.5.0] — unreleased
+## [0.5.0] — published on 2026-12-27
+
+## [0.6.0] — unreleased
+
+### User-facing changes
+- Reorganize the native Tkinter window into a clearer two-tab workflow, with a persistent purpose and repository context area, branch-state guidance, and concise result summaries.
+- Add an offline English/Persian Quick Guide and include it in the operational Windows ZIP.
+- Make repository actions branch-aware: detached HEAD remains inspectable, while operations that require a named branch are unavailable until one is selected.
+
+### Recovery and Exchange integrity
+- Scope recovery locks to the affected repository and retain unverified recovery state across application restarts; only complete, job-correlated recovery evidence can release the lock.
+- Add durable write-ahead records for uncertain external and remote Exchange effects, stable target identities across clones/worktrees, and explicit reconciliation before a potentially duplicate retry.
+- Strengthen fail-closed handling for malformed worker results, uncertain mutations, stale job results, and synchronous worker-start failures.
+
+### Git reliability
+- Isolate Git system attributes from the controlled runtime and prevent host-level attributes from silently changing Bridge's byte interpretation.
+- Detect tracked working-tree CRLF bytes that differ from LF index blobs even when Git's status/stat cache appears clean; distinguish line-ending-only diagnostics from actual path/index content discrepancies.
+- Expand regression coverage for CRLF handling, stat-cache masking, attribute portability, UI state transitions, recovery, external effects, and packaged delivery.
 
 - Add **stage branches** with Protocol 3 Extended: Stage Missions with a reproducible ZIP and an APPLY-KEY, canonical Stage Snapshots, a durable record per stage and an identity check of every HEAD. Classic packages are unchanged.
 - Refuse a stage mission before any change if its name, key, bytes, manifest, branch, base, order, paths or ignore rules do not fit. A key without a review cannot change CI files.
