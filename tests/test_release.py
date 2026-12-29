@@ -106,7 +106,7 @@ class ReleasePackage(unittest.TestCase):
         release_notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
         project_packages = [p for p in lock["package"]
                             if p.get("name") == project["name"] and p.get("source") == {"virtual": "."}]
-        self.assertRegex(version, r"\\A\\d+\\.\\d+\\.\\d+\\Z")
+        self.assertRegex(version, r"\A\d+\.\d+\.\d+\Z")
         self.assertEqual(len(project_packages), 1)
         self.assertEqual(project_packages[0]["version"], version)
         self.assertIn(f'VERSION = "{version}"', bridge_source)
