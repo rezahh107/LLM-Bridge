@@ -598,6 +598,103 @@ class Exchange(unittest.TestCase):
         self.assertIn("Tracked files differ from the index. Preserve your changes first.", message)
         self.assertIn("(1 file: 'README.md')", message)
 
+    def test_apply_rejects_stat_cached_unattributed_crlf_checkout_before_mutation(self):
+        repo = self.directory / "apply-crlf-repo"
+        repo.mkdir()
+        text_files = {
+            "AGENTS.md": b"Line 1\nLine 2\n",
+            "README.md": b"Readme line 1\nReadme line 2\n",
+        }
+        binary_data = b"\x00\x01\n\xff"
+        for path, data in text_files.items():
+            put(repo, path, data)
+        put(repo, "bin.dat", binary_data)
+
+        def rgit(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(repo), "-c", "user.name=Bridge Test",
+                 "-c", "user.email=bridge@example.invalid", *QUIET, *args],
+            )
+
+        rgit("init", "-q", "--template=", "-b", "mission")
+        rgit("config", "core.autocrlf", "false")
+        rgit("add", "-A")
+        rgit("commit", "-qm", "base")
+        rgit("remote", "add", "origin", "https://example.invalid/repo.git")
+        self.assertFalse((repo / ".gitattributes").exists())
+
+        snap = self.directory / "apply-crlf-snap.zip"
+        work = self.directory / "apply-crlf-work"
+        mission_zip = self.directory / "apply-crlf-mission.zip"
+        self.cli("snapshot", repo, snap)
+        self.cli("unpack", snap, work)
+        put(work, "README.md", b"Readme line 1\nReadme updated\n")
+        self.cli("mission", snap, work, "Update README", mission_zip)
+
+        for path in (*text_files, "bin.dat"):
+            (repo / path).unlink()
+        rgit("-c", "core.autocrlf=true", "checkout", "--", ".")
+        older = time.time() - 10
+        for path in (*text_files, "bin.dat"):
+            os.utime(repo / path, (older, older))
+        rgit("-c", "core.autocrlf=true", "status")
+        self.assertEqual(rgit("-c", "core.autocrlf=true", "diff-files"), b"")
+
+        before = tree(repo)
+        with bridge.GitRuntime() as runtime:
+            self.assertEqual(runtime.execute(("status", "--porcelain=v1", "-z"), cwd=repo).stdout, b"")
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.apply(repo, mission_zip, operational=self.operational, runtime=runtime)
+        message = str(caught.exception)
+        self.assertIn("2 tracked files have CRLF line endings", message)
+        self.assertIn("'AGENTS.md', 'README.md'", message)
+        self.assertNotIn("bin.dat", message)
+        self.assertEqual(tree(repo), before)
+        self.assertFalse((repo / ".git" / "llm-bridge-recovery").exists())
+
+    def test_mixed_crlf_and_content_mismatch_uses_generic_rejection(self):
+        repo = self.directory / "mixed-repo"
+        repo.mkdir()
+        put(repo, "a.txt", b"alpha\nline2\n")
+        put(repo, "b.txt", b"bravo\nline2\n")
+
+        def rgit(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(repo), "-c", "user.name=Bridge Test",
+                 "-c", "user.email=bridge@example.invalid", *QUIET, *args],
+            )
+
+        rgit("init", "-q", "--template=", "-b", "mission")
+        rgit("config", "core.autocrlf", "false")
+        rgit("add", "-A")
+        rgit("commit", "-qm", "base")
+        rgit("remote", "add", "origin", "https://example.invalid/repo.git")
+
+        (repo / "a.txt").unlink()
+        rgit("-c", "core.autocrlf=true", "checkout", "--", "a.txt")
+        self.assertIn(b"\r\n", (repo / "a.txt").read_bytes())
+        older = time.time() - 10
+        for name in ("a.txt", "b.txt"):
+            os.utime(repo / name, (older, older))
+        rgit("-c", "core.autocrlf=true", "status")
+
+        b_path = repo / "b.txt"
+        b_orig = b_path.read_bytes()
+        b_stat = b_path.stat()
+        b_mut = (b"X" if b_orig[0:1] != b"X" else b"Y") + b_orig[1:]
+        self.assertEqual(len(b_mut), len(b_orig))
+        b_path.write_bytes(b_mut)
+        os.utime(b_path, ns=(b_stat.st_atime_ns, b_stat.st_mtime_ns))
+
+        with bridge.GitRuntime() as runtime:
+            _, index, _ = bridge.git_state(repo, clean=True, runtime=runtime)
+            with self.assertRaises(bridge.Rejected) as caught:
+                bridge.verify_index_bytes(repo, index, runtime=runtime)
+        message = str(caught.exception)
+        self.assertIn("Tracked files differ from the index. Preserve your changes first.", message)
+        self.assertIn("(2 files: 'a.txt', 'b.txt')", message)
+        self.assertNotIn("CRLF line endings", message)
+
     def test_linked_path_rejected(self):
         self.prepare()
         self.changes()

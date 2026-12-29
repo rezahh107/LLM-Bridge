@@ -142,9 +142,12 @@ class Verdicts(StageCase):
             os.utime(self.repo / path, (older, older))
         git(self.repo, "-c", "core.autocrlf=true", "status")
         crlf_out = self.out / "crlf"
-        fixed_out = self.out / "fixed"
-        crlf_out.mkdir()
-        fixed_out.mkdir()
+        local_attr_out = self.out / "local-attr"
+        re_rejected_out = self.out / "re-rejected"
+        tracked_attr_out = self.out / "tracked-attr"
+        clone_out = self.out / "clone-attr"
+        for folder in (crlf_out, local_attr_out, re_rejected_out, tracked_attr_out, clone_out):
+            folder.mkdir()
         with bridge.GitRuntime() as runtime:
             with self.assertRaises(bridge.Rejected) as caught:
                 stage_lifecycle.capture(self.repo, crlf_out, runtime=runtime)
@@ -153,11 +156,44 @@ class Verdicts(StageCase):
             self.assertIn("'.github/workflows/ci.yml', 'a.txt', 'folder/gone.txt' and 1 more", message)
             self.assertIn(".gitattributes", message)
 
+            # Repository-local .git/info/attributes is unversioned and only unblocks this checkout.
             attributes = self.repo / ".git/info/attributes"
             attributes.parent.mkdir(exist_ok=True)
             attributes.write_text("* text=auto eol=lf\n", encoding="utf-8")
-            result = stage_lifecycle.capture(self.repo, fixed_out, runtime=runtime)
-        self.assertTrue(result.path.is_file())
+            local_result = stage_lifecycle.capture(self.repo, local_attr_out, runtime=runtime)
+            self.assertTrue(local_result.path.is_file())
+
+            attributes.unlink()
+            with self.assertRaises(bridge.Rejected) as re_caught:
+                stage_lifecycle.capture(self.repo, re_rejected_out, runtime=runtime)
+            self.assertIn("4 tracked files have CRLF line endings", str(re_caught.exception))
+
+            # Normalize working tree, commit tracked .gitattributes, push, and verify both
+            # this checkout and a fresh CRLF clone succeed portably without .git/info/attributes.
+            git(self.repo, "checkout", "--", ".")
+            self.commit({".gitattributes": b"* text=auto eol=lf\n"}, "add portable gitattributes")
+            git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+            self.push()
+            for path in (*text_paths, ".gitattributes"):
+                (self.repo / path).unlink()
+            git(self.repo, "-c", "core.autocrlf=true", "checkout", "--", ".")
+            older = time.time() - 10
+            for path in (*text_paths, ".gitattributes", "folder/data.bin"):
+                os.utime(self.repo / path, (older, older))
+            git(self.repo, "-c", "core.autocrlf=true", "status")
+            tracked_result = stage_lifecycle.capture(self.repo, tracked_attr_out, runtime=runtime)
+            self.assertTrue(tracked_result.path.is_file())
+
+            clone = self.root / "clone-portable"
+            git(self.root, "-c", "core.autocrlf=true", "clone", "-q", "-b", self.branch,
+                str(self.origin), str(clone))
+            self.assertFalse((clone / ".git/info/attributes").exists())
+            self.assertEqual((clone / "a.txt").read_bytes(), b"alpha\n")
+            for path in (*text_paths, ".gitattributes", "folder/data.bin"):
+                os.utime(clone / path, (older, older))
+            git(clone, "-c", "core.autocrlf=true", "status")
+            clone_result = stage_lifecycle.capture(clone, clone_out, runtime=runtime)
+            self.assertTrue(clone_result.path.is_file())
 
     def merge_main(self, change=None):
         git(self.repo, "fetch", "-q", "origin")

@@ -229,11 +229,23 @@ class ResultSummary(unittest.TestCase):
             "clean when the index stat cache matches. Add a repository .gitattributes rule (such as "
             "`* text=auto eol=lf`) or re-check out tracked files as LF with `core.autocrlf=false`."
         )
+        singular_crlf = (
+            "1 tracked file has CRLF line endings in the working tree while the Git index stores LF blobs "
+            "('a.txt'). git status and GitHub Desktop can appear clean when the index stat cache matches. "
+            "Add a repository .gitattributes rule (such as `* text=auto eol=lf`) or re-check out "
+            "tracked files as LF with `core.autocrlf=false`."
+        )
         for action, report in (
             ("Capture for specialist", f"Capture rejected for repo. {crlf_detail}"),
             ("Apply mission", f"Rejected: {crlf_detail}"),
+            ("Capture for specialist", f"Capture rejected for my.repo. {singular_crlf}"),
+            ("Apply mission",
+             "Rejected: Git's line-ending policy rejects these bytes. Ask the specialist to check .gitattributes."),
+            ("Sync repository",
+             "Sync blocked: Git hash-object failed. Git's line-ending policy rejects these bytes. "
+             "Ask the specialist to check .gitattributes."),
         ):
-            with self.subTest(action=action):
+            with self.subTest(action=action, report=report[:60]):
                 outcome = app.classify_result(action, report)
                 self.assertEqual(outcome.state, "rejected")
                 self.assertIn(".gitattributes", outcome.line2)
@@ -241,12 +253,23 @@ class ResultSummary(unittest.TestCase):
                 self.assertIsNone(app.REVIEW_MARKS.search(report))
                 self.assertIsNone(app.CLEANUP_MARKS.search(report))
                 self.assertIsNone(app.DIRECT_BLOCK.search(report))
-        content_mismatch = (
-            "Rejected: Tracked files differ from the index. Preserve your changes first. (1 file: 'README.md')"
-        )
-        outcome = app.classify_result("Apply mission", content_mismatch)
-        self.assertEqual(outcome.state, "rejected")
-        self.assertIn("Commit or stash", outcome.line2)
+        for action, report in (
+            ("Apply mission",
+             "Rejected: Tracked files differ from the index. Preserve your changes first. (1 file: 'README.md')"),
+            ("Apply mission",
+             "Rejected: Tracked files differ from the index. Preserve your changes first. (1 file: '.gitattributes')"),
+            ("Capture for specialist",
+             "Capture rejected for repo. Tracked files differ from the index. Preserve your changes first. "
+             "(1 file: '.gitattributes')"),
+            ("Apply mission",
+             "Rejected: Tracked files differ from the index. Preserve your changes first. "
+             "(1 file: 'CRLF line endings.txt')"),
+        ):
+            with self.subTest(generic_action=action, report=report):
+                outcome = app.classify_result(action, report)
+                self.assertEqual(outcome.state, "rejected")
+                self.assertIn("Commit or stash", outcome.line2)
+                self.assertNotIn(".gitattributes", outcome.line2)
 
     def test_more_real_messages_are_not_mistaken_for_success(self):
         for action, report, state in (
