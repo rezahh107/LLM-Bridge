@@ -34,7 +34,7 @@ from git_runtime import (
     GitRuntimeError, RepositoryEnvironment, require_git_version, resolve_git_directory,
 )
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 LIMIT = 256 * 1024 * 1024
 STAGE_BRANCH = re.compile(r"stage/[A-Z0-9]+-STG-[0-9]{3}[A-Z]?")
 PACKAGE_LIMIT = 2 * LIMIT  # A stored archive with its own headers and names.
